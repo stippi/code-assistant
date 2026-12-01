@@ -72,7 +72,7 @@ pub(super) struct Fixture {
     release: Arc<tokio::sync::Notify>,
 }
 
-fn probe_registry(f: &Fixture, capabilities: &[&str]) -> ToolRegistry {
+pub(super) fn probe_registry(f: &Fixture, capabilities: &[&str]) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(Box::new(Probe {
         calls: f.calls.clone(),

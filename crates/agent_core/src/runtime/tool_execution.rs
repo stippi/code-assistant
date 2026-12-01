@@ -246,6 +246,25 @@ impl AgentRuntime {
         request: &ToolRequest,
         detached: bool,
     ) -> Result<std::result::Result<Invocation, Completion>> {
+        // A call through `call_tool` is, from here on, a call of the tool it
+        // names: permissions, journal, execution and UI updates see that one.
+        let unwrapped;
+        let request = if request.name == crate::tool_loading::CALL_TOOL {
+            match crate::tool_loading::unwrap_call(request, self.registry.as_ref()) {
+                Ok(target) => {
+                    unwrapped = target;
+                    &unwrapped
+                }
+                Err(message) => {
+                    return Ok(Err(Completion::runtime(
+                        request,
+                        RuntimeToolOutput::failed(message),
+                    )));
+                }
+            }
+        } else {
+            request
+        };
         let clearance = match self.authorize_invocation(request).await {
             Ok(clearance) => clearance,
             Err(error) => {
@@ -268,6 +287,21 @@ impl AgentRuntime {
                 result: Box::new(RuntimeToolOutput::started()),
             });
             self.checkpoint()?;
+        }
+
+        // The loop answers searches for deferred tools itself.
+        if request.name == crate::tool_loading::SEARCH_TOOLS {
+            return Ok(Err(Completion {
+                original: request.clone(),
+                execution: ToolExecution {
+                    tool_request: request.clone(),
+                    result: self.search_tools(request),
+                },
+                services: None,
+                started_at: Some(SystemTime::now()),
+                duration: None,
+                intercepted: false,
+            }));
         }
 
         // Interceptors execute on the state owner, even for a parallel group,

@@ -15,14 +15,22 @@ pub use mcp_client::{
     McpServersConfig, McpTransport, OAuthAuthorizer, discover_tools, parse_local_mcp_json,
 };
 
-/// Capability tags every MCP tool carries in code-assistant: offered to the
-/// main agent and to sub-agents (both dialect variants each), not through the
-/// MCP server mode. Sub-agents share the parent's registry and session config,
-/// so they see the same servers the session has switched on.
-///
-/// MCP tools are also deferrable: with many servers their definitions are
-/// large and most of them go unused in a session, so models that support
-/// tool search load them on demand (see `llm::tool_search`).
+/// Scopes of every MCP tool in code-assistant: offered to the main agent and
+/// to sub-agents (both dialect variants each), not through the MCP server
+/// mode. Sub-agents share the parent's registry and session config, so they
+/// see the same servers the session has switched on.
+pub const MCP_TOOL_SCOPES: &[&str] = &[
+    capabilities::SCOPE_AGENT,
+    capabilities::SCOPE_AGENT_DIFF,
+    capabilities::SCOPE_SUBAGENT_DEFAULT,
+    capabilities::SCOPE_SUBAGENT_DEFAULT_DIFF,
+];
+
+/// Capability tags every MCP tool carries: its [`MCP_TOOL_SCOPES`], and
+/// deferrable: with many servers their definitions are large and most of
+/// them go unused in a session, so they are loaded on demand (natively where
+/// the provider supports tool search, see `llm::tool_search`, else through
+/// `agent_core::tool_loading`).
 pub const MCP_TOOL_CAPABILITIES: &[&str] = &[
     capabilities::SCOPE_AGENT,
     capabilities::SCOPE_AGENT_DIFF,

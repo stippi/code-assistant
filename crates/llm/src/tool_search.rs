@@ -76,7 +76,7 @@ pub fn anthropic_model_supports_tool_search(model: &str) -> bool {
 /// definitions are large enough to pay for the search (see
 /// [`MIN_DEFERRED_BYTES`]). Depends on the tool set alone, so the decision
 /// stays the same for every request of a conversation with the same tools.
-pub(crate) fn worth_deferring(tools: &[ToolDefinition]) -> bool {
+pub fn worth_deferring(tools: &[ToolDefinition]) -> bool {
     let deferred_bytes: usize = tools
         .iter()
         .filter(|tool| tool.defer_loading)

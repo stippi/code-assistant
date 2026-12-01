@@ -140,6 +140,10 @@ impl AiCoreAnthropicClient {
 
 #[async_trait]
 impl LLMProvider for AiCoreAnthropicClient {
+    fn supports_tool_search(&self) -> bool {
+        self.anthropic_client.supports_tool_search()
+    }
+
     async fn send_message(
         &mut self,
         request: LLMRequest,

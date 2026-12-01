@@ -1370,6 +1370,10 @@ impl AnthropicClient {
 
 #[async_trait]
 impl LLMProvider for AnthropicClient {
+    fn supports_tool_search(&self) -> bool {
+        self.tool_search && !self.tool_search_rejected
+    }
+
     fn set_retry_policy(&mut self, policy: crate::RetryPolicy) {
         self.retry_policy = policy;
     }

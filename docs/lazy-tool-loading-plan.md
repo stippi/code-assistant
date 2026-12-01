@@ -1,7 +1,9 @@
 # Lazy Tool Loading (Tool Search) — Research & Plan
 
-Status: phase 2 (Anthropic native, MCP tools deferred) is implemented — see
-[tool-search.md](tool-search.md). Everything else is still a proposal.
+Status: phases 1 (portable fallback, text dialects) and 2 (Anthropic native)
+are implemented for MCP tools — see [tool-search.md](tool-search.md). OpenAI
+Responses native support, deferred built-in toolsets and cache-neutral tool
+toggles are still proposals.
 
 ## Goal
 

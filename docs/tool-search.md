@@ -2,12 +2,25 @@
 
 Tools tagged `deferrable` (`tools_core::spec::capabilities::DEFERRABLE`) may
 stay out of the model's context until the model looks for them. Today only
-MCP tools carry the tag (`tools::mcp::MCP_TOOL_CAPABILITIES`), and only the
-Anthropic client acts on it; every other provider sends them like any other
-tool. The broader plan, including other providers and cache-neutral tool
-toggles, is in [lazy-tool-loading-plan.md](lazy-tool-loading-plan.md).
+MCP tools carry the tag (`tools::mcp::MCP_TOOL_CAPABILITIES`). Deferring only
+pays off when their definitions are large (`llm::tool_search::worth_deferring`,
+about 4K tokens); below that every tool is sent as before.
 
-## How it flows
+When a run starts, `AgentRuntime::settle_tool_offer` decides how
+(`agent_core::tool_loading::ToolLoading`):
+
+- **Native**: the provider loads them itself (`LLMProvider::
+  supports_tool_search`, today the Anthropic clients with native tool
+  calling); see below.
+- **Fallback**: every other provider, and the XML/Caret dialects; see
+  [Fallback](#fallback).
+- **Eager**: nothing worth deferring.
+
+The decision depends only on the tool set and the provider, so it is the same
+for every run of a conversation. The broader plan is in
+[lazy-tool-loading-plan.md](lazy-tool-loading-plan.md).
+
+## Native (Anthropic)
 
 1. `ToolRegistry` sets `AnnotatedToolDefinition::defer_loading` from the tag;
    `agent_core::types::to_tool_definition` carries it into
@@ -46,3 +59,30 @@ toggles, is in [lazy-tool-loading-plan.md](lazy-tool-loading-plan.md).
 - Switching tool search on changes the request once (new tool list), like any
   other change to the tool set; afterwards the prefix is stable.
 - Loading a tool appends to the conversation; it never rewrites the prefix.
+
+## Fallback
+
+For providers without tool search the agent does the same work itself
+(`agent_core::tool_loading`), keeping the prompt cache intact:
+
+- Deferred tools are left out of the request's `tools`; the list stays the
+  same for the whole conversation.
+- The system prompt ends with a *Deferred tools* section naming them.
+- `search_tools` (`select:<name>,<name>`, or keywords; `+word` must occur in
+  the name) is answered by the loop. Its answer holds the loaded definitions
+  (JSON Schema for native tool calling, the dialect's own documentation for
+  XML/Caret) and is stored with the call (`ToolSearchOutput`), so a replay is
+  byte-identical and the definitions sit in the history, appended, cached like
+  any tool result.
+- With native tool calling a tool missing from `tools` cannot be called
+  directly, so the model uses `call_tool { name, arguments }`. The loop
+  unwraps it in `prepare_invocation` into a call of the named tool under the
+  same id: permissions, journal, execution and UI updates see the real tool;
+  the model's `call_tool` stays in the history as it was made. Missing
+  required arguments are answered with the tool's schema, so the model may
+  call a tool straight from the name list.
+- XML/Caret parse any registered tool, so loaded tools are called directly
+  and `call_tool` is not offered.
+- Both tools are registered by `register_default_tools`
+  (`agent_core::tool_loading::register`) for the agent and sub-agent scopes,
+  and offered only in the fallback.
