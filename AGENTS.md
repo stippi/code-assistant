@@ -49,6 +49,11 @@ Layer 5 (binary):     code_assistant    — CLI, config, feature-gated frontend 
   the last request has expired, persists it with the checkpoint
   (`withheld_tools`), and refuses calls of withdrawn tools in the dispatch
   check (`ToolDisabled`), so no tool implements this itself
+- Tool search: tools tagged `deferrable` (MCP tools) are sent with
+  `defer_loading` to Anthropic models that support it, which load them with
+  the API's own search tool; the search blocks are kept as
+  `ContentBlock::ServerToolUse`/`ServerToolResult` and replayed unchanged
+  (`llm::tool_search`, `docs/tool-search.md`)
 - Example: once the user renames a session (title bar, `SessionService::
   rename_session`, `ChatSession::name_set_by_user`), `name_session` is
   withdrawn and agent checkpoints keep the user's name

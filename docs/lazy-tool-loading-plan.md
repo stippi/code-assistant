@@ -1,6 +1,7 @@
 # Lazy Tool Loading (Tool Search) — Research & Plan
 
-Status: proposal. Nothing here is implemented yet.
+Status: phase 2 (Anthropic native, MCP tools deferred) is implemented — see
+[tool-search.md](tool-search.md). Everything else is still a proposal.
 
 ## Goal
 

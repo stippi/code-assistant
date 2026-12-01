@@ -232,6 +232,10 @@ impl StreamProcessorTrait for CaretStreamProcessor {
                                     fragments.push(DisplayFragment::ToolEnd { id: id.clone() });
                                 }
                             }
+                            llm::ContentBlock::ServerToolUse { .. }
+                            | llm::ContentBlock::ServerToolResult { .. } => {
+                                // Tools the provider ran itself (tool search) are not shown.
+                            }
                             llm::ContentBlock::ToolResult { .. } => {
                                 // Tool results are typically not part of assistant messages
                             }

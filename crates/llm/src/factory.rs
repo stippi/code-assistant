@@ -517,7 +517,10 @@ async fn create_ai_core_client(
                 AiCoreAnthropicClient::new_with_recorder(token_manager, api_url, path)
             } else {
                 AiCoreAnthropicClient::new(token_manager, api_url)
-            };
+            }
+            .with_tool_search(
+                crate::tool_search::anthropic_model_supports_tool_search(&model_config.id),
+            );
             let client = apply_custom_config(client, model_config);
             Ok(Box::new(client))
         }

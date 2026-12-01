@@ -1591,6 +1591,9 @@ fn convert_structured_message(
                     pending.push(ResponseContentItem::input_text(text.clone()), None, result);
                 }
             }
+            // Tools another provider ran itself (Anthropic's tool search) mean
+            // nothing here.
+            ContentBlock::ServerToolUse { .. } | ContentBlock::ServerToolResult { .. } => {}
             ContentBlock::Image {
                 media_type, data, ..
             } => {
@@ -1756,6 +1759,7 @@ mod tests {
                 "type": "object",
                 "properties": {"ref": {"type": "string"}},
             }),
+            defer_loading: false,
         });
         assert_eq!(
             tool,

@@ -39,6 +39,7 @@ pub mod realtime;
 pub mod recording;
 pub mod retry;
 pub mod streaming;
+pub mod tool_search;
 pub mod types;
 pub mod vertex;
 pub mod zai;

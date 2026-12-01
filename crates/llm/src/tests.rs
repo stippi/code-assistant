@@ -76,6 +76,7 @@ impl TestCase {
                         },
                         "required": ["location"]
                     }),
+                    defer_loading: false,
                 }]),
                 ..Default::default()
             },
@@ -988,5 +989,311 @@ async fn test_openai_message_conversion() -> Result<()> {
         Some(serde_json::json!("What should I wear?"))
     );
 
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tool search (deferred tools) with the Anthropic client
+// ---------------------------------------------------------------------------
+
+/// A mock Anthropic endpoint that records every request body. Requests that
+/// use tool search get `rejection` (a 400 body) when given; everything else
+/// is answered with the SSE `events`.
+async fn create_recording_anthropic_server(
+    events: Vec<serde_json::Value>,
+    rejection: Option<serde_json::Value>,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let app = Router::new().route(
+        "/*path",
+        post(move |req: axum::extract::Json<serde_json::Value>| {
+            let events = events.clone();
+            let rejection = rejection.clone();
+            let recorded = recorded.clone();
+            async move {
+                let body = req.0;
+                let uses_tool_search = body.to_string().contains("defer_loading");
+                recorded.lock().unwrap().push(body);
+                if let (true, Some(rejection)) = (uses_tool_search, rejection) {
+                    return (axum::http::StatusCode::BAD_REQUEST, axum::Json(rejection))
+                        .into_response();
+                }
+                let sse: String = events
+                    .iter()
+                    .map(|event| {
+                        format!(
+                            "event: {}\ndata: {event}\n\n",
+                            event["type"].as_str().unwrap()
+                        )
+                    })
+                    .collect();
+                axum::response::Response::builder()
+                    .status(axum::http::StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{server_addr}"), requests)
+}
+
+fn tool_definition(name: &str, defer_loading: bool, description: String) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_string(),
+        description,
+        parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        defer_loading,
+    }
+}
+
+/// One small eager tool and MCP tools large enough to be deferred.
+fn tools_worth_deferring() -> Vec<ToolDefinition> {
+    let mut tools = vec![tool_definition(
+        "read_files",
+        false,
+        "Read files".to_string(),
+    )];
+    for name in [
+        "mcp__jira__search",
+        "mcp__jira__get_issue",
+        "mcp__slack__send",
+    ] {
+        tools.push(tool_definition(name, true, format!("{name} ").repeat(1000)));
+    }
+    tools
+}
+
+fn message_start() -> serde_json::Value {
+    json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant",
+        "model": "claude-opus-4-5", "usage": {"input_tokens": 10, "output_tokens": 1}}})
+}
+
+fn message_end() -> Vec<serde_json::Value> {
+    vec![
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}),
+        json!({"type": "message_stop"}),
+    ]
+}
+
+fn text_reply(text: &str) -> Vec<serde_json::Value> {
+    let mut events = vec![
+        message_start(),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "content_block_stop", "index": 0}),
+    ];
+    events.extend(message_end());
+    events
+}
+
+fn ignore_chunks() -> StreamingCallback {
+    Box::new(|_: &StreamingChunk| Ok(()))
+}
+
+fn search_result_content() -> serde_json::Value {
+    json!({
+        "type": "tool_search_tool_search_result",
+        "tool_references": [{"type": "tool_reference", "tool_name": "mcp__jira__search"}]
+    })
+}
+
+#[tokio::test]
+async fn test_anthropic_tool_search_round_trip() -> Result<()> {
+    let mut events = vec![
+        message_start(),
+        json!({"type": "content_block_start", "index": 0, "content_block":
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "tool_search_tool_regex", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0, "delta":
+            {"type": "input_json_delta", "partial_json": "{\"pattern\": \"jira\"}"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "content_block_start", "index": 1, "content_block":
+            {"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_1", "content": search_result_content()}}),
+        json!({"type": "content_block_stop", "index": 1}),
+        json!({"type": "content_block_start", "index": 2, "content_block":
+            {"type": "tool_use", "id": "toolu_1", "name": "mcp__jira__search", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 2, "delta":
+            {"type": "input_json_delta", "partial_json": "{\"query\": \"bug\"}"}}),
+        json!({"type": "content_block_stop", "index": 2}),
+    ];
+    events.extend(message_end());
+    let (base_url, requests) = create_recording_anthropic_server(events, None).await;
+    let mut client = AnthropicClient::new(
+        "test-key".to_string(),
+        "claude-opus-4-5".to_string(),
+        base_url,
+    );
+
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let collected = chunks.clone();
+    let callback: StreamingCallback = Box::new(move |chunk: &StreamingChunk| {
+        collected.lock().unwrap().push(chunk.clone());
+        Ok(())
+    });
+    let request = LLMRequest {
+        messages: vec![Message::new_user("Find the bug ticket")],
+        system_prompt: "You are helpful.".to_string(),
+        tools: Some(tools_worth_deferring()),
+        ..Default::default()
+    };
+    let response = client.send_message(request, Some(&callback)).await?;
+
+    // The request defers the MCP tools and offers the API's search tool.
+    let body = requests.lock().unwrap()[0].clone();
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    assert!(tools[0].get("defer_loading").is_none());
+    assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
+    for tool in &tools[1..4] {
+        assert_eq!(tool["defer_loading"], true, "{tool}");
+        assert!(tool.get("cache_control").is_none(), "{tool}");
+    }
+    assert_eq!(tools[4]["type"], crate::tool_search::SEARCH_TOOL_TYPE);
+    // The deferred tools are named after the system prompt, which hands its
+    // cache breakpoint to that note.
+    let system = body["system"].as_array().unwrap();
+    assert_eq!(system.len(), 2);
+    assert!(system[0].get("cache_control").is_none());
+    let note = system[1]["text"].as_str().unwrap();
+    assert!(note.contains("- mcp__jira__search\n") && !note.contains("read_files"));
+    assert_eq!(system[1]["cache_control"]["type"], "ephemeral");
+
+    // The search is kept as provider blocks, the discovered tool's call as a
+    // regular tool use.
+    assert_eq!(response.content.len(), 3);
+    assert!(matches!(
+        &response.content[0],
+        ContentBlock::ServerToolUse { id, name, input, .. }
+            if id == "srvtoolu_1" && name == "tool_search_tool_regex" && input == &json!({"pattern": "jira"})
+    ));
+    assert!(matches!(
+        &response.content[1],
+        ContentBlock::ServerToolResult { tool_use_id, result_type, content, .. }
+            if tool_use_id == "srvtoolu_1" && result_type == "tool_search_tool_result"
+                && content == &search_result_content()
+    ));
+    assert!(matches!(
+        &response.content[2],
+        ContentBlock::ToolUse { name, input, .. }
+            if name == "mcp__jira__search" && input == &json!({"query": "bug"})
+    ));
+
+    // Only the discovered tool's call reaches the UI as tool input.
+    let tool_chunks: Vec<_> = chunks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|chunk| match chunk {
+            StreamingChunk::InputJson { tool_name, .. } => Some(tool_name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_chunks, [Some("mcp__jira__search".to_string())]);
+
+    // The next request replays the search blocks exactly as received.
+    let assistant = Message {
+        role: MessageRole::Assistant,
+        content: MessageContent::Structured(response.content.clone()),
+        ..Message::new_user("")
+    };
+    let request = LLMRequest {
+        messages: vec![
+            Message::new_user("Find the bug ticket"),
+            assistant,
+            Message {
+                role: MessageRole::User,
+                content: MessageContent::Structured(vec![ContentBlock::new_tool_result(
+                    "toolu_1", "PROJ-1",
+                )]),
+                ..Message::new_user("")
+            },
+        ],
+        system_prompt: "You are helpful.".to_string(),
+        tools: Some(tools_worth_deferring()),
+        ..Default::default()
+    };
+    client.send_message(request, Some(&callback)).await?;
+    let body = requests.lock().unwrap()[1].clone();
+    let replayed = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(
+        replayed[0],
+        json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "tool_search_tool_regex",
+            "input": {"pattern": "jira"}})
+    );
+    assert_eq!(
+        replayed[1],
+        json!({"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_1",
+            "content": search_result_content()})
+    );
+    assert_eq!(replayed[2]["type"], "tool_use");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_anthropic_tool_search_rejected_falls_back_to_all_tools() -> Result<()> {
+    let rejection = json!({"type": "error", "error": {"type": "invalid_request_error",
+        "message": "tools.1.defer_loading: Extra inputs are not permitted"}});
+    let (base_url, requests) =
+        create_recording_anthropic_server(text_reply("Hi"), Some(rejection)).await;
+    let mut client = AnthropicClient::new(
+        "test-key".to_string(),
+        "claude-opus-4-5".to_string(),
+        base_url,
+    );
+    let request = || LLMRequest {
+        messages: vec![Message::new_user("Hello")],
+        system_prompt: "You are helpful.".to_string(),
+        tools: Some(tools_worth_deferring()),
+        ..Default::default()
+    };
+
+    let response = client
+        .send_message(request(), Some(&ignore_chunks()))
+        .await?;
+    assert!(response.content_eq_ignore_timestamps(&[ContentBlock::new_text("Hi")]));
+
+    client
+        .send_message(request(), Some(&ignore_chunks()))
+        .await?;
+    let requests = requests.lock().unwrap();
+    // Rejected once, resent without tool search, and not tried again.
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].to_string().contains("defer_loading"));
+    for body in &requests[1..] {
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+        assert!(!body.to_string().contains("defer_loading"));
+        assert_eq!(tools[3]["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["system"].as_array().unwrap().len(), 1);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_anthropic_without_tool_search_support_sends_all_tools() -> Result<()> {
+    let (base_url, requests) = create_recording_anthropic_server(text_reply("Hi"), None).await;
+    let mut client = AnthropicClient::new("test-key".to_string(), "claude-3".to_string(), base_url);
+    client
+        .send_message(
+            LLMRequest {
+                messages: vec![Message::new_user("Hello")],
+                tools: Some(tools_worth_deferring()),
+                ..Default::default()
+            },
+            Some(&ignore_chunks()),
+        )
+        .await?;
+    let body = requests.lock().unwrap()[0].clone();
+    assert!(!body.to_string().contains("defer_loading"));
+    assert_eq!(body["tools"].as_array().unwrap().len(), 4);
     Ok(())
 }
