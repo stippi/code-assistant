@@ -589,6 +589,8 @@ fn built_in_tools_are_ordered_by_topic_the_same_every_time() {
             "get_session_content",
             "list_skills",
             "read_skill",
+            "search_tools",
+            "call_tool",
         ]
     );
     // The browser's tools stay together, after the web's.

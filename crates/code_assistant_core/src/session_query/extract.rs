@@ -134,6 +134,9 @@ fn push_message_items(
                     ContentBlock::RedactedThinking { .. } => {
                         // No readable text; represented only by its presence.
                     }
+                    ContentBlock::ServerToolUse { .. } | ContentBlock::ServerToolResult { .. } => {
+                        // A tool the provider ran itself (tool search): nothing to read.
+                    }
                     ContentBlock::Image { .. } => {
                         // No textual content to extract.
                     }

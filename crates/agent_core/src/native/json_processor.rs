@@ -356,6 +356,10 @@ impl StreamProcessorTrait for JsonStreamProcessor {
                             // Tool results are typically not part of assistant messages
                             // but we could handle them if needed
                         }
+                        // Tools the provider ran itself (tool search) are not
+                        // shown, neither here nor while streaming.
+                        ContentBlock::ServerToolUse { .. }
+                        | ContentBlock::ServerToolResult { .. } => {}
                         ContentBlock::RedactedThinking { summary, .. } => {
                             // Generate reasoning summary fragments for each item, emitting raw content
                             // exactly as it would come from streaming API

@@ -268,6 +268,10 @@ impl StreamProcessorTrait for XmlStreamProcessor {
                                     fragments.push(DisplayFragment::ToolEnd { id: id.clone() });
                                 }
                             }
+                            ContentBlock::ServerToolUse { .. }
+                            | ContentBlock::ServerToolResult { .. } => {
+                                // Tools the provider ran itself (tool search) are not shown.
+                            }
                             ContentBlock::ToolResult { .. } => {
                                 // Tool results are typically not part of assistant messages
                             }
