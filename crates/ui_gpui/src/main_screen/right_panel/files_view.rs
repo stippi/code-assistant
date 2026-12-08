@@ -22,6 +22,7 @@ use super::file_viewer::FileViewer;
 use crate::Gpui;
 use crate::comments::editor::{CommentEditor, CommentEditorEvent};
 use crate::comments::{AnchorTracker, CommentChange, floating};
+use crate::shared::dragged_file::{DraggedFileView, DraggedProjectFile};
 use crate::shared::{file_icons, ui_state};
 use code_assistant_core::line_comments::LineComment;
 use code_assistant_core::session::{DirListing, EntryKind, TreeWatcher};
@@ -31,9 +32,9 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, Size};
 use gpui_kit::{
-    Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, Render, SharedString, StyledText, Subscription, Task,
-    UniformListScrollHandle, Window, canvas, div, point, prelude::*, px, uniform_list,
+    Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, SharedString, StyledText, Subscription,
+    Task, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px, uniform_list,
 };
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -125,6 +126,18 @@ fn parent(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..i])
 }
 
+/// `path` with the prefix `from` (itself, or a folder holding it) replaced
+/// by `to`; `None` when `path` lies elsewhere.
+fn moved_path(path: &str, from: &str, to: &str) -> Option<String> {
+    if path == from {
+        Some(to.to_owned())
+    } else {
+        path.strip_prefix(from)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(|rest| format!("{to}/{rest}"))
+    }
+}
+
 pub struct FilesView {
     session_id: Option<String>,
     /// The project root, once the first listing named it.
@@ -160,6 +173,10 @@ pub struct FilesView {
 
     menu: Option<EntryMenu>,
     delete_task: Option<Task<()>>,
+    /// Moving or copying dropped files.
+    transfer_task: Option<Task<()>>,
+    /// Why the last move or copy failed.
+    transfer_error: Option<String>,
     /// The draft's comments, to find an existing comment on a whole file.
     comments: Vec<LineComment>,
     /// The card for a comment on the whole open file, under its path header.
@@ -217,6 +234,8 @@ impl FilesView {
             pending_open: None,
             menu: None,
             delete_task: None,
+            transfer_task: None,
+            transfer_error: None,
             comments: Vec::new(),
             file_comment: None,
             pending_file_comment: None,
@@ -505,6 +524,151 @@ impl FilesView {
         self.load_dir(parent(path).to_owned(), cx);
         self.all_files = None;
         self.refresh_matches(cx);
+    }
+
+    /// A file or folder of a project dropped on the folder `to_dir`: moved
+    /// when it comes from this project, copied when from another one.
+    fn drop_project_file(
+        &mut self,
+        dragged: &DraggedProjectFile,
+        to_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.root.as_ref() != Some(&dragged.root) {
+            self.copy_in(vec![dragged.absolute()], to_dir, cx);
+            return;
+        }
+        let from = dragged.path.clone();
+        // Dropping a folder on itself or a file on its own folder is no move.
+        if to_dir == from || parent(&from) == to_dir {
+            return;
+        }
+        let Some((session_id, service)) = self.session_and_service(cx) else {
+            return;
+        };
+        self.transfer_task = Some(cx.spawn(async move |this, cx| {
+            let result = service
+                .move_project_entry(
+                    session_id.clone(),
+                    PathBuf::from(&from),
+                    PathBuf::from(&to_dir),
+                )
+                .await;
+            this.update(cx, |this, cx| {
+                if this.session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(to) => {
+                        let to = to
+                            .iter()
+                            .map(|c| c.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        this.moved(&from, &to, &to_dir, cx);
+                    }
+                    Err(e) => this.transfer_error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Copy files from outside the project into its folder `to_dir`.
+    fn copy_in(&mut self, sources: Vec<PathBuf>, to_dir: String, cx: &mut Context<Self>) {
+        let Some((session_id, service)) = self.session_and_service(cx) else {
+            return;
+        };
+        self.transfer_task = Some(cx.spawn(async move |this, cx| {
+            let mut errors = Vec::new();
+            for source in sources {
+                if let Err(e) = service
+                    .copy_into_project(session_id.clone(), source.clone(), PathBuf::from(&to_dir))
+                    .await
+                {
+                    errors.push(format!("{}: {e:#}", source.display()));
+                }
+            }
+            this.update(cx, |this, cx| {
+                if this.session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                this.transfer_error = (!errors.is_empty()).then(|| errors.join("\n"));
+                this.show_dir(to_dir, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn session_and_service(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<(
+        String,
+        code_assistant_core::session::service::SessionService,
+    )> {
+        let session_id = self.session_id.clone()?;
+        let service = cx
+            .try_global::<Gpui>()
+            .and_then(|gpui| gpui.session_service())?;
+        Some((session_id, service))
+    }
+
+    /// `from` now lives at `to` in the folder `to_dir`: follow it with the
+    /// open file and the expanded folders, and list both folders again
+    /// (without waiting for the watcher).
+    fn moved(&mut self, from: &str, to: &str, to_dir: &str, cx: &mut Context<Self>) {
+        self.transfer_error = None;
+        let expanded = std::mem::take(&mut self.expanded);
+        let mut relist = Vec::new();
+        for dir in expanded {
+            match moved_path(&dir, from, to) {
+                Some(new) => {
+                    relist.push(new.clone());
+                    self.expanded.insert(new);
+                }
+                None => {
+                    self.expanded.insert(dir);
+                }
+            }
+        }
+        self.dirs
+            .retain(|dir, _| moved_path(dir, from, to).is_none());
+        self.load_dir(parent(from).to_owned(), cx);
+        for dir in relist {
+            self.load_dir(dir, cx);
+        }
+        self.all_files = None;
+        self.refresh_matches(cx);
+        let open = self.viewer.read(cx).path().map(str::to_owned);
+        match open.and_then(|open| moved_path(&open, from, to)) {
+            Some(new) => self.open_file(new, cx),
+            None => {
+                self.rebuild_rows();
+                self.persist(cx);
+            }
+        }
+        self.show_dir(to_dir.to_owned(), cx);
+    }
+
+    /// Expand the folder `dir` (and its parents) and list it again, so what
+    /// was dropped there shows.
+    fn show_dir(&mut self, dir: String, cx: &mut Context<Self>) {
+        let mut ancestor = dir.clone();
+        while !ancestor.is_empty() {
+            self.expanded.insert(ancestor.clone());
+            if !self.dirs.contains_key(&ancestor) {
+                self.load_dir(ancestor.clone(), cx);
+            }
+            ancestor = parent(&ancestor).to_owned();
+        }
+        self.load_dir(dir, cx);
+        self.all_files = None;
+        self.refresh_matches(cx);
+        self.rebuild_rows();
+        self.persist(cx);
     }
 
     fn persist(&self, cx: &mut Context<Self>) {
@@ -899,9 +1063,32 @@ impl FilesView {
                 };
                 let path = path.clone();
                 let selector = format!("files-row-{path}");
+                // A folder takes drops itself; a file for its folder.
+                let drop_dir = if is_dir {
+                    path.clone()
+                } else {
+                    parent(&path).to_owned()
+                };
+                let drop_highlight = theme.drag_border.opacity(0.2);
                 div()
                     .id(("files-tree-row", ix))
                     .debug_selector(move || selector.clone())
+                    .when_some(self.dragged(&path), |row, dragged| {
+                        row.on_drag(dragged, |dragged, _, _, cx| {
+                            cx.new(|_| DraggedFileView::new(dragged))
+                        })
+                    })
+                    .drag_over::<DraggedProjectFile>(move |style, _, _, _| style.bg(drop_highlight))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_highlight))
+                    .on_drop(cx.listener({
+                        let drop_dir = drop_dir.clone();
+                        move |this, dragged: &DraggedProjectFile, _, cx| {
+                            this.drop_project_file(dragged, drop_dir.clone(), cx)
+                        }
+                    }))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                        this.copy_in(paths.paths().to_vec(), drop_dir.clone(), cx)
+                    }))
                     .h(px(22.))
                     .w_full()
                     .flex()
@@ -971,6 +1158,11 @@ impl FilesView {
         let path = m.path.clone();
         div()
             .id(("files-match-row", ix))
+            .when_some(self.dragged(&path), |row, dragged| {
+                row.on_drag(dragged, |dragged, _, _, cx| {
+                    cx.new(|_| DraggedFileView::new(dragged))
+                })
+            })
             .h(px(22.))
             .w_full()
             .flex()
@@ -1036,8 +1228,25 @@ impl FilesView {
                 .child(text)
                 .into_any_element();
         }
+        let drop_highlight = cx.theme().drag_border.opacity(0.1);
         div()
+            .id("files-tree-drop-target")
             .size_full()
+            .flex()
+            .flex_col()
+            // Drops beside the rows land in the project root; filter
+            // results are a flat list without folders to drop on.
+            .when(!filtering, |el| {
+                el.drag_over::<DraggedProjectFile>(move |style, _, _, _| style.bg(drop_highlight))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_highlight))
+                    .on_drop(cx.listener(|this, dragged: &DraggedProjectFile, _, cx| {
+                        this.drop_project_file(dragged, String::new(), cx)
+                    }))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.copy_in(paths.paths().to_vec(), String::new(), cx)
+                    }))
+            })
+            .children(self.render_transfer_error(cx))
             .child(
                 uniform_list(
                     "files-tree",
@@ -1059,10 +1268,45 @@ impl FilesView {
                     ),
                 )
                 .track_scroll(&self.tree_scroll)
-                .size_full(),
+                .flex_1()
+                .min_h_0()
+                .w_full(),
             )
             .vertical_scrollbar(&self.tree_scroll)
             .into_any_element()
+    }
+
+    /// What a drag of the entry `path` carries; nothing before the project
+    /// root is known.
+    fn dragged(&self, path: &str) -> Option<DraggedProjectFile> {
+        Some(DraggedProjectFile {
+            root: self.root.clone()?,
+            path: path.to_owned(),
+        })
+    }
+
+    /// Why the last move or copy failed; a click dismisses it.
+    fn render_transfer_error(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let error = self.transfer_error.clone()?;
+        let theme = cx.theme();
+        Some(
+            div()
+                .id("files-transfer-error")
+                .flex_none()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .text_color(theme.danger)
+                .border_b_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .child(error)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.transfer_error = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1675,5 +1919,34 @@ mod tests {
         assert_eq!(join("a/b", "c"), "a/b/c");
         assert_eq!(parent("a/b/c"), "a/b");
         assert_eq!(parent("a"), "");
+    }
+
+    #[test]
+    fn moved_paths_follow_their_folder() {
+        assert_eq!(moved_path("src", "src", "lib/src"), Some("lib/src".into()));
+        assert_eq!(
+            moved_path("src/a/b.rs", "src", "lib/src"),
+            Some("lib/src/a/b.rs".into())
+        );
+        assert_eq!(moved_path("src2/x", "src", "lib/src"), None);
+        assert_eq!(moved_path("docs", "src", "lib/src"), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_open_file_and_expanded_folders_follow_a_move(cx: &mut TestAppContext) {
+        let (view, cx) = view(cx);
+        view.update(cx, |view, cx| {
+            view.open_file("src/a.rs".into(), cx);
+            view.transfer_error = Some("earlier failure".into());
+            view.moved("src", "docs/src", "docs", cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.viewer.read(cx).path(), Some("docs/src/a.rs"));
+            assert!(view.expanded.contains("docs/src"));
+            assert!(view.expanded.contains("docs"), "the target folder opens");
+            assert!(!view.expanded.contains("src"));
+            assert!(!view.dirs.contains_key("src"), "the old listing is dropped");
+            assert_eq!(view.transfer_error, None);
+        });
     }
 }

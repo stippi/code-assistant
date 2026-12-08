@@ -83,6 +83,36 @@ impl SessionService {
         .await
     }
 
+    /// Move the file or folder `from` of the session's project into its
+    /// folder `to_dir` (the user dragging it in a file viewer). Returns the
+    /// new relative path.
+    pub async fn move_project_entry(
+        &self,
+        session_id: String,
+        from: PathBuf,
+        to_dir: PathBuf,
+    ) -> Result<PathBuf> {
+        self.with_project_root(session_id, move |root| {
+            browse::move_entry(&root, &from, &to_dir)
+        })
+        .await
+    }
+
+    /// Copy the file or folder at the absolute path `source` into the folder
+    /// `to_dir` of the session's project (the user dropping it in from
+    /// outside the app). Returns the new relative path.
+    pub async fn copy_into_project(
+        &self,
+        session_id: String,
+        source: PathBuf,
+        to_dir: PathBuf,
+    ) -> Result<PathBuf> {
+        self.with_project_root(session_id, move |root| {
+            browse::copy_into(&root, &source, &to_dir)
+        })
+        .await
+    }
+
     /// List every file of the session's project that gitignore keeps.
     pub async fn list_project_files(&self, session_id: String) -> Result<ProjectFiles> {
         self.with_project_root(session_id, move |root| {
