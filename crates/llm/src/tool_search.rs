@@ -158,6 +158,7 @@ pub(crate) fn deferred_tools_note(tools: &[ToolDefinition]) -> Option<String> {
 /// Turn a request body built with tool search into one without: for
 /// endpoints (gateways, some deployments) that reject it.
 pub(crate) fn strip_tool_search(body: &mut Value) {
+    drop_tool_search_blocks(body);
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| tool["type"] != SEARCH_TOOL_TYPE);
         for tool in tools.iter_mut() {
@@ -183,6 +184,54 @@ pub(crate) fn strip_tool_search(body: &mut Value) {
             }
         }
     }
+}
+
+/// Remove the blocks of earlier tool searches from the messages of a request
+/// sent without tool search: the API refuses them without its search tool.
+/// The tools they loaded are sent in full, so nothing else changes.
+pub(crate) fn drop_tool_search_blocks(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let is_search_block = |block: &Value| {
+        let block_type = block["type"].as_str().unwrap_or_default();
+        (block_type == "server_tool_use" && block["name"] == SEARCH_TOOL_NAME)
+            || block_type == "tool_search_tool_result"
+    };
+    for message in messages.iter_mut() {
+        if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
+            content.retain(|block| !is_search_block(block));
+        }
+    }
+    // A message that held nothing else is left out: the API rejects empty ones.
+    messages.retain(|message| {
+        message["content"]
+            .as_array()
+            .is_none_or(|content| !content.is_empty())
+    });
+}
+
+/// Endpoints (base URL and model) that refused tool search in this process.
+/// LLM clients are created for every agent run; without this, each run would
+/// pay for a refused request before falling back.
+static REJECTING_ENDPOINTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Whether `endpoint` refused tool search before.
+pub(crate) fn endpoint_rejects_tool_search(endpoint: &str) -> bool {
+    REJECTING_ENDPOINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(endpoint)
+}
+
+/// Remember that `endpoint` refused tool search.
+pub(crate) fn remember_tool_search_rejection(endpoint: String) {
+    REJECTING_ENDPOINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(endpoint);
 }
 
 /// Whether `error` is the API (or a gateway in front of it) refusing tool

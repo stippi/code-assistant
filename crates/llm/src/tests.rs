@@ -1297,3 +1297,106 @@ async fn test_anthropic_without_tool_search_support_sends_all_tools() -> Result<
     assert_eq!(body["tools"].as_array().unwrap().len(), 4);
     Ok(())
 }
+
+/// A conversation that used tool search, replayed without it (the deferred
+/// tools shrank below the threshold, or the model cannot search): the API
+/// refuses search blocks without its search tool, so they are left out.
+#[tokio::test]
+async fn test_anthropic_without_tool_search_drops_search_blocks_from_history() -> Result<()> {
+    let (base_url, requests) = create_recording_anthropic_server(text_reply("Done"), None).await;
+    let mut client = AnthropicClient::new(
+        "test-key".to_string(),
+        "claude-opus-4-5".to_string(),
+        base_url,
+    );
+    let assistant = Message {
+        role: MessageRole::Assistant,
+        content: MessageContent::Structured(vec![
+            ContentBlock::ServerToolUse {
+                id: "srvtoolu_1".to_string(),
+                name: "tool_search_tool_regex".to_string(),
+                input: json!({"pattern": "jira"}),
+                start_time: None,
+                end_time: None,
+            },
+            ContentBlock::ServerToolResult {
+                tool_use_id: "srvtoolu_1".to_string(),
+                result_type: "tool_search_tool_result".to_string(),
+                content: search_result_content(),
+                start_time: None,
+                end_time: None,
+            },
+            ContentBlock::new_tool_use("toolu_1", "mcp__jira__search", json!({"query": "bug"})),
+        ]),
+        ..Message::new_user("")
+    };
+    let request = LLMRequest {
+        messages: vec![
+            Message::new_user("Find the bug ticket"),
+            assistant,
+            Message {
+                role: MessageRole::User,
+                content: MessageContent::Structured(vec![ContentBlock::new_tool_result(
+                    "toolu_1", "PROJ-1",
+                )]),
+                ..Message::new_user("")
+            },
+        ],
+        system_prompt: "You are helpful.".to_string(),
+        // Small enough to be sent eagerly: no tool search in this request.
+        tools: Some(vec![tool_definition(
+            "mcp__jira__search",
+            true,
+            "Search Jira".to_string(),
+        )]),
+        ..Default::default()
+    };
+    client.send_message(request, Some(&ignore_chunks())).await?;
+    let body = requests.lock().unwrap()[0].clone();
+    assert!(!body.to_string().contains("defer_loading"));
+    let replayed = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(replayed.len(), 1, "{replayed:?}");
+    assert_eq!(replayed[0]["type"], "tool_use");
+    assert_eq!(replayed[0]["name"], "mcp__jira__search");
+    Ok(())
+}
+
+/// Clients are created anew for every agent run: an endpoint that refused
+/// tool search is not asked again by the next client.
+#[tokio::test]
+async fn test_anthropic_tool_search_rejection_outlives_the_client() -> Result<()> {
+    let rejection = json!({"type": "error", "error": {"type": "invalid_request_error",
+        "message": "tools.1.defer_loading: Extra inputs are not permitted"}});
+    let (base_url, requests) =
+        create_recording_anthropic_server(text_reply("Hi"), Some(rejection)).await;
+    let request = || LLMRequest {
+        messages: vec![Message::new_user("Hello")],
+        system_prompt: "You are helpful.".to_string(),
+        tools: Some(tools_worth_deferring()),
+        ..Default::default()
+    };
+    let new_client = || {
+        AnthropicClient::new(
+            "test-key".to_string(),
+            "claude-opus-4-5".to_string(),
+            base_url.clone(),
+        )
+    };
+
+    let mut first = new_client();
+    assert!(first.supports_tool_search());
+    first
+        .send_message(request(), Some(&ignore_chunks()))
+        .await?;
+
+    let mut second = new_client();
+    assert!(!second.supports_tool_search());
+    second
+        .send_message(request(), Some(&ignore_chunks()))
+        .await?;
+    let requests = requests.lock().unwrap();
+    // Rejected and resent by the first client; the second never tries.
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[2].to_string().contains("defer_loading"));
+    Ok(())
+}

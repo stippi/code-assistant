@@ -629,8 +629,6 @@ pub struct AnthropicClient {
     /// Whether the model supports tool search, so deferrable tools may be
     /// left out of its context (see [`crate::tool_search`]).
     tool_search: bool,
-    /// The endpoint rejected tool search once; it is not tried again.
-    tool_search_rejected: bool,
 }
 
 impl AnthropicClient {
@@ -651,7 +649,6 @@ impl AnthropicClient {
             request_customizer: Box::new(DefaultRequestCustomizer),
             message_converter: Box::new(DefaultMessageConverter::new()),
             custom_config: None,
-            tool_search_rejected: false,
         }
     }
 
@@ -674,7 +671,6 @@ impl AnthropicClient {
             request_customizer: Box::new(DefaultRequestCustomizer),
             message_converter: Box::new(DefaultMessageConverter::new()),
             custom_config: None,
-            tool_search_rejected: false,
         }
     }
 
@@ -698,7 +694,6 @@ impl AnthropicClient {
             request_customizer,
             message_converter,
             custom_config: None,
-            tool_search_rejected: false,
         }
     }
 
@@ -726,6 +721,12 @@ impl AnthropicClient {
     pub fn with_tool_search(mut self, supported: bool) -> Self {
         self.tool_search = supported;
         self
+    }
+
+    /// The endpoint a refusal of tool search is remembered for: the URL
+    /// (which names the deployment where clients route by it) and the model.
+    fn tool_search_endpoint(&self) -> String {
+        format!("{} {}", self.get_url(false), self.model)
     }
 
     fn get_url(&self, streaming: bool) -> String {
@@ -1371,7 +1372,8 @@ impl AnthropicClient {
 #[async_trait]
 impl LLMProvider for AnthropicClient {
     fn supports_tool_search(&self) -> bool {
-        self.tool_search && !self.tool_search_rejected
+        self.tool_search
+            && !crate::tool_search::endpoint_rejects_tool_search(&self.tool_search_endpoint())
     }
 
     fn set_retry_policy(&mut self, policy: crate::RetryPolicy) {
@@ -1395,8 +1397,7 @@ impl LLMProvider for AnthropicClient {
 
         // Defer the deferrable tools when the model supports tool search and
         // they are large enough to be worth it (see `crate::tool_search`).
-        let defer = self.tool_search
-            && !self.tool_search_rejected
+        let defer = self.supports_tool_search()
             && request
                 .tools
                 .as_deref()
@@ -1468,6 +1469,11 @@ impl LLMProvider for AnthropicClient {
                 crate::config_merge::merge_patch(anthropic_request, custom_config.clone());
         }
 
+        // Searches of earlier requests cannot be replayed without tool search.
+        if !defer {
+            crate::tool_search::drop_tool_search_blocks(&mut anthropic_request);
+        }
+
         // Allow request customizer to modify the request
         self.request_customizer
             .customize_request(&mut anthropic_request)?;
@@ -1479,7 +1485,7 @@ impl LLMProvider for AnthropicClient {
         {
             Err(error) if defer && crate::tool_search::rejects_tool_search(&error) => {
                 warn!("Tool search rejected, sending all tools from now on: {error:#}");
-                self.tool_search_rejected = true;
+                crate::tool_search::remember_tool_search_rejection(self.tool_search_endpoint());
                 crate::tool_search::strip_tool_search(&mut anthropic_request);
                 self.send_with_retry(&anthropic_request, streaming_callback)
                     .await?
