@@ -10,7 +10,7 @@ use crate::tree::{MessageNode, NodeId};
 use crate::types::ToolExecution;
 use anyhow::Result;
 use std::any::Any;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What changed since the previous checkpoint of this run.
 pub struct AgentCheckpoint<'a> {
@@ -26,6 +26,11 @@ pub struct AgentCheckpoint<'a> {
     /// [`crate::tool_offer`]); restored with
     /// [`crate::AgentRuntime::set_withheld_tools`].
     pub withheld_tools: &'a BTreeSet<String>,
+    /// Tool results withheld from the model because the provider refused a
+    /// request that carried them: tool call id to the notice the model sees
+    /// instead. Restored with
+    /// [`crate::AgentRuntime::set_blocked_tool_results`].
+    pub blocked_tool_results: &'a BTreeMap<String, String>,
 }
 
 /// Persistence used by the agent loop.

@@ -25,11 +25,12 @@ impl DefaultRecovery {
 impl RecoveryPolicy for DefaultRecovery {
     fn classify(&self, error: &anyhow::Error, completed_retries: u32) -> RecoveryAction {
         // The provider refused the request under its usage policy. The same
-        // request is refused again, so fail at once and show the reason.
-        // Checked first: the explanation is free text that could match the
-        // patterns below.
+        // request is refused again, so it is never retried as is; the loop
+        // may withhold the newest tool results and continue, or fail and
+        // show the reason. Checked first: the explanation is free text that
+        // could match the patterns below.
         if error.is::<ProviderRefusal>() {
-            return RecoveryAction::Fail;
+            return RecoveryAction::Refused;
         }
         if let Some(limit) = image_limit_error(error) {
             return RecoveryAction::TooManyImages { limit };
@@ -228,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_refusals_fail_without_retry() {
+    fn provider_refusals_are_never_retried_as_is() {
         let refusal = ProviderRefusal {
             category: Some("cyber".to_string()),
             // Free text that would otherwise look like a transient error.
@@ -239,7 +240,7 @@ mod tests {
             anyhow::Error::from(refusal).context("request failed"),
         ] {
             assert!(
-                matches!(two_retries().classify(&err, 0), RecoveryAction::Fail),
+                matches!(two_retries().classify(&err, 0), RecoveryAction::Refused),
                 "{err:#}"
             );
         }

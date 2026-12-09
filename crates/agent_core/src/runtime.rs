@@ -99,6 +99,10 @@ pub struct AgentRuntime {
     /// How deferrable tools are offered, settled when a run starts (see
     /// [`crate::tool_loading`]).
     tool_loading: crate::tool_loading::ToolLoading,
+    /// Tool results the provider refused to see: tool call id to the notice
+    /// the model gets instead. Persisted, so the blocked content stays out of
+    /// every later request of the conversation.
+    blocked_tool_results: BTreeMap<String, String>,
     stream_hidden_tools: HiddenTools,
     command_executor: Arc<dyn CommandExecutor>,
     ui: Arc<dyn AgentUi>,
@@ -183,6 +187,7 @@ impl AgentRuntime {
             excluded_tool_capabilities,
             withheld_tools: BTreeSet::new(),
             tool_loading: crate::tool_loading::ToolLoading::default(),
+            blocked_tool_results: BTreeMap::new(),
             stream_hidden_tools,
             command_executor,
             ui,
@@ -262,6 +267,12 @@ impl AgentRuntime {
     /// Restore the tools the conversation's requests held back so far.
     pub fn set_withheld_tools(&mut self, withheld_tools: BTreeSet<String>) {
         self.withheld_tools = withheld_tools;
+    }
+
+    /// Restore the tool results withheld from the model after a provider
+    /// refusal (see [`RecoveryAction::Refused`]).
+    pub fn set_blocked_tool_results(&mut self, blocked_tool_results: BTreeMap<String, String>) {
+        self.blocked_tool_results = blocked_tool_results;
     }
 
     /// Settle which tools this run offers: what the application withdrew,
@@ -483,6 +494,7 @@ impl AgentRuntime {
             changed_executions: self.journal.changed().collect(),
             next_request_id: self.next_request_id,
             withheld_tools: &self.withheld_tools,
+            blocked_tool_results: &self.blocked_tool_results,
         };
         trace!(
             "checkpoint: {} changed node(s), {} changed execution(s)",
@@ -539,6 +551,10 @@ impl AgentRuntime {
         // Compactions after an image-limit rejection since the last
         // successful request; a second one in a row would not help.
         let mut image_recoveries: u32 = 0;
+        // Requests sent again after a refusal with the newest tool results
+        // withheld since the last successful request; a second refusal in a
+        // row means the cause lies elsewhere.
+        let mut refusal_recoveries: u32 = 0;
         // The offer changes only here, between runs: never while the model
         // works with it.
         self.settle_tool_offer();
@@ -589,6 +605,7 @@ impl AgentRuntime {
                     // Successful response — reset the retry counters
                     streaming_retry_count = 0;
                     image_recoveries = 0;
+                    refusal_recoveries = 0;
                     result
                 }
                 // `continue` restarts the loop, which re-renders the messages and
@@ -621,6 +638,14 @@ impl AgentRuntime {
                             _ = self.cancellation.cancelled() => return Err(tools_core::Cancelled.into()),
                             _ = tokio::time::sleep(delay) => {}
                         }
+                        continue;
+                    }
+                    RecoveryAction::Refused if refusal_recoveries > 0 => return Err(e),
+                    RecoveryAction::Refused => {
+                        if !self.withhold_newest_tool_results(&e).await? {
+                            return Err(e);
+                        }
+                        refusal_recoveries += 1;
                         continue;
                     }
                     RecoveryAction::Fail => return Err(e),
@@ -1304,6 +1329,67 @@ impl AgentRuntime {
         Ok(())
     }
 
+    /// After the provider refused a request: when the newest message holds
+    /// tool results, withhold them from the model for the rest of the
+    /// conversation and show the notice on their tool cards. The model then
+    /// learns that the step was blocked and can tell the user or continue
+    /// another way. Returns whether anything was withheld; when not (the
+    /// newest message is the user's own text, or its results are already
+    /// withheld), the refusal is reported as an error.
+    async fn withhold_newest_tool_results(&mut self, refusal: &anyhow::Error) -> Result<bool> {
+        let messages = self.prompt_messages();
+        let Some(newest) = messages.last() else {
+            return Ok(false);
+        };
+        let ids: Vec<String> = match &newest.content {
+            MessageContent::Structured(blocks) if newest.role == MessageRole::User => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult { tool_use_id, .. }
+                        if !self.blocked_tool_results.contains_key(tool_use_id) =>
+                    {
+                        Some(tool_use_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if ids.is_empty() {
+            return Ok(false);
+        }
+
+        warn!(
+            "Provider refused the request; withholding {} tool result(s) from the model: {refusal:#}",
+            ids.len()
+        );
+        let notice = blocked_tool_result_notice(refusal);
+        for id in &ids {
+            self.blocked_tool_results.insert(id.clone(), notice.clone());
+        }
+        self.checkpoint()?;
+
+        // The refused request produced no content worth keeping on screen.
+        let _ = self
+            .send_ui(AgentUiEvent::RollbackStreaming {
+                request_id: self.next_request_id - 1,
+            })
+            .await;
+        for id in ids {
+            let _ = self
+                .send_ui(AgentUiEvent::UpdateToolStatus {
+                    tool_id: id,
+                    status: crate::ui::ToolStatus::Error,
+                    message: Some("Blocked by the provider".to_string()),
+                    output: Some(notice.clone()),
+                    duration_seconds: None,
+                    images: vec![],
+                })
+                .await;
+        }
+        Ok(true)
+    }
+
     /// Tells the user that a failed request is sent again, and the UI to
     /// discard all partial content from it.
     async fn prepare_streaming_retry(
@@ -1544,25 +1630,26 @@ impl AgentRuntime {
             if !visible_ids.contains(id) || outputs.contains_key(id) {
                 continue;
             }
-            let (content, is_error) =
-                if let Some(replacement) = self.prompt_projection.tool_results.get(id) {
-                    (ToolResultContent::text(replacement.clone()), true)
-                } else {
-                    let text = execution.result.as_render().render(&mut tracker);
-                    let images = execution
-                        .result
-                        .render_images()
-                        .into_iter()
-                        .map(|image| ToolResultImage {
-                            media_type: image.media_type,
-                            base64_data: image.base64_data,
-                        })
-                        .collect();
-                    (
-                        ToolResultContent::with_images(text, images),
-                        !execution.result.is_success(),
-                    )
-                };
+            let (content, is_error) = if let Some(notice) = self.blocked_tool_results.get(id) {
+                (ToolResultContent::text(notice.clone()), true)
+            } else if let Some(replacement) = self.prompt_projection.tool_results.get(id) {
+                (ToolResultContent::text(replacement.clone()), true)
+            } else {
+                let text = execution.result.as_render().render(&mut tracker);
+                let images = execution
+                    .result
+                    .render_images()
+                    .into_iter()
+                    .map(|image| ToolResultImage {
+                        media_type: image.media_type,
+                        base64_data: image.base64_data,
+                    })
+                    .collect();
+                (
+                    ToolResultContent::with_images(text, images),
+                    !execution.result.is_success(),
+                )
+            };
             outputs.insert(id.clone(), (content, is_error));
         }
 
@@ -1607,14 +1694,21 @@ impl AgentRuntime {
         for message in &mut messages {
             if let MessageContent::Structured(blocks) = &mut message.content {
                 for block in blocks {
-                    if let ContentBlock::ToolResult {
+                    let ContentBlock::ToolResult {
                         tool_use_id,
                         content,
                         is_error,
                         ..
                     } = block
-                        && let Some((output, error)) = outputs.get(tool_use_id)
-                    {
+                    else {
+                        continue;
+                    };
+                    // A blocked result stays out even without a recorded
+                    // execution, whose output the stored block would carry.
+                    if let Some(notice) = self.blocked_tool_results.get(tool_use_id) {
+                        *content = ToolResultContent::text(notice.clone());
+                        *is_error = Some(true);
+                    } else if let Some((output, error)) = outputs.get(tool_use_id) {
                         *content = output.clone();
                         if *error {
                             *is_error = Some(true);
@@ -1860,4 +1954,16 @@ fn append_text(message: &mut Message, text: &str) {
         }
         MessageContent::Structured(blocks) => blocks.push(ContentBlock::new_text(text)),
     }
+}
+
+/// What the model sees in place of a tool result the provider refused to
+/// process, with the provider's reason.
+fn blocked_tool_result_notice(refusal: &anyhow::Error) -> String {
+    format!(
+        "This tool result was withheld: the model provider refused to process a request \
+         that contained it. Provider message: {refusal}\n\
+         Do not repeat this tool call with the same input. Tell the user that this step \
+         could not be completed because the provider blocked its result, then continue \
+         with what you can still do."
+    )
 }

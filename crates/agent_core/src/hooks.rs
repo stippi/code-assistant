@@ -153,6 +153,11 @@ pub enum RecoveryAction {
         attempt: u32,
         max_attempts: u32,
     },
+    /// The provider refused the request under its content policy. When the
+    /// newest message holds tool results, the loop withholds them from the
+    /// model (they likely carry what the provider blocked) and sends the
+    /// request again, once; otherwise it fails like [`Self::Fail`].
+    Refused,
     /// Not recoverable; propagate the error.
     Fail,
 }
