@@ -1091,6 +1091,8 @@ pub struct ToolTestFixture {
     permission_handler: Option<Arc<dyn PermissionMediator>>,
     permissions: tools_core::ToolPermissions,
     services: crate::tools::ToolServices,
+    /// Holds large tool outputs, so tests never write to the data directory.
+    spill_dir: Arc<tempfile::TempDir>,
 }
 
 impl Default for ToolTestFixture {
@@ -1105,7 +1107,13 @@ impl ToolTestFixture {
         command_executor: MockCommandExecutor,
     ) -> Self {
         let project_manager = Arc::new(project_manager);
-        let services = crate::tools::ToolServices::new(project_manager.clone());
+        let mut services = crate::tools::ToolServices::new(project_manager.clone());
+        let spill_dir = Arc::new(tempfile::tempdir().expect("temporary spill folder"));
+        services.output_spill = Some(Arc::new(crate::tools::output_spill::OutputSpill {
+            root: spill_dir.path().join("tool-output"),
+            threshold_bytes: crate::tools::output_spill::DEFAULT_THRESHOLD_BYTES,
+            retention: std::time::Duration::from_secs(24 * 60 * 60),
+        }));
         Self {
             project_manager,
             command_executor,
@@ -1115,7 +1123,23 @@ impl ToolTestFixture {
             permission_handler: None,
             permissions: tools_core::ToolPermissions::default(),
             services,
+            spill_dir,
         }
+    }
+
+    /// Spill outputs larger than `threshold_bytes` to files.
+    pub fn with_spill_threshold(mut self, threshold_bytes: usize) -> Self {
+        self.services.output_spill = Some(Arc::new(crate::tools::output_spill::OutputSpill {
+            root: self.spill_dir.path().join("tool-output"),
+            threshold_bytes,
+            retention: std::time::Duration::from_secs(24 * 60 * 60),
+        }));
+        self
+    }
+
+    /// Where large tool outputs of this fixture are written.
+    pub fn output_spill(&self) -> Option<&crate::tools::output_spill::OutputSpill> {
+        self.services.output_spill.as_deref()
     }
 
     /// Set the session id tools see on their `ToolContext`.

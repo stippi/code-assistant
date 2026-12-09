@@ -45,6 +45,7 @@ impl ToolServicesProvider for CodeAssistantToolServices {
             session_source: self.session_source.clone(),
             mcp_resources: self.mcp_resources.clone(),
             seen_files: self.seen_files.clone(),
+            output_spill: None,
         })
     }
 
@@ -69,6 +70,7 @@ impl ToolServicesProvider for CodeAssistantToolServices {
             session_source: self.session_source.clone(),
             mcp_resources: self.mcp_resources.clone(),
             seen_files: self.seen_files.clone(),
+            output_spill: None,
         })
     }
 }

@@ -1240,6 +1240,15 @@ impl FileSessionPersistence {
         }
         drop(_lock);
 
+        // Large tool outputs the session saved to files go with it; they
+        // live next to `sessions/` in the same data directory.
+        if let Some(root) = self.layout.sessions_dir().parent() {
+            crate::tools::output_spill::OutputSpill::remove_session_in(
+                &root.join(crate::tools::output_spill::SPILL_DIR_NAME),
+                session_id,
+            );
+        }
+
         self.remove_lifecycle(session_id)?;
 
         Ok(())

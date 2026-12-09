@@ -76,12 +76,28 @@ pub(crate) async fn resolve_and_approve<'p>(
         .into_iter()
         .map(|path| fs_explorer::resolve_outside_root(root, path))
         .collect();
-    let asked: Vec<PathBuf> = outside.iter().flatten().cloned().collect();
+    // The session's own spill files (large tool outputs saved outside the
+    // project) are read without asking; nothing else is.
+    let spill = (access == FileAccess::Read)
+        .then(|| crate::tools::output_spill::OutputSpill::for_context(context));
+    let session_id = context.session_id.clone();
+    let is_spill_file = |path: &Path| {
+        spill
+            .as_ref()
+            .is_some_and(|spill| spill.is_session_file(session_id.as_deref(), path))
+    };
+    let asked: Vec<PathBuf> = outside
+        .iter()
+        .flatten()
+        .filter(|path| !is_spill_file(path))
+        .cloned()
+        .collect();
     let denial = approve(context, tool_name, access, &asked).await.err();
     outside
         .into_iter()
         .map(|outside| match (outside, &denial) {
             (None, _) => Resolved::Inside,
+            (Some(path), _) if is_spill_file(&path) => Resolved::Outside(path),
             (Some(_), Some(denial)) => Resolved::Refused(denial.clone()),
             (Some(path), None) => Resolved::Outside(path),
         })
