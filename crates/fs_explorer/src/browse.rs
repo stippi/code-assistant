@@ -51,8 +51,12 @@ pub enum FileContent {
     TooLarge { size: u64 },
 }
 
-/// Resolve `rel` under `root`, refusing absolute paths, `..`, and symlinks
-/// that lead outside the root.
+/// Resolve `rel` under `root`, refusing absolute paths and `..`.
+///
+/// Symlinks inside the project are followed, even when they point outside
+/// it: a symlinked folder is part of the project as the user sees it, so the
+/// viewer shows its content like any editor or file manager would. Only the
+/// path as written has to stay inside the root.
 pub fn resolve_inside(root: &Path, rel: &Path) -> Result<PathBuf> {
     for component in rel.components() {
         match component {
@@ -60,13 +64,7 @@ pub fn resolve_inside(root: &Path, rel: &Path) -> Result<PathBuf> {
             _ => bail!("Path {} is not inside the project", rel.display()),
         }
     }
-    let path = root.join(rel);
-    let canonical_root = root.canonicalize()?;
-    let canonical = path.canonicalize()?;
-    if !canonical.starts_with(&canonical_root) {
-        bail!("Path {} leads outside the project", rel.display());
-    }
-    Ok(path)
+    Ok(root.join(rel))
 }
 
 /// List the directory `rel` under `root` (`""` for the root itself).
@@ -159,7 +157,8 @@ pub fn delete_file(root: &Path, rel: &Path) -> Result<()> {
 }
 
 /// Every file under `root` that gitignore keeps, as `/`-separated relative
-/// paths in walk order, at most [`MAX_LISTED_FILES`]. The flag tells whether
+/// paths in walk order, at most [`MAX_LISTED_FILES`]. Symlinked folders are
+/// walked too (the walker skips links that loop back). The flag tells whether
 /// the list was cut.
 pub fn list_files(root: &Path) -> Result<(Vec<String>, bool)> {
     if !root.is_dir() {
@@ -169,6 +168,7 @@ pub fn list_files(root: &Path) -> Result<(Vec<String>, bool)> {
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
+        .follow_links(true)
         .filter_entry(|entry| entry.file_name() != ".git")
         .build();
     for entry in walker.flatten() {
@@ -250,12 +250,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn refuses_symlinks_out_of_the_root() {
+    fn follows_symlinked_folders_that_point_outside_the_root() {
         let dir = project();
         let outside = tempfile::tempdir().unwrap();
-        fs::write(outside.path().join("secret"), "x").unwrap();
+        fs::create_dir(outside.path().join("docs")).unwrap();
+        fs::write(outside.path().join("docs/guide.md"), "guide\n").unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
-        assert!(read_file(dir.path(), Path::new("link/secret")).is_err());
+
+        let root = list_dir(dir.path(), Path::new("")).unwrap();
+        let link = root.entries.iter().find(|e| e.name == "link").unwrap();
+        assert_eq!(link.kind, EntryKind::Dir);
+        assert!(!link.ignored);
+
+        let listing = list_dir(dir.path(), Path::new("link")).unwrap();
+        assert_eq!(names(&listing), vec![("docs", false)]);
+        let listing = list_dir(dir.path(), Path::new("link/docs")).unwrap();
+        assert_eq!(names(&listing), vec![("guide.md", false)]);
+        assert_eq!(
+            read_file(dir.path(), Path::new("link/docs/guide.md")).unwrap(),
+            FileContent::Text("guide\n".into())
+        );
+
+        let (files, _) = list_files(dir.path()).unwrap();
+        assert!(files.contains(&"link/docs/guide.md".to_string()));
+
+        // `..` stays refused even through a symlink.
+        assert!(read_file(dir.path(), Path::new("link/../README.md")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lists_files_despite_a_symlink_loop() {
+        let dir = project();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("src/loop")).unwrap();
+        let (mut files, cut) = list_files(dir.path()).unwrap();
+        files.sort();
+        assert!(!cut);
+        assert_eq!(
+            files,
+            vec![".gitignore", "README.md", "src/lib.rs", "src/nested/b.rs"]
+        );
     }
 
     #[test]
