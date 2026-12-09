@@ -120,6 +120,14 @@ impl AiCoreAnthropicClient {
         }
     }
 
+    /// Whether the deployment's model supports tool search. The client
+    /// routes by deployment and does not know the model by name, so the
+    /// factory decides from the configured model id.
+    pub fn with_tool_search(mut self, supported: bool) -> Self {
+        self.anthropic_client = self.anthropic_client.with_tool_search(supported);
+        self
+    }
+
     /// Set custom model configuration to be merged into API requests
     pub fn with_custom_config(mut self, custom_config: serde_json::Value) -> Self {
         self.anthropic_client = self
@@ -132,6 +140,10 @@ impl AiCoreAnthropicClient {
 
 #[async_trait]
 impl LLMProvider for AiCoreAnthropicClient {
+    fn supports_tool_search(&self) -> bool {
+        self.anthropic_client.supports_tool_search()
+    }
+
     async fn send_message(
         &mut self,
         request: LLMRequest,

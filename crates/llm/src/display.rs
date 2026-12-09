@@ -7,6 +7,18 @@ impl fmt::Display for ContentBlock {
             ContentBlock::Text { text, .. } => {
                 writeln!(f, "Text: {}", text.replace('\n', "\n    "))
             }
+            ContentBlock::ServerToolUse {
+                id, name, input, ..
+            } => writeln!(f, "ServerToolUse: id={id}, name={name}, input={input}"),
+            ContentBlock::ServerToolResult {
+                tool_use_id,
+                result_type,
+                content,
+                ..
+            } => writeln!(
+                f,
+                "ServerToolResult: tool_use_id={tool_use_id}, type={result_type}, content={content}"
+            ),
             ContentBlock::Image {
                 media_type, data, ..
             } => {

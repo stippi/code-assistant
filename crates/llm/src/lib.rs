@@ -39,6 +39,7 @@ pub mod realtime;
 pub mod recording;
 pub mod retry;
 pub mod streaming;
+pub mod tool_search;
 pub mod types;
 pub mod vertex;
 pub mod zai;
@@ -121,4 +122,12 @@ pub trait LLMProvider: Send + Sync {
     /// that never retry (Ollama runs locally; the WebSocket client only
     /// reconnects) ignore it, the agent loop still retries under it.
     fn set_retry_policy(&mut self, _policy: RetryPolicy) {}
+
+    /// Whether the provider loads tools marked
+    /// [`ToolDefinition::defer_loading`] on demand itself (tool search, see
+    /// [`tool_search`]). When it does not, the agent keeps such tools out of
+    /// the request and lets the model load them through tools of its own.
+    fn supports_tool_search(&self) -> bool {
+        false
+    }
 }

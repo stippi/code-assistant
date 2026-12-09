@@ -1,5 +1,7 @@
 #[path = "checkpoint_tests.rs"]
 mod checkpoint_tests;
+#[path = "tool_loading_tests.rs"]
+mod tool_loading_tests;
 
 use super::*;
 use crate::agent::persistence::NoOpStatePersistence;
