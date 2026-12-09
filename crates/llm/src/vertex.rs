@@ -1848,6 +1848,7 @@ mod tests {
                 },
                 "additionalProperties": false
             }),
+            defer_loading: false,
         }];
 
         let declarations = json!({

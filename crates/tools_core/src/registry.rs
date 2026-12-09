@@ -124,6 +124,7 @@ impl ToolRegistry {
                     description: spec.description.to_string(),
                     parameters: spec.parameters_schema.clone(),
                     annotations: spec.annotations.clone(),
+                    defer_loading: spec.has_capability(crate::spec::capabilities::DEFERRABLE),
                 }
             })
             .collect()
@@ -149,6 +150,7 @@ impl ToolRegistry {
                     description: spec.description.to_string(),
                     parameters: spec.parameters_schema.clone(),
                     annotations: spec.annotations.clone(),
+                    defer_loading: spec.has_capability(crate::spec::capabilities::DEFERRABLE),
                 }
             })
             .collect()

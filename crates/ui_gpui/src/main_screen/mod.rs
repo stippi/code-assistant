@@ -10,6 +10,7 @@ mod update_control;
 mod voice_control;
 
 use crate::shared::collapse_animation::CollapseAnimator;
+use crate::shared::dragged_file::DraggedProjectFile;
 use crate::shared::{frame_profile, ui_state};
 use crate::sidebar::{SessionSidebar, SessionSidebarEvent};
 
@@ -44,6 +45,9 @@ const SIDEBAR_ANIMATION_DURATION: Duration = Duration::from_millis(250);
 
 /// Fixed width of the right (review) sidebar when fully expanded.
 const RIGHT_SIDEBAR_WIDTH: f32 = 440.0;
+/// The group of the chat column, which shows a highlight while files are
+/// dragged over it.
+const CHAT_DROP_GROUP: &str = "chat-file-drop";
 
 /// A sidebar's width on screen at an animation scale: whole pixels, so the
 /// message list (laid out as wide as the window and centered in what the
@@ -1425,6 +1429,53 @@ impl MainScreen {
 
     /// Banner above the input area listing tool permission requests waiting
     /// for a decision, each with allow-once / always / deny buttons.
+    /// A file or folder dragged from the Files tree onto the chat.
+    fn on_drop_project_file(
+        &mut self,
+        dragged: &DraggedProjectFile,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files = vec![(dragged.absolute(), dragged.path.clone())];
+        self.input_area
+            .update(cx, |input, cx| input.add_dropped_files(files, window, cx));
+    }
+
+    /// Files dragged from outside the app (Finder) onto the chat.
+    fn on_drop_external_paths(
+        &mut self,
+        paths: &gpui_kit::ExternalPaths,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files = paths
+            .paths()
+            .iter()
+            .map(|path| (path.clone(), path.display().to_string()))
+            .collect();
+        self.input_area
+            .update(cx, |input, cx| input.add_dropped_files(files, window, cx));
+    }
+
+    /// The outline over the chat while a file is dragged over it.
+    fn render_file_drop_highlight(cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let border = cx.theme().drag_border;
+        let highlight = move |style: gpui_kit::StyleRefinement| {
+            style
+                .visible()
+                .border_color(border)
+                .bg(border.opacity(0.08))
+        };
+        div()
+            .invisible()
+            .absolute()
+            .inset_0()
+            .border_2()
+            .group_drag_over::<DraggedProjectFile>(CHAT_DROP_GROUP, highlight)
+            .group_drag_over::<gpui_kit::ExternalPaths>(CHAT_DROP_GROUP, highlight)
+            .into_any_element()
+    }
+
     fn render_permission_prompts(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         use tools_core::PermissionDecision;
 
@@ -2249,7 +2300,14 @@ impl Render for MainScreen {
                                         "region.input",
                                         self.input_area.clone().into_any_element(),
                                     )),
-                            ),
+                            )
+                            // Files dropped on the chat go to the input;
+                            // a layer above it shows where they land.
+                            .relative()
+                            .group(CHAT_DROP_GROUP)
+                            .on_drop(cx.listener(Self::on_drop_project_file))
+                            .on_drop(cx.listener(Self::on_drop_external_paths))
+                            .child(Self::render_file_drop_highlight(cx)),
                     )
                     // Right sidebar: Review panel (animated width, resizable)
                     .when(right_sidebar_scale > 0.0, {

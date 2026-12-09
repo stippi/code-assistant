@@ -65,6 +65,11 @@ pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub parameters: serde_json::Value,
+    /// The tool may be left out of the model's context until the model looks
+    /// for it (tool search). Providers that cannot load tools on demand send
+    /// it like any other tool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_loading: bool,
 }
 
 /// Generic request structure that can be mapped to different providers
@@ -401,6 +406,35 @@ pub enum ContentBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         end_time: Option<SystemTime>,
     },
+
+    /// A call of a tool the provider runs itself (e.g. Anthropic's tool
+    /// search). The agent never executes it; it is kept so the conversation
+    /// replays unchanged to the provider that produced it. Other providers
+    /// leave it out.
+    #[serde(rename = "server_tool_use")]
+    ServerToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start_time: Option<SystemTime>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end_time: Option<SystemTime>,
+    },
+
+    /// The result of a [`ContentBlock::ServerToolUse`], exactly as the
+    /// provider sent it: `result_type` is the provider's block type (e.g.
+    /// `tool_search_tool_result`), `content` its payload.
+    #[serde(rename = "server_tool_result")]
+    ServerToolResult {
+        tool_use_id: String,
+        result_type: String,
+        content: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start_time: Option<SystemTime>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end_time: Option<SystemTime>,
+    },
 }
 
 /// Rate limit information extracted from LLM provider headers
@@ -548,16 +582,19 @@ impl std::error::Error for ProviderRefusal {}
 
 impl ProviderRefusal {
     /// Whether an answer has nothing the user or the agent could use: no
-    /// text and no tool call. Reasoning alone does not count, because the
-    /// turn would end without a reply. A refusal that comes with such an
-    /// answer is reported as an error instead of an empty reply.
+    /// text and no tool call. Reasoning or a tool the API ran itself (tool
+    /// search) alone does not count, because the turn would end without a
+    /// reply. A refusal that comes with such an answer is reported as an
+    /// error instead of an empty reply.
     pub fn answer_is_empty(content: &[ContentBlock]) -> bool {
         content.iter().all(|block| match block {
             ContentBlock::Text { text, .. } => text.trim().is_empty(),
             ContentBlock::ToolUse { .. } | ContentBlock::Image { .. } => false,
             ContentBlock::Thinking { .. }
             | ContentBlock::RedactedThinking { .. }
-            | ContentBlock::ToolResult { .. } => true,
+            | ContentBlock::ToolResult { .. }
+            | ContentBlock::ServerToolUse { .. }
+            | ContentBlock::ServerToolResult { .. } => true,
         })
     }
 }
@@ -682,6 +719,15 @@ impl ContentBlock {
         }
     }
 
+    /// Whether this block belongs to a tool the provider runs itself
+    /// ([`ContentBlock::ServerToolUse`], [`ContentBlock::ServerToolResult`]).
+    pub fn is_server_tool(&self) -> bool {
+        matches!(
+            self,
+            ContentBlock::ServerToolUse { .. } | ContentBlock::ServerToolResult { .. }
+        )
+    }
+
     /// The Responses API phase label of a text block (`None` for other
     /// block kinds and for text without a label).
     pub fn phase(&self) -> Option<MessagePhase> {
@@ -783,6 +829,8 @@ impl ContentBlock {
             ContentBlock::Image { start_time, .. } => *start_time,
             ContentBlock::ToolUse { start_time, .. } => *start_time,
             ContentBlock::ToolResult { start_time, .. } => *start_time,
+            ContentBlock::ServerToolUse { start_time, .. } => *start_time,
+            ContentBlock::ServerToolResult { start_time, .. } => *start_time,
         }
     }
 
@@ -795,6 +843,8 @@ impl ContentBlock {
             ContentBlock::Image { end_time, .. } => *end_time,
             ContentBlock::ToolUse { end_time, .. } => *end_time,
             ContentBlock::ToolResult { end_time, .. } => *end_time,
+            ContentBlock::ServerToolUse { end_time, .. } => *end_time,
+            ContentBlock::ServerToolResult { end_time, .. } => *end_time,
         }
     }
 
@@ -807,6 +857,8 @@ impl ContentBlock {
             ContentBlock::Image { start_time, .. } => *start_time = Some(time),
             ContentBlock::ToolUse { start_time, .. } => *start_time = Some(time),
             ContentBlock::ToolResult { start_time, .. } => *start_time = Some(time),
+            ContentBlock::ServerToolUse { start_time, .. } => *start_time = Some(time),
+            ContentBlock::ServerToolResult { start_time, .. } => *start_time = Some(time),
         }
         self
     }
@@ -820,6 +872,8 @@ impl ContentBlock {
             ContentBlock::Image { end_time, .. } => *end_time = Some(time),
             ContentBlock::ToolUse { end_time, .. } => *end_time = Some(time),
             ContentBlock::ToolResult { end_time, .. } => *end_time = Some(time),
+            ContentBlock::ServerToolUse { end_time, .. } => *end_time = Some(time),
+            ContentBlock::ServerToolResult { end_time, .. } => *end_time = Some(time),
         }
         self
     }

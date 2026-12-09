@@ -16,6 +16,10 @@ pub mod capabilities {
     /// to [`READ_ONLY`]: reading via an outward service still leaks the
     /// request to that service.
     pub const OUTWARD: &str = "outward";
+    /// The tool's definition may be left out of the model's context until the
+    /// model looks for it (tool search), where the provider supports that.
+    /// Meant for large groups of rarely used tools, e.g. those of MCP servers.
+    pub const DEFERRABLE: &str = "deferrable";
 }
 
 /// Specification for a tool, including metadata
@@ -73,6 +77,9 @@ pub struct AnnotatedToolDefinition {
     pub parameters: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub annotations: Option<serde_json::Value>,
+    /// The tool is tagged [`capabilities::DEFERRABLE`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_loading: bool,
 }
 
 #[cfg(test)]

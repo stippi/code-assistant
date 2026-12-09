@@ -1509,6 +1509,9 @@ fn convert_structured_message(
                     pending.push(WsContentItem::input_text(text.clone()), None, items);
                 }
             }
+            // Tools another provider ran itself (Anthropic's tool search) mean
+            // nothing here.
+            ContentBlock::ServerToolUse { .. } | ContentBlock::ServerToolResult { .. } => {}
             ContentBlock::Image {
                 media_type, data, ..
             } => {
