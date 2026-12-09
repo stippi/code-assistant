@@ -224,12 +224,20 @@ fn find<'a>(
 ) -> Vec<&'a AnnotatedToolDefinition> {
     let query = query.trim();
     if let Some(names) = query.strip_prefix("select:") {
-        return names
+        let mut found: Vec<&AnnotatedToolDefinition> = Vec::new();
+        for tool in names
             .split(',')
             .map(str::trim)
             .filter_map(|name| deferred.iter().find(|tool| tool.name == name))
-            .take(MAX_RESULTS_LIMIT)
-            .collect();
+        {
+            if found.len() == MAX_RESULTS_LIMIT {
+                break;
+            }
+            if !found.iter().any(|seen| seen.name == tool.name) {
+                found.push(tool);
+            }
+        }
+        return found;
     }
     let words: Vec<(bool, String)> = query
         .split_whitespace()
@@ -507,6 +515,18 @@ mod tests {
         );
         let names: Vec<&str> = found.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["mcp__slack__send", "mcp__jira__search"]);
+    }
+
+    #[test]
+    fn select_loads_a_tool_named_twice_once() {
+        let tools = deferred();
+        let found = find(
+            "select:mcp__jira__search,mcp__slack__send,mcp__jira__search",
+            &tools,
+            5,
+        );
+        let names: Vec<&str> = found.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["mcp__jira__search", "mcp__slack__send"]);
     }
 
     #[test]
