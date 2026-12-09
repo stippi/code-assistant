@@ -1292,7 +1292,7 @@ mod tests {
             .with_spill_threshold(10);
         let spill = fixture.output_spill().unwrap().clone();
         let own = spill
-            .spill(
+            .spill_text(
                 Some("proj/2026-12-09-001"),
                 "execute_command",
                 Some("a"),
@@ -1301,7 +1301,7 @@ mod tests {
             .and_then(|spilled| spilled.path)
             .unwrap();
         let other = spill
-            .spill(
+            .spill_text(
                 Some("proj/2026-12-09-002"),
                 "execute_command",
                 Some("b"),

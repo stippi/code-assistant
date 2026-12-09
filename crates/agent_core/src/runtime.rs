@@ -60,6 +60,9 @@ pub struct AgentRuntimeComponents {
     pub permissions: ToolPermissions,
     /// Builds the application services handed to each tool invocation.
     pub services_provider: Arc<dyn ToolServicesProvider>,
+    /// Writes tool results that are too large for the conversation to a
+    /// file; `None` keeps every result in the conversation.
+    pub output_spill: Option<Arc<dyn crate::hooks::ToolOutputSpill>>,
     pub state_persistence: Box<dyn CheckpointPersistence>,
     pub hooks: HookRegistry,
     /// Application-specific loop state, exposed to the hooks type-erased.
@@ -102,6 +105,8 @@ pub struct AgentRuntime {
     state_persistence: Box<dyn CheckpointPersistence>,
     /// Builds the application services handed to each tool invocation.
     services_provider: Arc<dyn ToolServicesProvider>,
+    /// Writes tool results too large for the conversation to a file.
+    output_spill: Option<Arc<dyn crate::hooks::ToolOutputSpill>>,
 
     permission_handler: Option<Arc<dyn PermissionMediator>>,
     permissions: ToolPermissions,
@@ -165,6 +170,7 @@ impl AgentRuntime {
             permission_handler,
             permissions,
             services_provider,
+            output_spill,
             state_persistence,
             hooks,
             extensions,
@@ -184,6 +190,7 @@ impl AgentRuntime {
             ui,
             state_persistence,
             services_provider,
+            output_spill,
             permission_handler,
             permissions,
             cancellation: tools_core::RunCancellation::default(),
@@ -213,6 +220,15 @@ impl AgentRuntime {
     /// Set the capability tag selecting the tool set within the registry.
     pub fn set_tool_capability(&mut self, tool_capability: String) {
         self.tool_capability = tool_capability;
+    }
+
+    /// Replace the hook that writes tool results too large for the
+    /// conversation to a file; `None` keeps every result in the conversation.
+    pub fn set_output_spill(
+        &mut self,
+        output_spill: Option<Arc<dyn crate::hooks::ToolOutputSpill>>,
+    ) {
+        self.output_spill = output_spill;
     }
 
     /// Set or clear the session identifier attached to persisted snapshots.
@@ -1291,7 +1307,7 @@ impl AgentRuntime {
             {
                 continue;
             }
-            let rendered = exec.result.as_render().render(&mut tracker);
+            let rendered = exec.render_for_model(&mut tracker);
             sizes.push((i, rendered.len()));
         }
 
@@ -1455,7 +1471,7 @@ impl AgentRuntime {
                 if let Some(replacement) = self.prompt_projection.tool_results.get(id) {
                     (ToolResultContent::text(replacement.clone()), true)
                 } else {
-                    let text = execution.result.as_render().render(&mut tracker);
+                    let text = execution.render_for_model(&mut tracker);
                     let images = execution
                         .result
                         .render_images()

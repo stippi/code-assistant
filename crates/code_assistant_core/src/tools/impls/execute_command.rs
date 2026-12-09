@@ -2,7 +2,6 @@ use crate::tools::ToolServicesAccess;
 use crate::tools::core::{
     Render, ResourcesTracker, Tool, ToolContext, ToolResult, ToolSpec, capabilities,
 };
-use crate::tools::output_spill::{OutputSpill, SpilledOutput, render_stub};
 use crate::ui::UserInterface;
 use crate::ui::streaming::DisplayFragment;
 use anyhow::{Result, anyhow};
@@ -65,24 +64,6 @@ pub struct ExecuteCommandOutput {
     /// still-running process exits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_on_exit: bool,
-    /// The output was too large for the conversation and went to a file;
-    /// the model sees a stub instead (see [`crate::tools::output_spill`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spilled: Option<SpilledOutput>,
-}
-
-impl ExecuteCommandOutput {
-    /// Write the output to a spill file when it is too large for the
-    /// conversation. `output` keeps the full text for the UI.
-    fn spill_if_large(mut self, context: &ToolContext<'_>) -> Self {
-        self.spilled = OutputSpill::for_context(context).spill(
-            context.session_id.as_deref(),
-            "execute_command",
-            context.tool_id.as_deref(),
-            &self.output,
-        );
-        self
-    }
 }
 
 // Render implementation for output formatting
@@ -121,10 +102,7 @@ impl Render for ExecuteCommandOutput {
 
         // Add command output with formatting
         formatted.push_str(">>>>> OUTPUT:\n");
-        match &self.spilled {
-            Some(spilled) => formatted.push_str(render_stub(spilled, &self.output).trim_end()),
-            None => formatted.push_str(&self.output),
-        }
+        formatted.push_str(&self.output);
         formatted.push_str("\n<<<<< END OF OUTPUT");
 
         if let Some(session_id) = self.pty_session_id.filter(|_| self.running) {
@@ -377,9 +355,7 @@ impl Tool for ExecuteCommandTool {
             exit_code: result.exit_code,
             running: false,
             notify_on_exit: false,
-            spilled: None,
-        }
-        .spill_if_large(context))
+        })
     }
 }
 
@@ -596,7 +572,6 @@ impl ExecuteCommandTool {
                     exit_code: None,
                     running: true,
                     notify_on_exit,
-                    spilled: None,
                 }
             }
             pty_session::PtySessionStatus::Exited(code) => ExecuteCommandOutput {
@@ -609,11 +584,10 @@ impl ExecuteCommandTool {
                 exit_code: code,
                 running: false,
                 notify_on_exit: false,
-                spilled: None,
             },
         };
 
-        Ok(output.spill_if_large(context))
+        Ok(output)
     }
 }
 
@@ -670,7 +644,6 @@ mod tests {
             exit_code: None,
             running: false,
             notify_on_exit: false,
-            spilled: None,
         };
 
         let mut tracker = ResourcesTracker::new();
@@ -694,7 +667,6 @@ mod tests {
             exit_code: None,
             running: false,
             notify_on_exit: false,
-            spilled: None,
         };
 
         let mut tracker = ResourcesTracker::new();
@@ -1272,88 +1244,6 @@ mod tests {
 
         drop(context);
         fixture.pty_sessions().unwrap().terminate_all();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn large_output_reaches_the_model_as_a_stub_and_the_ui_in_full() -> Result<()> {
-        let big: String = (1..=5000).map(|n| format!("row {n}\n")).collect();
-        let mut fixture =
-            ToolTestFixture::with_command_responses(vec![Ok(CommandOutput::success(&big))])
-                .with_ui()
-                .with_tool_id("toolu_big".to_string())
-                .with_session_id("proj/2026-12-09-001".to_string())
-                .with_spill_threshold(1024);
-        let mut input = ExecuteCommandInput {
-            project: "test".to_string(),
-            command_line: "cat big.log".to_string(),
-            working_dir: None,
-            ask_user_approval: false,
-            background: false,
-            tty: None,
-            yield_time_ms: None,
-        };
-
-        let output = ExecuteCommandTool
-            .execute(&mut fixture.context(), &mut input)
-            .await?;
-
-        let spilled = output.spilled.clone().expect("output spilled");
-        let path = spilled.path.clone().expect("spill file written");
-        assert_eq!(std::fs::read_to_string(&path)?, big);
-        assert!(
-            fixture
-                .output_spill()
-                .unwrap()
-                .is_session_file(Some("proj/2026-12-09-001"), &path)
-        );
-
-        let mut tracker = ResourcesTracker::new();
-        let rendered = output.render(&mut tracker);
-        assert!(rendered.len() < 3 * 1024, "{} bytes", rendered.len());
-        assert!(rendered.contains("Status: Success"), "{rendered}");
-        assert!(rendered.contains(&path.display().to_string()), "{rendered}");
-        assert!(
-            rendered.contains("row 1\n") && rendered.contains("row 5000\n"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("row 2500\n"), "{rendered}");
-        assert!(rendered.ends_with("<<<<< END OF OUTPUT"), "{rendered}");
-        assert_eq!(output.render_for_ui(&mut tracker), big.trim_end());
-
-        // The stub survives the round trip through the session record.
-        let restored: ExecuteCommandOutput =
-            serde_json::from_value(serde_json::to_value(&output)?)?;
-        assert_eq!(restored.render(&mut ResourcesTracker::new()), rendered);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn small_output_stays_in_the_conversation() -> Result<()> {
-        let mut fixture =
-            ToolTestFixture::with_command_responses(vec![Ok(CommandOutput::success("short"))])
-                .with_spill_threshold(1024);
-        let mut input = ExecuteCommandInput {
-            project: "test".to_string(),
-            command_line: "echo short".to_string(),
-            working_dir: None,
-            ask_user_approval: false,
-            background: false,
-            tty: None,
-            yield_time_ms: None,
-        };
-
-        let output = ExecuteCommandTool
-            .execute(&mut fixture.context(), &mut input)
-            .await?;
-
-        assert!(output.spilled.is_none());
-        assert!(serde_json::to_value(&output)?.get("spilled").is_none());
-        assert!(
-            output
-                .render(&mut ResourcesTracker::new())
-                .contains(">>>>> OUTPUT:\nshort\n")
-        );
         Ok(())
     }
 }

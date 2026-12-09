@@ -1,4 +1,4 @@
-//! Large tool outputs go to a file instead of into the conversation.
+//! Large tool results go to a file instead of into the conversation.
 //!
 //! A tool result becomes part of the conversation history, and the whole
 //! history is sent to the model again on every request. One command that
@@ -7,12 +7,13 @@
 //! session `blobs/` does not help: that only keeps the session record small;
 //! the agent still sends the full text to the model.)
 //!
-//! When an output is larger than the configured threshold
-//! (`large_tool_output.threshold_bytes` in `tools.json`), the tool writes
-//! the complete text to a spill file below the data directory, outside every
-//! project and every git checkout, and the model sees only a short stub: the
-//! size, the file's path, how to read it, and the first and last lines.
-//! The UI still shows the full output.
+//! [`OutputSpill`] is the agent runtime's [`agent_core::hooks::ToolOutputSpill`]:
+//! when the text the model would get from any tool is larger than the
+//! configured threshold (`large_tool_output.threshold_bytes` in
+//! `tools.json`), the complete text goes to a spill file below the data
+//! directory, outside every project and every git checkout, and the model
+//! sees only a short stub: the size, the file's path, how to read it, and
+//! the first and last lines. The UI still shows the full output.
 //!
 //! Spill files live in `<data_dir>/tool-output/<session id>/`. The file
 //! tools read the files of their own session without asking the user (see
@@ -21,7 +22,7 @@
 //! and files older than `large_tool_output.retention_days` are swept.
 
 use crate::tools::core::ToolContext;
-use serde::{Deserialize, Serialize};
+use agent_core::{SpilledToolOutput, ToolRequest};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -56,28 +57,27 @@ pub struct OutputSpill {
     pub retention: Duration,
 }
 
-/// A tool output that was written to a spill file. Stored with the tool's
-/// output, so the stub the model sees stays the same on every turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpilledOutput {
-    /// The file with the complete output; `None` when writing it failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<PathBuf>,
-    pub bytes: usize,
-    pub lines: usize,
-}
-
 impl OutputSpill {
-    /// The default spill folder, below the data directory.
+    /// The default spill folder, below the data directory. Unit tests use
+    /// a folder in the temporary directory instead, so they never write to
+    /// the user's data.
     pub fn default_root() -> PathBuf {
+        if cfg!(test) {
+            return std::env::temp_dir().join("code-assistant-test-tool-output");
+        }
         crate::config_dir::data_dir().join(SPILL_DIR_NAME)
     }
 
     /// Settings from `tools.json`, spilling into [`Self::default_root`].
+    /// Unit tests use the default settings, whatever the user configured.
     pub fn from_config() -> Self {
-        let config = crate::tools::core::ToolsConfig::load_raw()
-            .map(|config| config.large_tool_output)
-            .unwrap_or_default();
+        let config = if cfg!(test) {
+            Default::default()
+        } else {
+            crate::tools::core::ToolsConfig::load_raw()
+                .map(|config| config.large_tool_output)
+                .unwrap_or_default()
+        };
         Self {
             root: Self::default_root(),
             threshold_bytes: config.threshold_bytes,
@@ -108,16 +108,17 @@ impl OutputSpill {
     }
 
     /// Write `text` to a spill file when it is too large for the
-    /// conversation. `None` when it is small enough to keep. When writing
-    /// fails, the result has no path, and the stub says so: the full text
-    /// still stays out of the conversation.
-    pub fn spill(
+    /// conversation, and build the stub the model sees instead. `None` when
+    /// it is small enough to keep. When writing fails, the result has no
+    /// path, and the stub says so: the full text still stays out of the
+    /// conversation.
+    pub fn spill_text(
         &self,
         session_id: Option<&str>,
         tool_name: &str,
         tool_id: Option<&str>,
         text: &str,
-    ) -> Option<SpilledOutput> {
+    ) -> Option<SpilledToolOutput> {
         if !self.is_large(text) {
             return None;
         }
@@ -129,10 +130,13 @@ impl OutputSpill {
             }
         };
         self.sweep_now_and_then();
-        Some(SpilledOutput {
+        let bytes = text.len();
+        let lines = text.lines().count();
+        Some(SpilledToolOutput {
+            stub: render_stub(path.as_deref(), bytes, lines, text),
             path,
-            bytes: text.len(),
-            lines: text.lines().count(),
+            bytes,
+            lines,
         })
     }
 
@@ -241,13 +245,22 @@ impl OutputSpill {
     }
 }
 
-/// The stub the model sees instead of a spilled output: the size, where
-/// the complete output is, how to read it, and its first and last lines.
-pub fn render_stub(spill: &SpilledOutput, text: &str) -> String {
-    let mut stub = format!(
-        "[The output is too large to show in full: {} bytes, {} lines. ",
-        spill.bytes, spill.lines
-    );
+impl agent_core::hooks::ToolOutputSpill for OutputSpill {
+    fn spill(
+        &self,
+        session_id: Option<&str>,
+        request: &ToolRequest,
+        text: &str,
+    ) -> Option<SpilledToolOutput> {
+        self.spill_text(session_id, &request.name, Some(&request.id), text)
+    }
+}
+
+/// The stub the model sees instead of a spilled result: the size, where
+/// the complete result is, how to read it, and its first and last lines.
+fn render_stub(path: Option<&Path>, bytes: usize, lines: usize, text: &str) -> String {
+    let mut stub =
+        format!("[This tool result is too large to show in full: {bytes} bytes, {lines} lines. ");
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() > 2 * PREVIEW_LINES {
         stub.push_str(&format!(
@@ -263,20 +276,21 @@ pub fn render_stub(spill: &SpilledOutput, text: &str) -> String {
         stub.push_str("Showing every line, long lines cut.]\n");
         push_lines(&mut stub, &lines);
     }
-    match &spill.path {
+    match path {
         Some(path) => {
             let path = path.display();
             stub.push_str(&format!(
-                "[The complete output is saved in the file {path}\n\
+                "[The complete result is saved in the file {path}\n\
                  Read it with read_files, using line ranges such as \"{path}:1-200\" \
                  (any project name works for this absolute path, and it needs no permission), \
                  or find the lines you need first with search_files, passing this path in `paths`. \
-                 If the file no longer exists, run the command again.]"
+                 If the file no longer exists, run the tool again.]"
             ));
         }
         None => stub.push_str(
-            "[Saving the complete output to a file failed. To see more of it, run the \
-             command again with its output filtered (for example with grep, head or tail).]",
+            "[Saving the complete result to a file failed. To see more of it, run the tool \
+             again with a narrower request (for a command, filter its output with grep, head \
+             or tail).]",
         ),
     }
     stub
@@ -420,7 +434,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let spill = spill_in(temp.path(), 1024);
         assert_eq!(
-            spill.spill(Some("p/1"), "execute_command", Some("t1"), "short"),
+            spill.spill_text(Some("p/1"), "execute_command", Some("t1"), "short"),
             None
         );
         assert!(!spill.root.exists());
@@ -431,7 +445,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let spill = spill_in(temp.path(), 0);
         let text = numbered_lines(10_000);
-        assert_eq!(spill.spill(None, "execute_command", None, &text), None);
+        assert_eq!(spill.spill_text(None, "execute_command", None, &text), None);
     }
 
     #[test]
@@ -440,14 +454,20 @@ mod tests {
         let spill = spill_in(temp.path(), 1024);
         let text = numbered_lines(1000);
 
-        let spilled = spill
-            .spill(
-                Some("my-project/2026-12-09-001"),
-                "execute_command",
-                Some("toolu_01"),
-                &text,
-            )
-            .expect("large output is spilled");
+        let request = ToolRequest {
+            id: "toolu_01".into(),
+            name: "execute_command".into(),
+            input: serde_json::json!({}),
+            start_offset: None,
+            end_offset: None,
+        };
+        let spilled = agent_core::hooks::ToolOutputSpill::spill(
+            &spill,
+            Some("my-project/2026-12-09-001"),
+            &request,
+            &text,
+        )
+        .expect("large output is spilled");
         let path = spilled.path.clone().expect("spill file written");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert_eq!(spilled.bytes, text.len());
@@ -460,7 +480,7 @@ mod tests {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.ends_with("-execute_command-toolu_01.txt"), "{name}");
 
-        let stub = render_stub(&spilled, &text);
+        let stub = &spilled.stub;
         assert!(stub.contains(&path.display().to_string()), "{stub}");
         assert!(
             stub.contains(&format!("{} bytes, 1000 lines", text.len())),
@@ -491,16 +511,11 @@ mod tests {
     #[test]
     fn the_preview_cuts_huge_lines() {
         let text = "x".repeat(1_000_000);
-        let spilled = SpilledOutput {
-            path: None,
-            bytes: text.len(),
-            lines: 1,
-        };
-        let stub = render_stub(&spilled, &text);
+        let stub = render_stub(None, text.len(), 1, &text);
         assert!(stub.len() < 2 * 1024, "{} bytes", stub.len());
         assert!(stub.contains("[... 999800 more characters]"), "{stub}");
         assert!(
-            stub.contains("Saving the complete output to a file failed"),
+            stub.contains("Saving the complete result to a file failed"),
             "{stub}"
         );
     }
@@ -511,11 +526,11 @@ mod tests {
         let spill = spill_in(temp.path(), 10);
         let text = "0123456789abcdef";
         let own = spill
-            .spill(Some("p/1"), "execute_command", Some("a"), text)
+            .spill_text(Some("p/1"), "execute_command", Some("a"), text)
             .and_then(|s| s.path)
             .unwrap();
         let other = spill
-            .spill(Some("p/2"), "execute_command", Some("b"), text)
+            .spill_text(Some("p/2"), "execute_command", Some("b"), text)
             .and_then(|s| s.path)
             .unwrap();
 
@@ -558,9 +573,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let spill = spill_in(temp.path(), 10);
         let text = "0123456789abcdef";
-        spill.spill(Some("p/1"), "execute_command", Some("a"), text);
+        spill.spill_text(Some("p/1"), "execute_command", Some("a"), text);
         let kept = spill
-            .spill(Some("q/1"), "execute_command", Some("b"), text)
+            .spill_text(Some("q/1"), "execute_command", Some("b"), text)
             .and_then(|s| s.path)
             .unwrap();
 
@@ -576,7 +591,7 @@ mod tests {
         let mut spill = spill_in(temp.path(), 10);
         let text = "0123456789abcdef";
         let path = spill
-            .spill(Some("p/1"), "execute_command", Some("a"), text)
+            .spill_text(Some("p/1"), "execute_command", Some("a"), text)
             .and_then(|s| s.path)
             .unwrap();
 

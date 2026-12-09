@@ -35,6 +35,7 @@ impl Completion {
             execution: ToolExecution {
                 tool_request: request.clone(),
                 result: Box::new(output),
+                spilled: None,
             },
             services: None,
             started_at: None,
@@ -87,6 +88,7 @@ impl Invocation {
                         AgentRuntime::format_error_for_user(&error),
                     ))
                 }),
+                spilled: None,
             },
             services: if self.detached {
                 None
@@ -266,6 +268,7 @@ impl AgentRuntime {
             self.journal.record(ToolExecution {
                 tool_request: request.clone(),
                 result: Box::new(RuntimeToolOutput::started()),
+                spilled: None,
             });
             self.checkpoint()?;
         }
@@ -283,6 +286,7 @@ impl AgentRuntime {
                 execution: ToolExecution {
                     tool_request: request.clone(),
                     result: output,
+                    spilled: None,
                 },
                 services: None,
                 started_at: Some(SystemTime::now()),
@@ -333,6 +337,24 @@ impl AgentRuntime {
         }))
     }
 
+    /// Offer the result's text to the spill hook, which writes a result
+    /// too large for the conversation to a file and returns the stub the
+    /// model sees from now on. Done once, when the tool finishes, so every
+    /// later request carries the same stub.
+    fn spill_large_output(&self, execution: &mut ToolExecution) {
+        let Some(spill) = &self.output_spill else {
+            return;
+        };
+        if execution.spilled.is_some() {
+            return;
+        }
+        let text = execution
+            .result
+            .as_render()
+            .render(&mut ResourcesTracker::new());
+        execution.spilled = spill.spill(self.session_id.as_deref(), &execution.tool_request, &text);
+    }
+
     async fn commit_completion(&mut self, mut completed: Completion) -> Result<ContentBlock> {
         if let Some(services) = completed.services.take() {
             self.services_provider
@@ -345,6 +367,7 @@ impl AgentRuntime {
             || self
                 .registry
                 .is_tool_hidden(&request.name, &self.tool_capability);
+        self.spill_large_output(&mut completed.execution);
         self.journal.record(completed.execution);
         if changed {
             self.update_message_history_with_formatted_tool(&request);

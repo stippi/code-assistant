@@ -206,6 +206,7 @@ mod tests {
             },
             result_json: serde_json::json!({ "output": output }),
             tool_name: "read_files".into(),
+            spilled: None,
         }
     }
 

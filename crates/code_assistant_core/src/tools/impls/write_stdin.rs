@@ -5,7 +5,6 @@ use crate::tools::ToolServicesAccess;
 use crate::tools::core::{
     Render, ResourcesTracker, Tool, ToolContext, ToolResult, ToolSpec, capabilities,
 };
-use crate::tools::output_spill::{OutputSpill, SpilledOutput, render_stub};
 use crate::ui::streaming::DisplayFragment;
 use anyhow::{Result, anyhow};
 use pty_session::PtySessionStatus;
@@ -38,10 +37,6 @@ pub struct WriteStdinOutput {
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    /// The output was too large for the conversation and went to a file;
-    /// the model sees a stub instead (see [`crate::tools::output_spill`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spilled: Option<SpilledOutput>,
 }
 
 impl Render for WriteStdinOutput {
@@ -74,10 +69,7 @@ impl Render for WriteStdinOutput {
             formatted.push('\n');
         }
         formatted.push_str(">>>>> OUTPUT:\n");
-        match &self.spilled {
-            Some(spilled) => formatted.push_str(render_stub(spilled, &self.output).trim_end()),
-            None => formatted.push_str(&self.output),
-        }
+        formatted.push_str(&self.output);
         formatted.push_str("\n<<<<< END OF OUTPUT");
         formatted
     }
@@ -218,7 +210,6 @@ impl Tool for WriteStdinTool {
                 output: collected.output,
                 running: true,
                 exit_code: None,
-                spilled: None,
             },
             PtySessionStatus::Exited(code) => {
                 // The process is gone; stop tracking the session.
@@ -228,18 +219,11 @@ impl Tool for WriteStdinTool {
                     output: collected.output,
                     running: false,
                     exit_code: code,
-                    spilled: None,
                 }
             }
         };
 
-        let spilled = OutputSpill::for_context(context).spill(
-            context.session_id.as_deref(),
-            "write_stdin",
-            context.tool_id.as_deref(),
-            &output.output,
-        );
-        Ok(WriteStdinOutput { spilled, ..output })
+        Ok(output)
     }
 }
 

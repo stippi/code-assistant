@@ -1978,6 +1978,93 @@ async fn test_render_tool_results_handles_multiple_missing_tools() -> Result<()>
 }
 
 #[tokio::test]
+async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> Result<()> {
+    // Any tool's result above the threshold goes to a spill file; the next
+    // request carries only a stub with the file's path and a preview.
+    let large_content: String = (1..=5000).map(|n| format!("line {n}\n")).collect();
+    let mut files = HashMap::new();
+    files.insert(PathBuf::from("./root/big.txt"), large_content.clone());
+    let explorer = crate::mocks::MockExplorer::new(files, None);
+    let project_manager = MockProjectManager::new().with_project_path(
+        "test",
+        PathBuf::from("./root"),
+        Box::new(explorer),
+    );
+    let mock_llm = MockLLMProvider::new(vec![
+        Ok(create_test_response_text("Done.")),
+        Ok(create_test_response(
+            "read-big-file",
+            "read_files",
+            serde_json::json!({
+                "project": "test",
+                "paths": ["big.txt"],
+                "ignore_size_limit": true
+            }),
+            "Let me read this large file",
+        )),
+    ]);
+    let mock_llm_ref = mock_llm.clone();
+    let components = AgentComponents::new(
+        Box::new(mock_llm),
+        Arc::new(project_manager),
+        Arc::new(create_command_executor_mock()),
+        Arc::new(MockUI::default()),
+        Box::new(NoOpStatePersistence),
+        crate::tools::test_registry(),
+    );
+    let session_config = SessionConfig {
+        init_path: Some(PathBuf::from("./test_path")),
+        initial_project: String::new(),
+        tool_syntax: ToolSyntax::Native,
+        use_diff_blocks: false,
+        sandbox_policy: SandboxPolicy::DangerFullAccess,
+        ..SessionConfig::default()
+    };
+    let mut agent = Agent::new(components, session_config);
+    agent.disable_naming_reminders();
+
+    agent
+        .start_with_task("Read the big file".to_string())
+        .await?;
+
+    let requests = mock_llm_ref.get_requests();
+    assert_eq!(requests.len(), 2);
+    let result = requests[1]
+        .messages
+        .iter()
+        .find_map(|msg| match &msg.content {
+            MessageContent::Structured(blocks) => blocks.iter().find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == "read-big-file" => Some(content.text_content().to_string()),
+                _ => None,
+            }),
+            MessageContent::Text(_) => None,
+        })
+        .expect("tool result in the second request");
+    assert!(result.len() < 4 * 1024, "{} bytes", result.len());
+    assert!(result.contains("too large to show in full"), "{result}");
+    assert!(
+        result.contains("line 1\n") && result.contains("line 5000"),
+        "{result}"
+    );
+    assert!(!result.contains("line 2500\n"), "{result}");
+    let path = result
+        .split("saved in the file ")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .expect("spill path in the stub");
+    let saved = std::fs::read_to_string(path)?;
+    assert!(
+        saved.contains(&large_content),
+        "the file holds the full result"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_prompt_too_long_replaces_large_tool_results() -> Result<()> {
     // Scenario: LLM calls read_files on a large file, the result is big (>50KB),
     // then the *next* LLM call fails with "prompt is too long".
@@ -2048,6 +2135,9 @@ async fn test_prompt_too_long_replaces_large_tool_results() -> Result<()> {
 
     let mut agent = Agent::new(components, session_config);
     agent.disable_naming_reminders();
+    // This tests the fallback for results that are still too large, so the
+    // result must not go to a spill file first.
+    agent.disable_output_spill();
 
     agent
         .start_with_task("Read the big file".to_string())

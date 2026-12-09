@@ -118,10 +118,10 @@ Tools without their required configuration are simply not offered to the agent.
 Every tool result stays in the conversation, and the whole conversation is
 sent to the model again on every request. A command that prints megabytes
 would therefore cost its full size on every later turn and can push the
-request past the model's context limit. So when the output of
-`execute_command` or `write_stdin` is larger than a threshold, the complete
-output is written to a file, and the model sees only a short summary: the
-size, the file's path, and the first and last 20 lines. The agent reads the
+request past the model's context limit. So when the result of any tool
+(built-in or MCP) is larger than a threshold, the complete result is
+written to a file, and the model sees only a short summary: the size, the
+file's path, and the first and last 20 lines. The agent reads the
 file with `read_files` or `search_files` when it needs more, without a
 permission prompt — but only the files of its own session. The tool card in
 the UI still shows the full output.
@@ -135,8 +135,10 @@ the UI still shows the full output.
 }
 ```
 
-- `threshold_bytes` — outputs larger than this many bytes go to a file
-  (default 32768, that is 32 KiB). `0` turns this off.
+- `threshold_bytes` — results larger than this many bytes go to a file
+  (default 32768, that is 32 KiB). `0` turns this off. This also applies
+  to `read_files`: a file larger than this arrives as a summary, and the
+  agent reads the parts it needs with line ranges.
 - `retention_days` — the files are removed after this many days (default 7),
   and when their session is deleted.
 

@@ -188,6 +188,10 @@ impl Agent {
             permission_handler,
             permissions,
             services_provider,
+            // Tool results too large for the conversation go to a file.
+            output_spill: Some(Arc::new(
+                crate::tools::output_spill::OutputSpill::from_config(),
+            )),
             state_persistence: Box::new(SessionStateAdapter::new(state_persistence)),
             hooks: hooks_factory
                 .map(|factory| factory())
@@ -267,6 +271,13 @@ impl Agent {
     /// The messages on the active path, in order.
     pub fn message_history(&self) -> Vec<Message> {
         self.runtime.message_history()
+    }
+
+    /// Keep every tool result in the conversation, however large (used for
+    /// tests of what happens without spill files).
+    #[cfg(test)]
+    pub fn disable_output_spill(&mut self) {
+        self.runtime.set_output_spill(None);
     }
 
     /// Disable naming reminders (used for tests)

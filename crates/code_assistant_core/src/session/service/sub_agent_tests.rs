@@ -234,6 +234,7 @@ fn stored_spawn(tool_id: &str) -> agent_core::SerializedToolExecution {
         ))
         .unwrap(),
         tool_name: "spawn_agent".to_string(),
+        spilled: None,
     }
 }
 

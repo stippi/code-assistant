@@ -20,6 +20,7 @@ fn execution(id: &str, tool: &str, result_json: serde_json::Value) -> Serialized
         },
         tool_name: tool.into(),
         result_json,
+        spilled: None,
     }
 }
 

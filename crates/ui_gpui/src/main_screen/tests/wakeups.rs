@@ -34,6 +34,7 @@ fn core_with_wakeup_message(between: &[Message], fired: &str) -> (TestCore, Stri
         result_json: serde_json::json!({
             "wakeup_id": 1, "delay_seconds": 60, "fires_at": "2026-10-12T12:00:00Z",
         }),
+        spilled: None,
     };
     core.store()
         .update_entry(&session_id, |session| {
