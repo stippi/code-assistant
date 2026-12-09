@@ -422,16 +422,66 @@ struct AnthropicResponse {
     #[allow(dead_code)]
     response_type: String,
     #[serde(default)]
-    #[allow(dead_code)]
     stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<StopDetails>,
     #[serde(default)]
     #[allow(dead_code)]
     stop_sequence: Option<String>,
     usage: AnthropicUsage,
 }
 
+/// Why the model stopped, from a non-streaming response or the `delta` of a
+/// streaming `message_delta` event.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct StopInfo {
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<StopDetails>,
+}
+
+/// Details that come with some stop reasons; for `refusal`, the policy
+/// category and an explanation for the user.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct StopDetails {
+    #[serde(default, rename = "type")]
+    #[allow(dead_code)]
+    detail_type: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    explanation: Option<String>,
+}
+
+impl StopInfo {
+    /// The refusal to report instead of `content`: the model stopped with
+    /// `refusal` and produced nothing usable. A refusal after a partial
+    /// answer keeps that answer, as other stop reasons do.
+    fn refusal(&self, content: &[ContentBlock]) -> Option<ProviderRefusal> {
+        if self.stop_reason.as_deref() != Some("refusal")
+            || !ProviderRefusal::answer_is_empty(content)
+        {
+            return None;
+        }
+        let details = self.stop_details.clone().unwrap_or_default();
+        Some(ProviderRefusal {
+            category: details.category,
+            explanation: details.explanation,
+        })
+    }
+}
+
+/// What the stream reported about the whole message so far: token usage and
+/// why the model stopped.
+#[derive(Debug, Default)]
+struct MessageState {
+    usage: AnthropicUsage,
+    stop: StopInfo,
+}
+
 /// Usage information from Anthropic API
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct AnthropicUsage {
     #[serde(default)]
     input_tokens: u32,
@@ -480,7 +530,12 @@ enum StreamEvent {
         common: StreamEventCommon,
     },
     #[serde(rename = "message_delta")]
-    MessageDelta { usage: AnthropicUsage },
+    MessageDelta {
+        #[serde(default)]
+        usage: AnthropicUsage,
+        #[serde(default)]
+        delta: StopInfo,
+    },
     #[serde(rename = "message_stop")]
     MessageStop,
     #[serde(rename = "ping")]
@@ -700,6 +755,7 @@ impl AnthropicClient {
 
             let anthropic_response: AnthropicResponse = serde_json::from_str(&body)
                 .map_err(|e| anyhow::anyhow!("Failed to parse recorded response body: {e}"))?;
+            check_refusal(&anthropic_response)?;
 
             let content = anthropic_response.content;
             let usage = Usage {
@@ -794,6 +850,7 @@ impl AnthropicClient {
 
             let anthropic_response: AnthropicResponse = serde_json::from_str(&response_text)
                 .map_err(|e| ApiError::Unknown(format!("Failed to parse response: {e}")))?;
+            check_refusal(&anthropic_response)?;
 
             // Convert AnthropicResponse to LLMResponse
             let llm_response = LLMResponse {
@@ -847,18 +904,13 @@ impl AnthropicClient {
         let mut blocks: Vec<ContentBlock> = Vec::new();
         let mut current_content = String::new();
         let mut line_buffer = String::new();
-        let mut usage = AnthropicUsage {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-        };
+        let mut message = MessageState::default();
 
         fn process_chunk(
             chunk: &[u8],
             line_buffer: &mut String,
             blocks: &mut Vec<ContentBlock>,
-            usage: &mut AnthropicUsage,
+            message: &mut MessageState,
             current_content: &mut String,
             callback: &StreamingCallback,
             recorder: &Option<APIRecorder>,
@@ -871,7 +923,7 @@ impl AnthropicClient {
                         process_sse_line(
                             line_buffer,
                             blocks,
-                            usage,
+                            message,
                             current_content,
                             callback,
                             recorder,
@@ -888,13 +940,14 @@ impl AnthropicClient {
         fn process_sse_line(
             line: &str,
             blocks: &mut Vec<ContentBlock>,
-            usage: &mut AnthropicUsage,
+            message: &mut MessageState,
             current_content: &mut String,
             callback: &StreamingCallback,
             recorder: &Option<APIRecorder>,
         ) -> Result<()> {
             if let Some(data) = line.strip_prefix("data: ") {
                 debug!("Received stream event: {}", data);
+                let MessageState { usage, stop } = message;
                 // Record the raw SSE line if recorder is available
                 if let Some(recorder) = &recorder {
                     recorder.record_chunk(line)?;
@@ -953,7 +1006,13 @@ impl AnthropicClient {
                             usage.cache_read_input_tokens = message.usage.cache_read_input_tokens;
                             return Ok(());
                         }
-                        StreamEvent::MessageDelta { usage: delta_usage } => {
+                        StreamEvent::MessageDelta {
+                            usage: delta_usage,
+                            delta,
+                        } => {
+                            if delta.stop_reason.is_some() {
+                                *stop = delta.clone();
+                            }
                             // Use max() to ensure counts never decrease during streaming
                             usage.input_tokens = usage.input_tokens.max(delta_usage.input_tokens);
                             usage.output_tokens = delta_usage.output_tokens;
@@ -1129,7 +1188,7 @@ impl AnthropicClient {
                 utf8.decode(&chunk)?.as_bytes(),
                 &mut line_buffer,
                 &mut blocks,
-                &mut usage,
+                &mut message,
                 &mut current_content,
                 callback,
                 recorder,
@@ -1179,7 +1238,7 @@ impl AnthropicClient {
             process_sse_line(
                 &line_buffer,
                 &mut blocks,
-                &mut usage,
+                &mut message,
                 &mut current_content,
                 callback,
                 recorder,
@@ -1201,6 +1260,16 @@ impl AnthropicClient {
                     }
                 }
             }
+        }
+
+        // A refusal arrives as a well-formed, successful stream without
+        // content; report its reason instead of an empty answer.
+        let MessageState { usage, stop } = message;
+        if let Some(refusal) = stop.refusal(&blocks) {
+            if let Some(recorder) = recorder {
+                recorder.end_recording()?;
+            }
+            return Err(refusal.into());
         }
 
         // Send StreamingComplete to indicate streaming has finished
@@ -1227,6 +1296,19 @@ impl AnthropicClient {
             },
             rate_limits,
         ))
+    }
+}
+
+/// Fail with the provider's refusal when a non-streaming response was
+/// refused without content.
+fn check_refusal(response: &AnthropicResponse) -> Result<()> {
+    let stop = StopInfo {
+        stop_reason: response.stop_reason.clone(),
+        stop_details: response.stop_details.clone(),
+    };
+    match stop.refusal(&response.content) {
+        Some(refusal) => Err(refusal.into()),
+        None => Ok(()),
     }
 }
 
@@ -1337,6 +1419,133 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    /// Stream the given SSE `data:` payloads through the Anthropic parser.
+    async fn stream_events(events: &[serde_json::Value]) -> Result<LLMResponse> {
+        let client = AnthropicClient::new(
+            "test_key".to_string(),
+            "claude-test".to_string(),
+            AnthropicClient::default_base_url(),
+        );
+        let chunks = events
+            .iter()
+            .map(|event| crate::recording::RecordedChunk {
+                data: format!("data: {event}"),
+                timestamp_ms: 0,
+            })
+            .collect();
+        let mut stream = PlaybackChunkStream::new(chunks, true);
+        let callback: StreamingCallback = Box::new(|_| Ok(()));
+        client
+            .process_chunk_stream_without_recording(
+                &mut stream,
+                &callback,
+                AnthropicRateLimitInfo::default(),
+            )
+            .await
+            .map(|(response, _)| response)
+    }
+
+    fn message_start() -> serde_json::Value {
+        json!({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-test",
+            "content": [], "usage": {"input_tokens": 10, "output_tokens": 1}
+        }})
+    }
+
+    /// A policy refusal arrives as a successful stream without content; its
+    /// reason must reach the user instead of an "empty response".
+    #[tokio::test]
+    async fn streamed_refusal_is_reported_with_its_explanation() {
+        let error = stream_events(&[
+            message_start(),
+            json!({"type": "message_delta",
+                "delta": {"stop_reason": "refusal", "stop_details": {
+                    "type": "refusal", "category": "cyber",
+                    "explanation": "This request was blocked under the Usage Policy."
+                }},
+                "usage": {"output_tokens": 0}}),
+            json!({"type": "message_stop"}),
+        ])
+        .await
+        .expect_err("a refusal is an error");
+
+        let refusal = error
+            .downcast_ref::<ProviderRefusal>()
+            .expect("typed refusal");
+        assert_eq!(refusal.category.as_deref(), Some("cyber"));
+        assert_eq!(
+            error.to_string(),
+            "The provider refused this request (cyber content policy): \
+             This request was blocked under the Usage Policy."
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_refusal_without_details_has_a_generic_message() {
+        let error = stream_events(&[
+            message_start(),
+            json!({"type": "message_delta", "delta": {"stop_reason": "refusal"},
+                "usage": {"output_tokens": 0}}),
+            json!({"type": "message_stop"}),
+        ])
+        .await
+        .expect_err("a refusal is an error");
+        assert!(error.is::<ProviderRefusal>());
+        assert!(
+            error
+                .to_string()
+                .starts_with("The provider refused this request"),
+            "{error}"
+        );
+    }
+
+    /// Normal stop reasons keep returning the streamed content.
+    #[tokio::test]
+    async fn streamed_end_turn_returns_the_content() {
+        let response = stream_events(&[
+            message_start(),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": "Hello"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 3}}),
+            json!({"type": "message_stop"}),
+        ])
+        .await
+        .expect("a normal answer");
+        assert_eq!(response.content.len(), 1);
+        assert!(matches!(&response.content[0], ContentBlock::Text { text, .. } if text == "Hello"));
+        assert_eq!(response.usage.output_tokens, 3);
+    }
+
+    #[test]
+    fn non_streaming_refusal_is_reported() {
+        let body = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-test",
+            "content": [],
+            "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": "cyber", "explanation": "Blocked."},
+            "usage": {"input_tokens": 10, "output_tokens": 0}
+        });
+        let response: AnthropicResponse = serde_json::from_value(body).unwrap();
+        let error = check_refusal(&response).expect_err("a refusal is an error");
+        assert_eq!(
+            error.to_string(),
+            "The provider refused this request (cyber content policy): Blocked."
+        );
+
+        let body = json!({
+            "id": "msg_2", "type": "message", "role": "assistant", "model": "claude-test",
+            "content": [{"type": "text", "text": "Hi"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 1}
+        });
+        let response: AnthropicResponse = serde_json::from_value(body).unwrap();
+        assert!(check_refusal(&response).is_ok());
+    }
 
     /// Test per-request cache marker placement (stateless): leading marker on
     /// the last message, trailing marker directly before the last assistant

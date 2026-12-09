@@ -506,6 +506,62 @@ pub enum ApiError {
     Unknown(String),
 }
 
+/// The provider declined to answer the request under its usage or content
+/// policy. The HTTP request itself succeeded, but the answer carries no
+/// content, only the reason for the refusal.
+///
+/// A refusal depends only on the request content, so sending the same
+/// request again is refused again. Retry logic must treat this error as
+/// permanent and show it to the user once.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProviderRefusal {
+    /// The policy area the provider names, for example `cyber`.
+    pub category: Option<String>,
+    /// The provider's human-readable explanation.
+    pub explanation: Option<String>,
+}
+
+impl std::fmt::Display for ProviderRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let category = self.category.as_deref().filter(|c| !c.trim().is_empty());
+        let explanation = self
+            .explanation
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty());
+        write!(f, "The provider refused this request")?;
+        match (category, explanation) {
+            (Some(category), Some(explanation)) => {
+                write!(f, " ({category} content policy): {explanation}")
+            }
+            (Some(category), None) => write!(f, " ({category} content policy)."),
+            (None, Some(explanation)) => write!(f, ": {explanation}"),
+            (None, None) => write!(
+                f,
+                " under its usage policy. Sending the same request again would be refused again."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProviderRefusal {}
+
+impl ProviderRefusal {
+    /// Whether an answer has nothing the user or the agent could use: no
+    /// text and no tool call. Reasoning alone does not count, because the
+    /// turn would end without a reply. A refusal that comes with such an
+    /// answer is reported as an error instead of an empty reply.
+    pub fn answer_is_empty(content: &[ContentBlock]) -> bool {
+        content.iter().all(|block| match block {
+            ContentBlock::Text { text, .. } => text.trim().is_empty(),
+            ContentBlock::ToolUse { .. } | ContentBlock::Image { .. } => false,
+            ContentBlock::Thinking { .. }
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::ToolResult { .. } => true,
+        })
+    }
+}
+
 /// Context wrapper for API errors that includes rate limit information
 #[derive(Debug, thiserror::Error)]
 #[error("{error}")]

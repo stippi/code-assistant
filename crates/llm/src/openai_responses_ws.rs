@@ -65,7 +65,7 @@ use tracing::{debug, info, warn};
 
 // Re-export types shared with the HTTP provider
 use crate::openai_responses::{
-    PromptCacheBreakpoint, function_tool, model_supports_explicit_cache,
+    PromptCacheBreakpoint, function_tool, model_supports_explicit_cache, refusal_error,
     request_encrypted_reasoning,
 };
 
@@ -312,7 +312,30 @@ enum WsResponseOutputItem {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WsResponseOutputContent {
-    OutputText { text: String },
+    OutputText {
+        text: String,
+    },
+    /// The model declined to answer; `refusal` is its explanation.
+    Refusal {
+        refusal: String,
+    },
+}
+
+impl WsResponseOutputItem {
+    /// The refusal text of a message that holds one.
+    fn refusal(&self) -> Option<String> {
+        let Self::Message { content, .. } = self else {
+            return None;
+        };
+        let refusals: Vec<&str> = content
+            .iter()
+            .filter_map(|part| match part {
+                WsResponseOutputContent::Refusal { refusal } => Some(refusal.as_str()),
+                WsResponseOutputContent::OutputText { .. } => None,
+            })
+            .collect();
+        (!refusals.is_empty()).then(|| refusals.join("\n"))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1041,6 +1064,8 @@ impl OpenAIResponsesWsClient {
         let mut active_function_calls: HashMap<String, FunctionCallInfo> = HashMap::new();
         let mut block_start_times: HashMap<String, SystemTime> = HashMap::new();
         let mut reasoning_state = ReasoningState::default();
+        // The model's refusal text, when it declined to answer.
+        let mut refusal: Option<String> = None;
 
         loop {
             let frame = tokio::time::timeout(idle_timeout, rx.recv())
@@ -1208,6 +1233,9 @@ impl OpenAIResponsesWsClient {
                                 let now = SystemTime::now();
                                 let output_item: WsResponseOutputItem =
                                     serde_json::from_value(item_data.clone())?;
+                                if let Some(text) = output_item.refusal() {
+                                    refusal = Some(text);
+                                }
 
                                 let item_id = item_data
                                     .get("id")
@@ -1289,6 +1317,14 @@ impl OpenAIResponsesWsClient {
                             // completion notice.
                             progress.finished = true;
 
+                            // A refused response can complete without
+                            // content; report why instead of an empty answer.
+                            if let Some(refusal) =
+                                refusal_error(&content_blocks, refusal.take(), None)
+                            {
+                                return Err(refusal.into());
+                            }
+
                             if let Some(cb) = streaming_callback {
                                 cb(&StreamingChunk::StreamingComplete)?;
                             }
@@ -1336,6 +1372,11 @@ impl OpenAIResponsesWsClient {
                                 .and_then(|d| d.get("reason"))
                                 .and_then(|r| r.as_str())
                                 .unwrap_or("unknown");
+                            if let Some(refusal) =
+                                refusal_error(&content_blocks, refusal.take(), Some(reason))
+                            {
+                                return Err(refusal.into());
+                            }
                             bail!("Response incomplete: {}", reason);
                         }
                         _ => {
@@ -1556,6 +1597,9 @@ fn convert_output_items(output: Vec<WsResponseOutputItem>) -> Vec<ContentBlock> 
                                 end_time: None,
                             });
                         }
+                        // Reported as an error by `process_ws_stream` when
+                        // nothing else was answered.
+                        WsResponseOutputContent::Refusal { .. } => {}
                     }
                 }
             }
@@ -1663,7 +1707,7 @@ impl LLMProvider for OpenAIResponsesWsClient {
                     let err_msg = e.to_string();
 
                     if should_retry(
-                        is_retryable_request_error(&err_msg),
+                        !e.is::<ProviderRefusal>() && is_retryable_request_error(&err_msg),
                         attempts,
                         max_retries,
                         streamed_output.load(Ordering::Relaxed),
@@ -2399,6 +2443,35 @@ mod tests {
         let (result, progress) = read_stream(vec![created(), failed], None).await;
         assert!(result.is_err());
         assert!(progress.finished, "a failed response sends nothing more");
+    }
+
+    #[tokio::test]
+    async fn test_refused_response_is_reported_as_a_refusal() {
+        let refused_message = serde_json::json!({
+            "type": "response.output_item.done",
+            "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "I can't help with that."}]}
+        });
+        let (result, progress) =
+            read_stream(vec![created(), refused_message, completed()], None).await;
+        let err = result.unwrap_err();
+        assert!(err.is::<ProviderRefusal>(), "{err:#}");
+        assert_eq!(
+            err.to_string(),
+            "The provider refused this request: I can't help with that."
+        );
+        assert!(progress.finished, "the refusal ends the response cleanly");
+    }
+
+    #[tokio::test]
+    async fn test_content_filtered_response_is_reported_as_a_refusal() {
+        let incomplete = serde_json::json!({
+            "type": "response.incomplete",
+            "response": {"id": "resp_1", "incomplete_details": {"reason": "content_filter"}}
+        });
+        let (result, _) = read_stream(vec![created(), incomplete], None).await;
+        let err = result.unwrap_err();
+        assert!(err.is::<ProviderRefusal>(), "{err:#}");
     }
 
     #[tokio::test]
