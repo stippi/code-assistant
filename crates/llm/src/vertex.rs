@@ -180,7 +180,12 @@ struct GenerationConfig {
 
 #[derive(Debug, Deserialize)]
 struct VertexResponse {
+    /// Missing when the provider blocked the prompt; `prompt_feedback` then
+    /// says why.
+    #[serde(default)]
     candidates: Vec<VertexCandidate>,
+    #[serde(rename = "promptFeedback", default)]
+    prompt_feedback: Option<VertexPromptFeedback>,
     #[serde(rename = "usageMetadata")]
     usage_metadata: Option<VertexUsageMetadata>,
     #[serde(rename = "modelVersion")]
@@ -210,20 +215,107 @@ struct VertexUsageMetadata {
     prompt_tokens_details: Option<serde_json::Value>,
 }
 
+/// The provider's verdict on the prompt. `block_reason` is set when it
+/// refused to answer the prompt at all, for example `SAFETY` or
+/// `PROHIBITED_CONTENT`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VertexPromptFeedback {
+    #[serde(default)]
+    block_reason: Option<String>,
+    #[serde(default)]
+    block_reason_message: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct VertexCandidate {
+    /// Missing or without parts when a filter stopped the candidate.
+    #[serde(default)]
     content: VertexContent,
     #[serde(rename = "finishReason")]
-    #[allow(dead_code)]
     finish_reason: Option<String>,
+    /// The provider's explanation for `finish_reason`, when it gives one.
+    #[serde(rename = "finishMessage", default)]
+    finish_message: Option<String>,
     #[allow(dead_code)]
     index: Option<u32>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct VertexContent {
+    #[serde(default)]
     parts: Vec<VertexPart>,
+    #[serde(default)]
     role: String,
+}
+
+/// Candidate finish reasons that mean a content filter or policy stopped the
+/// answer, as opposed to a normal end (`STOP`) or a length limit
+/// (`MAX_TOKENS`).
+const VERTEX_BLOCKING_FINISH_REASONS: &[&str] = &[
+    "SAFETY",
+    "RECITATION",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
+    "IMAGE_OTHER",
+    "OTHER",
+];
+
+/// Join a reason code and the provider's optional message into the
+/// explanation of a `ProviderRefusal`.
+fn vertex_block_explanation(what: &str, reason: &str, message: Option<&str>) -> String {
+    match message.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(message) => format!("{what} ({reason}) — {message}"),
+        None => format!("{what} ({reason})."),
+    }
+}
+
+impl VertexResponse {
+    /// The block this response reports: the provider blocked the prompt
+    /// (`promptFeedback.blockReason`), or a filter stopped the first
+    /// candidate (a blocking `finishReason`). Whether it replaces the answer
+    /// depends on whether the answer has usable content; see
+    /// `vertex_refusal`.
+    fn block(&self) -> Option<ProviderRefusal> {
+        if let Some(feedback) = &self.prompt_feedback
+            && let Some(reason) = feedback.block_reason.as_deref()
+        {
+            return Some(ProviderRefusal {
+                category: None,
+                explanation: Some(vertex_block_explanation(
+                    "the prompt was blocked",
+                    reason,
+                    feedback.block_reason_message.as_deref(),
+                )),
+            });
+        }
+        let candidate = self.candidates.first()?;
+        let reason = candidate.finish_reason.as_deref()?;
+        VERTEX_BLOCKING_FINISH_REASONS
+            .contains(&reason)
+            .then(|| ProviderRefusal {
+                category: None,
+                explanation: Some(vertex_block_explanation(
+                    "the response was stopped by a content filter",
+                    reason,
+                    candidate.finish_message.as_deref(),
+                )),
+            })
+    }
+}
+
+/// The refusal to report instead of `content`: the provider blocked the
+/// prompt or filtered the answer, and the answer has nothing usable. A block
+/// after a partial answer keeps that answer, as for the other providers.
+fn vertex_refusal(
+    block: Option<ProviderRefusal>,
+    content: &[ContentBlock],
+) -> Option<ProviderRefusal> {
+    block.filter(|_| ProviderRefusal::answer_is_empty(content))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -302,12 +394,95 @@ impl RateLimitHandler for VertexRateLimitInfo {
     }
 }
 
+/// Convert a non-streaming Vertex response into an `LLMResponse`. Fails with
+/// `ProviderRefusal` when the provider blocked the prompt or filtered the
+/// answer and nothing usable came back, as the streaming path does.
+fn convert_vertex_response(
+    vertex_response: VertexResponse,
+    request_id: u64,
+) -> Result<LLMResponse> {
+    let block = vertex_response.block();
+    let mut tool_counter = 0;
+    let response = LLMResponse {
+        content: vertex_response
+            .candidates
+            .into_iter()
+            .flat_map(|candidate| {
+                candidate
+                    .content
+                    .parts
+                    .into_iter()
+                    .map(|part| {
+                        if let Some(function_call) = part.function_call {
+                            tool_counter += 1;
+                            let tool_id = format!("tool-{request_id}-{tool_counter}");
+                            ContentBlock::ToolUse {
+                                id: tool_id,
+                                name: function_call.name.unwrap_or_default(),
+                                input: function_call.args.unwrap_or_default(),
+                                thought_signature: part.thought_signature.clone(),
+                                start_time: None,
+                                end_time: None,
+                            }
+                        } else if let Some(text) = part.text {
+                            // Check if this is a thinking part
+                            if part.thought == Some(true) {
+                                ContentBlock::Thinking {
+                                    thinking: text,
+                                    signature: part.thought_signature.unwrap_or_default(),
+                                    start_time: None,
+                                    end_time: None,
+                                }
+                            } else {
+                                ContentBlock::Text {
+                                    phase: None,
+                                    text,
+                                    start_time: None,
+                                    end_time: None,
+                                }
+                            }
+                        } else {
+                            // Fallback if neither function_call nor text is present
+                            ContentBlock::Text {
+                                text: "Empty response part".to_string(),
+                                phase: None,
+                                start_time: None,
+                                end_time: None,
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+        usage: if let Some(usage_metadata) = vertex_response.usage_metadata {
+            Usage {
+                input_tokens: usage_metadata.prompt_token_count,
+                output_tokens: usage_metadata.candidates_token_count,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: usage_metadata
+                    .cached_content_token_count
+                    .unwrap_or_default(),
+            }
+        } else {
+            Usage::default()
+        },
+        rate_limit_info: None,
+    };
+
+    if let Some(refusal) = vertex_refusal(block, &response.content) {
+        return Err(refusal.into());
+    }
+    Ok(response)
+}
+
 #[derive(Debug)]
 struct VertexStreamingState {
     content_blocks: Vec<ContentBlock>,
     active_tool_calls: Vec<ActiveVertexToolCall>,
     tool_counter: u32,
     last_usage: Option<VertexUsageMetadata>,
+    /// The last block the stream reported; see `VertexResponse::block`.
+    block: Option<ProviderRefusal>,
 }
 
 impl VertexStreamingState {
@@ -317,6 +492,7 @@ impl VertexStreamingState {
             active_tool_calls: Vec::new(),
             tool_counter: 0,
             last_usage: None,
+            block: None,
         }
     }
 }
@@ -1112,73 +1288,7 @@ impl VertexClient {
         let vertex_response: VertexResponse = serde_json::from_str(&response_text)
             .map_err(|e| ApiError::Unknown(format!("Failed to parse response: {e}")))?;
 
-        // Convert to our generic LLMResponse format
-        let mut tool_counter = 0;
-        let response = LLMResponse {
-            content: vertex_response
-                .candidates
-                .into_iter()
-                .flat_map(|candidate| {
-                    candidate
-                        .content
-                        .parts
-                        .into_iter()
-                        .map(|part| {
-                            if let Some(function_call) = part.function_call {
-                                tool_counter += 1;
-                                let tool_id = format!("tool-{request_id}-{tool_counter}");
-                                ContentBlock::ToolUse {
-                                    id: tool_id,
-                                    name: function_call.name.unwrap_or_default(),
-                                    input: function_call.args.unwrap_or_default(),
-                                    thought_signature: part.thought_signature.clone(),
-                                    start_time: None,
-                                    end_time: None,
-                                }
-                            } else if let Some(text) = part.text {
-                                // Check if this is a thinking part
-                                if part.thought == Some(true) {
-                                    ContentBlock::Thinking {
-                                        thinking: text,
-                                        signature: part.thought_signature.unwrap_or_default(),
-                                        start_time: None,
-                                        end_time: None,
-                                    }
-                                } else {
-                                    ContentBlock::Text {
-                                        phase: None,
-                                        text,
-                                        start_time: None,
-                                        end_time: None,
-                                    }
-                                }
-                            } else {
-                                // Fallback if neither function_call nor text is present
-                                ContentBlock::Text {
-                                    text: "Empty response part".to_string(),
-                                    phase: None,
-                                    start_time: None,
-                                    end_time: None,
-                                }
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect(),
-            usage: if let Some(usage_metadata) = vertex_response.usage_metadata {
-                Usage {
-                    input_tokens: usage_metadata.prompt_token_count,
-                    output_tokens: usage_metadata.candidates_token_count,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: usage_metadata
-                        .cached_content_token_count
-                        .unwrap_or_default(),
-                }
-            } else {
-                Usage::default()
-            },
-            rate_limit_info: None,
-        };
+        let response = convert_vertex_response(vertex_response, request_id)?;
 
         Ok((response, rate_limits))
     }
@@ -1247,6 +1357,22 @@ impl VertexClient {
         let response = utils::check_response_error::<VertexRateLimitInfo>(response).await?;
         let rate_limits = VertexRateLimitInfo::from_response(&response);
 
+        let mut chunk_stream = crate::streaming::HttpChunkStream::new(response);
+        let response = self
+            .process_chunk_stream(&mut chunk_stream, request_id, streaming_callback)
+            .await?;
+        Ok((response, rate_limits))
+    }
+
+    /// Parse a Vertex SSE stream into a response, streaming its content to
+    /// `callback`. Fails with `ProviderRefusal` when the provider blocked the
+    /// prompt or filtered the answer and nothing usable came back.
+    async fn process_chunk_stream(
+        &self,
+        chunk_stream: &mut dyn crate::streaming::ChunkStream,
+        request_id: u64,
+        callback: &StreamingCallback,
+    ) -> Result<LLMResponse> {
         let mut state = VertexStreamingState::new();
         let mut line_buffer = String::new();
 
@@ -1264,6 +1390,11 @@ impl VertexClient {
                     recorder.record_chunk(data)?;
                 }
                 if let Ok(response) = serde_json::from_str::<VertexResponse>(data) {
+                    // Remember a blocked prompt or a filtered candidate; the
+                    // end of the stream decides whether it replaces the answer.
+                    if let Some(block) = response.block() {
+                        state.block = Some(block);
+                    }
                     // Always update usage metadata if present (including final responses)
                     if let Some(usage_metadata) = response.usage_metadata {
                         state.last_usage = Some(usage_metadata);
@@ -1351,8 +1482,6 @@ impl VertexClient {
         };
 
         let mut utf8 = crate::streaming::Utf8Decoder::default();
-        use crate::streaming::ChunkStream;
-        let mut chunk_stream = crate::streaming::HttpChunkStream::new(response);
         while let Some(chunk) = chunk_stream.next_chunk().await? {
             let chunk_str = utf8.decode(&chunk)?;
 
@@ -1362,7 +1491,7 @@ impl VertexClient {
                         match process_sse_line(
                             &line_buffer,
                             &mut state,
-                            streaming_callback,
+                            callback,
                             request_id,
                             &self.recorder,
                         ) {
@@ -1395,42 +1524,48 @@ impl VertexClient {
             process_sse_line(
                 &line_buffer,
                 &mut state,
-                streaming_callback,
+                callback,
                 request_id,
                 &self.recorder,
             )?;
         }
 
-        finish_open_vertex_tool_calls(&mut state, streaming_callback)?;
+        finish_open_vertex_tool_calls(&mut state, callback)?;
         finish_last_block(&mut state.content_blocks);
 
+        // A blocked prompt or filtered answer arrives as a successful stream
+        // without content; report its reason instead of an empty answer.
+        if let Some(refusal) = vertex_refusal(state.block.take(), &state.content_blocks) {
+            if let Some(recorder) = &self.recorder {
+                recorder.end_recording()?;
+            }
+            return Err(refusal.into());
+        }
+
         // Send StreamingComplete to indicate streaming has finished
-        streaming_callback(&StreamingChunk::StreamingComplete)?;
+        callback(&StreamingChunk::StreamingComplete)?;
 
         // End recording if a recorder is available
         if let Some(recorder) = &self.recorder {
             recorder.end_recording()?;
         }
 
-        Ok((
-            LLMResponse {
-                content: state.content_blocks,
-                usage: if let Some(usage_metadata) = state.last_usage {
-                    Usage {
-                        input_tokens: usage_metadata.prompt_token_count,
-                        output_tokens: usage_metadata.candidates_token_count,
-                        cache_creation_input_tokens: 0,
-                        cache_read_input_tokens: usage_metadata
-                            .cached_content_token_count
-                            .unwrap_or_default(),
-                    }
-                } else {
-                    Usage::default()
-                },
-                rate_limit_info: None,
+        Ok(LLMResponse {
+            content: state.content_blocks,
+            usage: if let Some(usage_metadata) = state.last_usage {
+                Usage {
+                    input_tokens: usage_metadata.prompt_token_count,
+                    output_tokens: usage_metadata.candidates_token_count,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: usage_metadata
+                        .cached_content_token_count
+                        .unwrap_or_default(),
+                }
+            } else {
+                Usage::default()
             },
-            rate_limits,
-        ))
+            rate_limit_info: None,
+        })
     }
 }
 
@@ -2121,6 +2256,181 @@ mod tests {
                 if content.is_empty() && tool_id.as_deref() == Some("tool-3-2")
         ));
 
+        Ok(())
+    }
+
+    /// Stream the given SSE `data:` payloads through the Vertex parser.
+    async fn stream_events(events: &[serde_json::Value]) -> Result<LLMResponse> {
+        let client = VertexClient::new(
+            "test_key".to_string(),
+            "gemini-test".to_string(),
+            VertexClient::default_base_url(),
+        );
+        let chunks = events
+            .iter()
+            .map(|event| crate::recording::RecordedChunk {
+                data: format!("data: {event}"),
+                timestamp_ms: 0,
+            })
+            .collect();
+        let mut stream = crate::streaming::PlaybackChunkStream::new(chunks, true);
+        let callback: StreamingCallback = Box::new(|_| Ok(()));
+        client.process_chunk_stream(&mut stream, 1, &callback).await
+    }
+
+    fn refusal_message(result: Result<LLMResponse>) -> String {
+        let error = result.expect_err("a blocked response must fail the turn");
+        assert!(error.is::<ProviderRefusal>(), "{error:#}");
+        error.to_string()
+    }
+
+    /// The body Vertex streams when it blocks the prompt: no `candidates`,
+    /// only `promptFeedback`.
+    fn prompt_blocked(reason: &str, message: Option<&str>) -> serde_json::Value {
+        let mut feedback = json!({"blockReason": reason});
+        if let Some(message) = message {
+            feedback["blockReasonMessage"] = json!(message);
+        }
+        json!({
+            "promptFeedback": feedback,
+            "usageMetadata": {"trafficType": "ON_DEMAND"},
+            "modelVersion": "gemini-test",
+            "createTime": "2026-12-09T10:00:00.000000Z",
+            "responseId": "resp-1"
+        })
+    }
+
+    fn candidate(parts: serde_json::Value, finish_reason: Option<&str>) -> serde_json::Value {
+        let mut candidate = json!({"content": {"role": "model", "parts": parts}});
+        if let Some(reason) = finish_reason {
+            candidate["finishReason"] = json!(reason);
+        }
+        json!({
+            "candidates": [candidate],
+            "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 3}
+        })
+    }
+
+    fn text_of(response: &LLMResponse) -> String {
+        response
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A blocked prompt arrives as a successful stream with a body that has
+    /// no `candidates`; its reason must reach the user instead of an empty
+    /// answer.
+    #[tokio::test]
+    async fn streamed_prompt_block_is_reported_with_its_reason_and_message() {
+        let message = refusal_message(
+            stream_events(&[prompt_blocked(
+                "SAFETY",
+                Some("The prompt is blocked due to safety"),
+            )])
+            .await,
+        );
+        assert_eq!(
+            message,
+            "The provider refused this request: the prompt was blocked (SAFETY) — \
+             The prompt is blocked due to safety"
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_prompt_block_without_message_names_the_reason() {
+        let message =
+            refusal_message(stream_events(&[prompt_blocked("PROHIBITED_CONTENT", None)]).await);
+        assert_eq!(
+            message,
+            "The provider refused this request: the prompt was blocked (PROHIBITED_CONTENT)."
+        );
+    }
+
+    /// A filtered candidate keeps `candidates` but has a blocking
+    /// `finishReason` and no parts.
+    #[tokio::test]
+    async fn streamed_safety_finish_reason_without_content_is_reported() {
+        let message = refusal_message(stream_events(&[candidate(json!([]), Some("SAFETY"))]).await);
+        assert!(message.contains("(SAFETY)"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn streamed_safety_candidate_without_content_object_is_reported() {
+        let event = json!({
+            "candidates": [{"finishReason": "RECITATION", "finishMessage": "Matches a source."}]
+        });
+        let message = refusal_message(stream_events(&[event]).await);
+        assert!(
+            message.contains("(RECITATION) — Matches a source."),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_normal_answer_is_unaffected() -> Result<()> {
+        let response = stream_events(&[
+            candidate(json!([{"text": "Hello"}]), None),
+            candidate(json!([{"text": " world"}]), Some("STOP")),
+        ])
+        .await?;
+        assert_eq!(text_of(&response), "Hello world");
+        assert_eq!(response.usage.input_tokens, 12);
+        Ok(())
+    }
+
+    /// A filter that stops the answer after some text keeps that text, as
+    /// for the other providers.
+    #[tokio::test]
+    async fn streamed_filter_after_partial_answer_keeps_the_answer() -> Result<()> {
+        let response = stream_events(&[
+            candidate(json!([{"text": "Partial"}]), None),
+            candidate(json!([]), Some("SAFETY")),
+        ])
+        .await?;
+        assert_eq!(text_of(&response), "Partial");
+        Ok(())
+    }
+
+    fn convert(body: serde_json::Value) -> Result<LLMResponse> {
+        convert_vertex_response(serde_json::from_value(body)?, 1)
+    }
+
+    #[test]
+    fn non_streaming_prompt_block_is_reported() {
+        let message = refusal_message(convert(prompt_blocked(
+            "SAFETY",
+            Some("The prompt is blocked due to safety"),
+        )));
+        assert!(
+            message.ends_with("(SAFETY) — The prompt is blocked due to safety"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn non_streaming_safety_finish_reason_without_content_is_reported() {
+        let message = refusal_message(convert(candidate(json!([]), Some("PROHIBITED_CONTENT"))));
+        assert!(message.contains("(PROHIBITED_CONTENT)"), "{message}");
+    }
+
+    #[test]
+    fn non_streaming_normal_answer_is_unaffected() -> Result<()> {
+        let response = convert(candidate(json!([{"text": "Hello"}]), Some("STOP")))?;
+        assert_eq!(text_of(&response), "Hello");
+        Ok(())
+    }
+
+    /// Only filter and policy reasons count as a block; an empty answer cut
+    /// off by the length limit is left to the generic empty-response check.
+    #[test]
+    fn max_tokens_without_content_is_not_a_refusal() -> Result<()> {
+        let response = convert(candidate(json!([]), Some("MAX_TOKENS")))?;
+        assert!(response.content.is_empty());
         Ok(())
     }
 }
