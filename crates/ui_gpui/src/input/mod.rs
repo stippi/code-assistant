@@ -17,6 +17,7 @@ use base64::Engine;
 use code_assistant_core::persistence::{DraftAttachment, MessageEdit};
 use code_assistant_core::session::effort::EffortChoice;
 use code_assistant_core::ui::ui_events::{BuiltinToolToggle, McpServerHealth, McpServerToggle};
+use code_assistant_core::utils::dropped_files::{self, DroppedFile};
 use effort_selector::{EffortSelector, EffortSelectorEvent};
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, Textarea, TextareaState,
@@ -300,7 +301,6 @@ impl InputArea {
     }
 
     /// Put the keyboard focus into the text field.
-    #[cfg(test)]
     pub(crate) fn focus_text(&self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.text_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
@@ -577,6 +577,72 @@ impl InputArea {
         }
         self.attachments.push(attachment);
         self.rebuild_attachment_views(cx);
+        self.emit_content_changed(cx);
+        cx.notify();
+    }
+
+    /// Files dropped on the chat, each with the path that names it for the
+    /// model. Small text files and images are attached; anything else is
+    /// mentioned by its path in the text. The files are read off the UI
+    /// thread.
+    pub fn add_dropped_files(
+        &mut self,
+        files: Vec<(std::path::PathBuf, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() || files.is_empty() {
+            return;
+        }
+        let prepared = cx.background_spawn(async move {
+            files
+                .iter()
+                .map(|(path, label)| dropped_files::prepare_dropped_file(path, label))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let prepared = prepared.await;
+            this.update_in(cx, |this, window, cx| {
+                this.apply_dropped_files(prepared, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply_dropped_files(
+        &mut self,
+        prepared: Vec<DroppedFile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() {
+            return;
+        }
+        let mut references = Vec::new();
+        let attached_before = self.attachments.len();
+        for file in prepared {
+            match file {
+                DroppedFile::Attachment(attachment) => self.attachments.push(attachment),
+                DroppedFile::Reference(label) => references.push(label),
+            }
+        }
+        if !references.is_empty() {
+            self.text_input.update(cx, |input, cx| {
+                let value = input.value();
+                let gap = if value.is_empty() || value.ends_with(char::is_whitespace) {
+                    ""
+                } else {
+                    " "
+                };
+                let text = format!("{gap}{} ", dropped_files::mention(&references));
+                input.insert(&text, window, cx);
+            });
+        }
+        if self.attachments.len() > attached_before {
+            self.rebuild_attachment_views(cx);
+        }
+        self.focus_text(window, cx);
         self.emit_content_changed(cx);
         cx.notify();
     }
@@ -1460,6 +1526,33 @@ mod tests {
             .detach();
         });
         log
+    }
+
+    #[gpui_kit::test]
+    fn dropped_files_are_attached_or_mentioned(cx: &mut TestAppContext) {
+        let (area, cx) = input_area(cx);
+        type_text(&area, cx, "Look at");
+        let attachment = DraftAttachment::File {
+            content: "fn main() {}\n".into(),
+            filename: "src/main.rs".into(),
+            mime_type: "text/plain".into(),
+        };
+        area.update_in(cx, |area, window, cx| {
+            area.apply_dropped_files(
+                vec![
+                    DroppedFile::Attachment(attachment.clone()),
+                    DroppedFile::Reference("docs/spec.pdf".into()),
+                    DroppedFile::Reference("/tmp/a b.zip".into()),
+                ],
+                window,
+                cx,
+            )
+        });
+        assert_eq!(text(&area, cx), "Look at `docs/spec.pdf` `/tmp/a b.zip` ");
+        area.read_with(cx, |area, _| {
+            assert_eq!(area.attachments, vec![attachment]);
+            assert_eq!(area.attachment_views.len(), 1);
+        });
     }
 
     #[gpui_kit::test]
