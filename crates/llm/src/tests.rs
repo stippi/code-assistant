@@ -1400,3 +1400,55 @@ async fn test_anthropic_tool_search_rejection_outlives_the_client() -> Result<()
     assert!(!requests[2].to_string().contains("defer_loading"));
     Ok(())
 }
+
+/// Azure OpenAI rejects a prompt its content filter blocks with status 400.
+/// The user sees the provider's explanation as a refusal, and the request is
+/// sent only once.
+#[tokio::test]
+async fn test_openai_content_filter_rejection_is_a_refusal_without_retry() -> Result<()> {
+    let attempts = Arc::new(Mutex::new(0));
+    let counter = attempts.clone();
+    let app = Router::new().route(
+        "/*path",
+        post(move || {
+            let counter = counter.clone();
+            async move {
+                *counter.lock().unwrap() += 1;
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": {
+                        "message": "The prompt was filtered.",
+                        "code": "content_filter", "status": 400,
+                        "innererror": {
+                            "code": "ResponsibleAIPolicyViolation",
+                            "content_filter_result": {"jailbreak": {"filtered": true}}
+                        }
+                    }})),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut client = OpenAIClient::new("test-key".to_string(), "gpt-test".to_string(), base_url);
+    let error = client
+        .send_message(
+            LLMRequest {
+                messages: vec![Message::new_user("Hello")],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("a filtered prompt fails");
+
+    assert!(error.is::<ProviderRefusal>(), "{error:#}");
+    assert_eq!(
+        error.to_string(),
+        "The provider refused this request (jailbreak content policy): The prompt was filtered."
+    );
+    assert_eq!(*attempts.lock().unwrap(), 1);
+    Ok(())
+}

@@ -1,6 +1,6 @@
 use crate::{
-    ApiError, ApiErrorContext, RateLimitHandler, RetryPolicy, StreamingCallback, StreamingChunk,
-    retry::RetriesExhausted,
+    ApiError, ApiErrorContext, ProviderRefusal, RateLimitHandler, RetryPolicy, StreamingCallback,
+    StreamingChunk, retry::RetriesExhausted,
 };
 use anyhow::Result;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -176,6 +176,12 @@ pub async fn check_response_error<T: RateLimitHandler + std::fmt::Debug + Send +
         .await
         .map_err(|e| ApiError::NetworkError(e.to_string()))?;
 
+    if status == StatusCode::BAD_REQUEST
+        && let Some(refusal) = content_filter_refusal(&response_text)
+    {
+        return Err(refusal.into());
+    }
+
     let error = match status {
         StatusCode::TOO_MANY_REQUESTS => ApiError::RateLimit(response_text),
         StatusCode::UNAUTHORIZED => ApiError::Authentication(response_text),
@@ -189,6 +195,38 @@ pub async fn check_response_error<T: RateLimitHandler + std::fmt::Debug + Send +
         rate_limits: Some(rate_limits),
     }
     .into())
+}
+
+/// The refusal in the body of a rejected request, when the provider's content
+/// filter blocked the prompt. Azure OpenAI (also behind AI Core) does not
+/// answer such a prompt but rejects it with status 400 and the error code
+/// `content_filter`; `innererror.content_filter_result` names the categories
+/// that triggered.
+fn content_filter_refusal(body: &str) -> Option<ProviderRefusal> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = body.get("error")?;
+    let inner = error.get("innererror");
+    let filtered = error.get("code").and_then(|c| c.as_str()) == Some("content_filter")
+        || inner.and_then(|i| i.get("code")).and_then(|c| c.as_str())
+            == Some("ResponsibleAIPolicyViolation");
+    if !filtered {
+        return None;
+    }
+    let categories: Vec<&str> = inner
+        .and_then(|i| i.get("content_filter_result"))
+        .and_then(|r| r.as_object())
+        .into_iter()
+        .flatten()
+        .filter(|(_, result)| result.get("filtered").and_then(|f| f.as_bool()) == Some(true))
+        .map(|(category, _)| category.as_str())
+        .collect();
+    Some(ProviderRefusal {
+        category: (!categories.is_empty()).then(|| categories.join(", ")),
+        explanation: error
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_string),
+    })
 }
 
 /// Handle retryable errors and rate limiting for LLM providers: waits and
@@ -354,6 +392,46 @@ async fn announce_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The body Azure OpenAI rejects a filtered prompt with.
+    fn azure_prompt_filtered() -> serde_json::Value {
+        serde_json::json!({"error": {
+            "message": "The response was filtered due to the prompt triggering \
+                        Azure OpenAI's content management policy.",
+            "type": null, "param": "prompt", "code": "content_filter", "status": 400,
+            "innererror": {
+                "code": "ResponsibleAIPolicyViolation",
+                "content_filter_result": {
+                    "hate": {"filtered": false, "severity": "safe"},
+                    "jailbreak": {"filtered": true, "detected": true},
+                    "violence": {"filtered": false, "severity": "safe"}
+                }
+            }
+        }})
+    }
+
+    #[test]
+    fn azure_content_filter_rejection_is_a_refusal() {
+        let refusal = content_filter_refusal(&azure_prompt_filtered().to_string())
+            .expect("a filtered prompt is a refusal");
+        assert_eq!(refusal.category.as_deref(), Some("jailbreak"));
+        assert_eq!(
+            refusal.to_string(),
+            "The provider refused this request (jailbreak content policy): The response was \
+             filtered due to the prompt triggering Azure OpenAI's content management policy."
+        );
+    }
+
+    #[test]
+    fn other_bad_requests_are_not_refusals() {
+        for body in [
+            r#"{"error": {"message": "Invalid tool schema", "code": "invalid_request_error"}}"#,
+            r#"{"type": "error", "error": {"type": "invalid_request_error", "message": "x"}}"#,
+            "tool_choice is only allowed when tools are specified",
+        ] {
+            assert!(content_filter_refusal(body).is_none(), "{body}");
+        }
+    }
 
     #[derive(Debug)]
     struct NoRateLimits;

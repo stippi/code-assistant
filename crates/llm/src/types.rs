@@ -541,8 +541,9 @@ pub enum ApiError {
 }
 
 /// The provider declined to answer the request under its usage or content
-/// policy. The HTTP request itself succeeded, but the answer carries no
-/// content, only the reason for the refusal.
+/// policy. Usually the HTTP request itself succeeded, but the answer carries
+/// no content, only the reason for the refusal; Azure OpenAI instead rejects
+/// a filtered prompt with status 400 (see `utils::check_response_error`).
 ///
 /// A refusal depends only on the request content, so sending the same
 /// request again is refused again. Retry logic must treat this error as
