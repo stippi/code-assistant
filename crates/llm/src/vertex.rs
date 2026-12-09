@@ -251,7 +251,9 @@ struct VertexContent {
 
 /// Candidate finish reasons that mean a content filter or policy stopped the
 /// answer, as opposed to a normal end (`STOP`) or a length limit
-/// (`MAX_TOKENS`).
+/// (`MAX_TOKENS`). Covers the values of both the Vertex AI and the Gemini API
+/// `FinishReason` enum (`MODEL_ARMOR` exists only on Vertex, `LANGUAGE`,
+/// `ESCALATION` and `PUP_LIMITED_DISABLED` only on the Gemini API).
 const VERTEX_BLOCKING_FINISH_REASONS: &[&str] = &[
     "SAFETY",
     "RECITATION",
@@ -262,6 +264,10 @@ const VERTEX_BLOCKING_FINISH_REASONS: &[&str] = &[
     "IMAGE_PROHIBITED_CONTENT",
     "IMAGE_RECITATION",
     "IMAGE_OTHER",
+    "MODEL_ARMOR",
+    "LANGUAGE",
+    "ESCALATION",
+    "PUP_LIMITED_DISABLED",
     "OTHER",
 ];
 
@@ -2357,6 +2363,17 @@ mod tests {
     async fn streamed_safety_finish_reason_without_content_is_reported() {
         let message = refusal_message(stream_events(&[candidate(json!([]), Some("SAFETY"))]).await);
         assert!(message.contains("(SAFETY)"), "{message}");
+    }
+
+    /// Model Armor (Vertex) and account restrictions (Gemini API) stop a
+    /// candidate the same way.
+    #[tokio::test]
+    async fn streamed_model_armor_and_policy_finish_reasons_are_reported() {
+        for reason in ["MODEL_ARMOR", "PUP_LIMITED_DISABLED", "LANGUAGE"] {
+            let message =
+                refusal_message(stream_events(&[candidate(json!([]), Some(reason))]).await);
+            assert!(message.contains(&format!("({reason})")), "{message}");
+        }
     }
 
     #[tokio::test]
