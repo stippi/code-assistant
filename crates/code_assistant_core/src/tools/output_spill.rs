@@ -61,40 +61,33 @@ pub struct OutputSpill {
 }
 
 impl OutputSpill {
-    /// The default spill folder, below the data directory. Unit tests use
-    /// a folder in the temporary directory instead, so they never write to
-    /// the user's data.
-    pub fn default_root() -> PathBuf {
-        if cfg!(test) {
-            return std::env::temp_dir().join("code-assistant-test-tool-output");
-        }
-        crate::config_dir::data_dir().join(SPILL_DIR_NAME)
+    /// Spill into `root` with the default settings.
+    pub fn new(root: PathBuf) -> Self {
+        Self::with_config(root, &Default::default())
     }
 
-    /// Settings from `tools.json`, spilling into [`Self::default_root`].
-    /// Unit tests use the default settings, whatever the user configured.
-    pub fn from_config() -> Self {
-        let config = if cfg!(test) {
-            Default::default()
-        } else {
-            crate::tools::core::ToolsConfig::load_raw()
-                .map(|config| config.large_tool_output)
-                .unwrap_or_default()
-        };
+    /// Spill into `root` with the settings from `tools.json`.
+    pub fn from_config(root: PathBuf) -> Self {
+        let config = crate::tools::core::ToolsConfig::load_raw()
+            .map(|config| config.large_tool_output)
+            .unwrap_or_default();
+        Self::with_config(root, &config)
+    }
+
+    fn with_config(root: PathBuf, config: &crate::tools::config::LargeToolOutputConfig) -> Self {
         Self {
-            root: Self::default_root(),
+            root,
             threshold_bytes: config.threshold_bytes,
             retention: Duration::from_secs(config.retention_days.saturating_mul(24 * 60 * 60)),
         }
     }
 
-    /// The settings a tool call uses: those its services carry (tests
-    /// point them at a temporary folder), else [`Self::from_config`].
-    pub fn for_context(context: &ToolContext<'_>) -> Arc<Self> {
+    /// Where the agent running this tool call spills large results;
+    /// `None` when it keeps every result in the conversation.
+    pub fn for_context(context: &ToolContext<'_>) -> Option<Arc<Self>> {
         context
             .extension::<crate::tools::ToolServices>()
             .and_then(|services| services.output_spill.clone())
-            .unwrap_or_else(|| Arc::new(Self::from_config()))
     }
 
     /// The folder holding the spill files of `session_id`.
@@ -467,9 +460,8 @@ mod tests {
 
     fn spill_in(dir: &Path, threshold_bytes: usize) -> OutputSpill {
         OutputSpill {
-            root: dir.join(SPILL_DIR_NAME),
             threshold_bytes,
-            retention: Duration::from_secs(7 * 24 * 60 * 60),
+            ..OutputSpill::new(dir.join(SPILL_DIR_NAME))
         }
     }
 

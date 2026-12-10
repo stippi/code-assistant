@@ -1109,11 +1109,9 @@ impl ToolTestFixture {
         let project_manager = Arc::new(project_manager);
         let mut services = crate::tools::ToolServices::new(project_manager.clone());
         let spill_dir = Arc::new(tempfile::tempdir().expect("temporary spill folder"));
-        services.output_spill = Some(Arc::new(crate::tools::output_spill::OutputSpill {
-            root: spill_dir.path().join("tool-output"),
-            threshold_bytes: crate::tools::output_spill::DEFAULT_THRESHOLD_BYTES,
-            retention: std::time::Duration::from_secs(24 * 60 * 60),
-        }));
+        services.output_spill = Some(Arc::new(crate::tools::output_spill::OutputSpill::new(
+            spill_dir.path().join("tool-output"),
+        )));
         Self {
             project_manager,
             command_executor,
@@ -1130,9 +1128,10 @@ impl ToolTestFixture {
     /// Spill outputs larger than `threshold_bytes` to files.
     pub fn with_spill_threshold(mut self, threshold_bytes: usize) -> Self {
         self.services.output_spill = Some(Arc::new(crate::tools::output_spill::OutputSpill {
-            root: self.spill_dir.path().join("tool-output"),
             threshold_bytes,
-            retention: std::time::Duration::from_secs(24 * 60 * 60),
+            ..crate::tools::output_spill::OutputSpill::new(
+                self.spill_dir.path().join("tool-output"),
+            )
         }));
         self
     }

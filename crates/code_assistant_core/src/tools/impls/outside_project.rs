@@ -79,7 +79,8 @@ pub(crate) async fn resolve_and_approve<'p>(
     // The session's own spill files (large tool outputs saved outside the
     // project) are read without asking; nothing else is.
     let spill = (access == FileAccess::Read)
-        .then(|| crate::tools::output_spill::OutputSpill::for_context(context));
+        .then(|| crate::tools::output_spill::OutputSpill::for_context(context))
+        .flatten();
     let session_id = context.session_id.clone();
     let is_spill_file = |path: &Path| {
         spill

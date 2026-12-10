@@ -27,6 +27,7 @@ pub struct CodeAssistantToolServices {
     pub session_source: Option<Arc<dyn crate::session_query::SessionSource>>,
     pub mcp_resources: Option<Arc<mcp_client::McpResourceServers>>,
     pub seen_files: Arc<crate::tools::seen_files::SeenFiles>,
+    pub output_spill: Option<Arc<crate::tools::output_spill::OutputSpill>>,
 }
 
 impl ToolServicesProvider for CodeAssistantToolServices {
@@ -45,7 +46,7 @@ impl ToolServicesProvider for CodeAssistantToolServices {
             session_source: self.session_source.clone(),
             mcp_resources: self.mcp_resources.clone(),
             seen_files: self.seen_files.clone(),
-            output_spill: None,
+            output_spill: self.output_spill.clone(),
         })
     }
 
@@ -70,7 +71,7 @@ impl ToolServicesProvider for CodeAssistantToolServices {
             session_source: self.session_source.clone(),
             mcp_resources: self.mcp_resources.clone(),
             seen_files: self.seen_files.clone(),
-            output_spill: None,
+            output_spill: self.output_spill.clone(),
         })
     }
 }

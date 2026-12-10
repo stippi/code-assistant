@@ -2020,7 +2020,8 @@ async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> R
     let mock_llm_ref = mock_llm.clone();
     let command_executor =
         MockCommandExecutor::new(vec![Ok(CommandOutput::success(large_content.clone()))]);
-    let components = AgentComponents::new(
+    let spill_dir = tempdir()?;
+    let mut components = AgentComponents::new(
         Box::new(mock_llm),
         Arc::new(project_manager),
         Arc::new(command_executor),
@@ -2028,6 +2029,9 @@ async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> R
         Box::new(NoOpStatePersistence),
         crate::tools::test_registry(),
     );
+    components.output_spill = Some(Arc::new(crate::tools::output_spill::OutputSpill::new(
+        spill_dir.path().to_path_buf(),
+    )));
     let session_config = SessionConfig {
         init_path: Some(PathBuf::from("./test_path")),
         initial_project: String::new(),
@@ -2076,6 +2080,7 @@ async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> R
         .nth(1)
         .and_then(|rest| rest.lines().next())
         .expect("spill path in the stub");
+    assert!(PathBuf::from(path).starts_with(spill_dir.path().canonicalize()?));
     let saved = std::fs::read_to_string(path)?;
     assert!(
         saved.contains(&large_content),

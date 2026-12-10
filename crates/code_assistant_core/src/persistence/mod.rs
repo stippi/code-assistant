@@ -875,6 +875,16 @@ impl FileSessionPersistence {
         }
     }
 
+    /// Where agents write tool results too large for the conversation
+    /// (see [`crate::tools::output_spill`]), next to `sessions/`.
+    pub fn tool_output_dir(&self) -> PathBuf {
+        self.layout
+            .sessions_dir()
+            .parent()
+            .unwrap_or(self.layout.sessions_dir())
+            .join(crate::tools::output_spill::SPILL_DIR_NAME)
+    }
+
     /// Where the files of each session live.
     pub fn layout(&self) -> &SessionLayout {
         &self.layout
@@ -1240,14 +1250,11 @@ impl FileSessionPersistence {
         }
         drop(_lock);
 
-        // Large tool outputs the session saved to files go with it; they
-        // live next to `sessions/` in the same data directory.
-        if let Some(root) = self.layout.sessions_dir().parent() {
-            crate::tools::output_spill::OutputSpill::remove_session_in(
-                &root.join(crate::tools::output_spill::SPILL_DIR_NAME),
-                session_id,
-            );
-        }
+        // Large tool outputs the session saved to files go with it.
+        crate::tools::output_spill::OutputSpill::remove_session_in(
+            &self.tool_output_dir(),
+            session_id,
+        );
 
         self.remove_lifecycle(session_id)?;
 
