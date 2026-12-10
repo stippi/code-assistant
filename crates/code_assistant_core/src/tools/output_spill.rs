@@ -37,6 +37,9 @@ const PREVIEW_LINES: usize = 20;
 /// Longer preview lines are cut, so a single huge line (minified files,
 /// base64 data) cannot blow up the stub.
 const MAX_PREVIEW_LINE_CHARS: usize = 200;
+/// Longer lines are broken up in the spill file, so that reading a line
+/// range of it never brings back a huge line whole.
+const MAX_FILE_LINE_CHARS: usize = 1000;
 /// Sweep old spill files at most this often per process.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Above this total size, the oldest spill files are removed even before
@@ -122,7 +125,8 @@ impl OutputSpill {
         if !self.is_large(text) {
             return None;
         }
-        let path = match self.write(session_id, tool_name, tool_id, text) {
+        let file_text = break_long_lines(text);
+        let path = match self.write(session_id, tool_name, tool_id, &file_text) {
             Ok(path) => Some(path),
             Err(e) => {
                 warn!("Could not write the large output of {tool_name} to a file: {e}");
@@ -131,9 +135,10 @@ impl OutputSpill {
         };
         self.sweep_now_and_then();
         let bytes = text.len();
-        let lines = text.lines().count();
+        let lines = file_text.lines().count();
+        let broken_up = matches!(file_text, std::borrow::Cow::Owned(_));
         Some(SpilledToolOutput {
-            stub: render_stub(path.as_deref(), bytes, lines, text),
+            stub: render_stub(path.as_deref(), bytes, lines, broken_up, text),
             path,
             bytes,
             lines,
@@ -258,9 +263,16 @@ impl agent_core::hooks::ToolOutputSpill for OutputSpill {
 
 /// The stub the model sees instead of a spilled result: the size, where
 /// the complete result is, how to read it, and its first and last lines.
-fn render_stub(path: Option<&Path>, bytes: usize, lines: usize, text: &str) -> String {
-    let mut stub =
-        format!("[This tool result is too large to show in full: {bytes} bytes, {lines} lines. ");
+fn render_stub(
+    path: Option<&Path>,
+    bytes: usize,
+    file_lines: usize,
+    broken_up: bool,
+    text: &str,
+) -> String {
+    let mut stub = format!(
+        "[This tool result is too large to show in full: {bytes} bytes, {file_lines} lines. "
+    );
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() > 2 * PREVIEW_LINES {
         stub.push_str(&format!(
@@ -279,12 +291,19 @@ fn render_stub(path: Option<&Path>, bytes: usize, lines: usize, text: &str) -> S
     match path {
         Some(path) => {
             let path = path.display();
+            let broken_up = if broken_up {
+                format!(
+                    " Lines longer than {MAX_FILE_LINE_CHARS} characters are broken up in the file."
+                )
+            } else {
+                String::new()
+            };
             stub.push_str(&format!(
                 "[The complete result is saved in the file {path}\n\
                  Read it with read_files, using line ranges such as \"{path}:1-200\" \
                  (any project name works for this absolute path, and it needs no permission), \
                  or find the lines you need first with search_files, passing this path in `paths`. \
-                 If the file no longer exists, run the tool again.]"
+                 If the file no longer exists, run the tool again.{broken_up}]"
             ));
         }
         None => stub.push_str(
@@ -310,6 +329,35 @@ fn push_lines(out: &mut String, lines: &[&str]) {
         }
         out.push('\n');
     }
+}
+
+/// `text` with every line longer than [`MAX_FILE_LINE_CHARS`] broken up
+/// into lines of at most that many characters.
+fn break_long_lines(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text
+        .lines()
+        .any(|line| line.chars().count() > MAX_FILE_LINE_CHARS)
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + text.len() / MAX_FILE_LINE_CHARS + 1);
+    for line in text.split_inclusive('\n') {
+        let (content, ending) = match line.strip_suffix('\n') {
+            Some(content) => (content, "\n"),
+            None => (line, ""),
+        };
+        let mut chars = 0;
+        for c in content.chars() {
+            if chars == MAX_FILE_LINE_CHARS {
+                out.push('\n');
+                chars = 0;
+            }
+            out.push(c);
+            chars += 1;
+        }
+        out.push_str(ending);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// A session id (`<project-slug>/<date>-<n>`) as a relative path below
@@ -511,13 +559,42 @@ mod tests {
     #[test]
     fn the_preview_cuts_huge_lines() {
         let text = "x".repeat(1_000_000);
-        let stub = render_stub(None, text.len(), 1, &text);
+        let stub = render_stub(None, text.len(), 1, false, &text);
         assert!(stub.len() < 2 * 1024, "{} bytes", stub.len());
         assert!(stub.contains("[... 999800 more characters]"), "{stub}");
         assert!(
             stub.contains("Saving the complete result to a file failed"),
             "{stub}"
         );
+    }
+
+    #[test]
+    fn the_file_breaks_up_huge_lines_so_line_ranges_stay_small() {
+        // Minified files or base64 data come as a few huge lines; a line
+        // range of the file must not bring them back whole.
+        let temp = tempfile::tempdir().unwrap();
+        let spill = spill_in(temp.path(), 1024);
+        let huge = "é".repeat(2_500);
+        let text = format!("short\n{huge}\nend\n");
+
+        let spilled = spill
+            .spill_text(Some("p/1"), "execute_command", Some("a"), &text)
+            .unwrap();
+        let saved = std::fs::read_to_string(spilled.path.unwrap()).unwrap();
+
+        let lines: Vec<&str> = saved.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() <= MAX_FILE_LINE_CHARS),
+            "{:?}",
+            lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>()
+        );
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[1..4].concat(), huge);
+        assert_eq!(spilled.lines, 5, "the line count is the file's");
+        assert_eq!(spilled.bytes, text.len());
+        assert!(spilled.stub.contains("broken up"), "{}", spilled.stub);
     }
 
     #[test]
