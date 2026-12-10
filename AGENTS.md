@@ -226,7 +226,8 @@ Layer 5 (binary):     code_assistant    — CLI, config, feature-gated frontend 
   full. When a tool finishes, the runtime renders its result once and
   offers it to the `ToolOutputSpill` hook (`agent_core::hooks`); results
   over `large_tool_output.threshold_bytes` (`tools.json`, 32 KiB by
-  default) go to `<data_dir>/tool-output/<session id>/`, and the execution
+  default; tools tagged `full_output` never) go to
+  `<data_dir>/tool-output/<session id>/`, and the execution
   keeps a `SpilledToolOutput` whose stub (path, first and last lines) the
   model sees on every turn (`tools::output_spill`). The file tools read
   the session's own spill files without asking; they are removed with the

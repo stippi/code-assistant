@@ -7,8 +7,8 @@ use super::*;
 use crate::agent::persistence::NoOpStatePersistence;
 use crate::mocks::MockLLMProvider;
 use crate::mocks::{
-    MockProjectManager, MockUI, create_command_executor_mock, create_test_response,
-    create_test_response_text,
+    MockCommandExecutor, MockProjectManager, MockUI, create_command_executor_mock,
+    create_test_response, create_test_response_text,
 };
 use crate::persistence::SessionModelConfig;
 use crate::session::instance::SessionActivityState;
@@ -16,6 +16,7 @@ use crate::session::{SessionConfig, SessionState};
 use crate::types::*;
 use crate::ui::ui_events::UiEvent;
 use anyhow::Result;
+use command_executor::CommandOutput;
 use fs_explorer::Explorer;
 use llm::types::*;
 use sandbox::SandboxPolicy;
@@ -1981,8 +1982,10 @@ async fn test_render_tool_results_handles_multiple_missing_tools() -> Result<()>
 
 #[tokio::test]
 async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> Result<()> {
-    // Any tool's result above the threshold goes to a spill file; the next
+    // A command's result above the threshold goes to a spill file; the next
     // request carries only a stub with the file's path and a preview.
+    // read_files limits its output itself, so a large file the model asked
+    // for in full still arrives in full.
     let large_content: String = (1..=5000).map(|n| format!("line {n}\n")).collect();
     let mut files = HashMap::new();
     files.insert(PathBuf::from("./root/big.txt"), large_content.clone());
@@ -2004,12 +2007,23 @@ async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> R
             }),
             "Let me read this large file",
         )),
+        Ok(create_test_response(
+            "cat-big-file",
+            "execute_command",
+            serde_json::json!({
+                "project": "test",
+                "command_line": "cat big.txt"
+            }),
+            "Let me print this large file",
+        )),
     ]);
     let mock_llm_ref = mock_llm.clone();
+    let command_executor =
+        MockCommandExecutor::new(vec![Ok(CommandOutput::success(large_content.clone()))]);
     let components = AgentComponents::new(
         Box::new(mock_llm),
         Arc::new(project_manager),
-        Arc::new(create_command_executor_mock()),
+        Arc::new(command_executor),
         Arc::new(MockUI::default()),
         Box::new(NoOpStatePersistence),
         crate::tools::test_registry(),
@@ -2026,26 +2040,30 @@ async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> R
     agent.disable_naming_reminders();
 
     agent
-        .start_with_task("Read the big file".to_string())
+        .start_with_task("Look at the big file".to_string())
         .await?;
 
     let requests = mock_llm_ref.get_requests();
-    assert_eq!(requests.len(), 2);
-    let result = requests[1]
-        .messages
-        .iter()
-        .find_map(|msg| match &msg.content {
-            MessageContent::Structured(blocks) => blocks.iter().find_map(|block| match block {
-                ContentBlock::ToolResult {
-                    tool_use_id,
-                    content,
-                    ..
-                } if tool_use_id == "read-big-file" => Some(content.text_content().to_string()),
-                _ => None,
-            }),
-            MessageContent::Text(_) => None,
-        })
-        .expect("tool result in the second request");
+    assert_eq!(requests.len(), 3);
+    let result_of = |id: &str| {
+        requests[2]
+            .messages
+            .iter()
+            .find_map(|msg| match &msg.content {
+                MessageContent::Structured(blocks) => blocks.iter().find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } if tool_use_id == id => Some(content.text_content().to_string()),
+                    _ => None,
+                }),
+                MessageContent::Text(_) => None,
+            })
+            .unwrap_or_else(|| panic!("result of {id} in the last request"))
+    };
+
+    let result = result_of("cat-big-file");
     assert!(result.len() < 4 * 1024, "{} bytes", result.len());
     assert!(result.contains("too large to show in full"), "{result}");
     assert!(
@@ -2063,6 +2081,9 @@ async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> R
         saved.contains(&large_content),
         "the file holds the full result"
     );
+
+    let read = result_of("read-big-file");
+    assert!(read.contains("line 2500\n"), "read_files is not spilled");
     Ok(())
 }
 
@@ -2137,9 +2158,6 @@ async fn test_prompt_too_long_replaces_large_tool_results() -> Result<()> {
 
     let mut agent = Agent::new(components, session_config);
     agent.disable_naming_reminders();
-    // This tests the fallback for results that are still too large, so the
-    // result must not go to a spill file first.
-    agent.disable_output_spill();
 
     agent
         .start_with_task("Read the big file".to_string())

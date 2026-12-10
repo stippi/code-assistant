@@ -369,6 +369,8 @@ impl Tool for ReadFilesTool {
             })),
             capabilities: ToolSpec::capabilities(&[
                 capabilities::READ_ONLY,
+                // Refuses files over MAX_FILE_SIZE without a line range.
+                capabilities::FULL_OUTPUT,
                 capabilities::SCOPE_MCP,
                 capabilities::SCOPE_AGENT,
                 capabilities::SCOPE_AGENT_DIFF,

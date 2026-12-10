@@ -273,13 +273,6 @@ impl Agent {
         self.runtime.message_history()
     }
 
-    /// Keep every tool result in the conversation, however large (used for
-    /// tests of what happens without spill files).
-    #[cfg(test)]
-    pub fn disable_output_spill(&mut self) {
-        self.runtime.set_output_spill(None);
-    }
-
     /// Disable naming reminders (used for tests)
     #[cfg(test)]
     pub fn disable_naming_reminders(&mut self) {

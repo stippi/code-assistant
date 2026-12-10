@@ -226,15 +226,6 @@ impl AgentRuntime {
         self.tool_capability = tool_capability;
     }
 
-    /// Replace the hook that writes tool results too large for the
-    /// conversation to a file; `None` keeps every result in the conversation.
-    pub fn set_output_spill(
-        &mut self,
-        output_spill: Option<Arc<dyn crate::hooks::ToolOutputSpill>>,
-    ) {
-        self.output_spill = output_spill;
-    }
-
     /// Set or clear the session identifier attached to persisted snapshots.
     pub fn set_session_id(&mut self, session_id: Option<String>) {
         self.session_id = session_id;
