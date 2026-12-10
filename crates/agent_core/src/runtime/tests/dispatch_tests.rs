@@ -482,3 +482,21 @@ async fn large_results_of_any_tool_reach_the_model_as_the_spill_stub() {
         "[stub of big]"
     );
 }
+
+#[tokio::test]
+async fn results_of_tools_that_need_their_full_output_are_never_spilled() {
+    // Tools whose output the model needs whole (loaded tool definitions)
+    // or that limit their output themselves (read_files) are left alone.
+    let requests = vec![request("big", false)];
+    let mut f = fixture(&requests);
+    f.agent.registry = Arc::new(probe_registry(
+        &f,
+        &["test", tools_core::spec::capabilities::FULL_OUTPUT],
+    ));
+    f.agent.output_spill = Some(Arc::new(SpillBig));
+    f.agent.manage_tool_execution(&requests).await.unwrap();
+
+    assert_eq!(tool_result_text(&f.agent, "big"), "result for big");
+    let saved = f.saved.saved();
+    assert!(saved.executions[0].spilled.is_none());
+}

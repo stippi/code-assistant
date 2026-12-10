@@ -29,7 +29,7 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use tools_core::spec::capabilities::READ_ONLY;
+use tools_core::spec::capabilities::{FULL_OUTPUT, READ_ONLY};
 use tools_core::{
     AnnotatedToolDefinition, Render, ResourcesTracker, Tool, ToolContext, ToolRegistry, ToolResult,
     ToolSpec,
@@ -381,6 +381,8 @@ impl Tool for SearchToolsTool {
     fn spec(&self) -> ToolSpec {
         let mut capabilities = self.capabilities.clone();
         capabilities.push(Cow::Borrowed(READ_ONLY));
+        // Loaded definitions are of no use cut short.
+        capabilities.push(Cow::Borrowed(FULL_OUTPUT));
         ToolSpec {
             name: Cow::Borrowed(SEARCH_TOOLS),
             description: Cow::Borrowed(
@@ -503,6 +505,13 @@ mod tests {
             ToolLoading::decide(&large, false, false),
             ToolLoading::Eager
         );
+    }
+
+    #[test]
+    fn loaded_definitions_are_never_moved_out_of_the_conversation() {
+        let mut registry = ToolRegistry::new();
+        register(&mut registry, &[]);
+        assert!(registry.tool_has_capability(SEARCH_TOOLS, FULL_OUTPUT));
     }
 
     #[test]

@@ -380,7 +380,12 @@ impl AgentRuntime {
         let Some(spill) = &self.output_spill else {
             return;
         };
-        if execution.spilled.is_some() {
+        if execution.spilled.is_some()
+            || self.registry.tool_has_capability(
+                &execution.tool_request.name,
+                tools_core::spec::capabilities::FULL_OUTPUT,
+            )
+        {
             return;
         }
         let text = execution
