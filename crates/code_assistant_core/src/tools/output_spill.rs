@@ -182,11 +182,6 @@ impl OutputSpill {
         path.parent() == Some(dir.as_path()) && path.is_file()
     }
 
-    /// Remove the spill files of a deleted session.
-    pub fn remove_session(&self, session_id: &str) {
-        Self::remove_session_in(&self.root, session_id);
-    }
-
     /// Remove the spill files of a deleted session from the spill folder
     /// `root`.
     pub fn remove_session_in(root: &Path, session_id: &str) {
@@ -202,7 +197,8 @@ impl OutputSpill {
         remove_empty_parents(root, &dir);
     }
 
-    /// [`Self::sweep`], at most once per [`SWEEP_INTERVAL`] per process.
+    /// [`Self::sweep`] on a thread of its own, so the agent loop does not
+    /// wait for it, at most once per [`SWEEP_INTERVAL`] per process.
     fn sweep_now_and_then(&self) {
         static LAST_SWEEP: Mutex<Option<Instant>> = Mutex::new(None);
         {
@@ -212,7 +208,13 @@ impl OutputSpill {
             }
             *last = Some(Instant::now());
         }
-        self.sweep();
+        let spill = self.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("tool-output-sweep".into())
+            .spawn(move || spill.sweep())
+        {
+            warn!("Could not start sweeping old spill files: {e}");
+        }
     }
 
     /// Remove spill files older than the retention time, then the oldest
@@ -648,7 +650,7 @@ mod tests {
             .and_then(|s| s.path)
             .unwrap();
 
-        spill.remove_session("p/1");
+        OutputSpill::remove_session_in(&spill.root, "p/1");
         assert!(!spill.root.join("p").exists());
         assert!(kept.exists());
         assert!(spill.root.exists());
