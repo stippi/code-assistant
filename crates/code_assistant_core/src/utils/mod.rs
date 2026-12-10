@@ -1,4 +1,5 @@
 pub mod content;
+pub mod dropped_files;
 pub mod file_utils;
 pub mod serde_fallback;
 mod writer;

@@ -2,8 +2,8 @@
 
 use agent_core::hooks::{RecoveryAction, RecoveryPolicy};
 use agent_core::types::EmptyResponse;
-use llm::RetryPolicy;
 use llm::retry::RetriesExhausted;
+use llm::{ProviderRefusal, RetryPolicy};
 use std::time::Duration;
 
 /// Wait before the first retry of a broken stream or an empty answer
@@ -24,6 +24,13 @@ impl DefaultRecovery {
 
 impl RecoveryPolicy for DefaultRecovery {
     fn classify(&self, error: &anyhow::Error, completed_retries: u32) -> RecoveryAction {
+        // The provider refused the request under its usage policy. The same
+        // request is refused again, so fail at once and show the reason.
+        // Checked first: the explanation is free text that could match the
+        // patterns below.
+        if error.is::<ProviderRefusal>() {
+            return RecoveryAction::Fail;
+        }
         if let Some(limit) = image_limit_error(error) {
             return RecoveryAction::TooManyImages { limit };
         }
@@ -218,6 +225,24 @@ mod tests {
             two_retries().classify(&err, 0),
             RecoveryAction::Fail
         ));
+    }
+
+    #[test]
+    fn provider_refusals_fail_without_retry() {
+        let refusal = ProviderRefusal {
+            category: Some("cyber".to_string()),
+            // Free text that would otherwise look like a transient error.
+            explanation: Some("Blocked; the service is not overloaded.".to_string()),
+        };
+        for err in [
+            anyhow::Error::from(refusal.clone()),
+            anyhow::Error::from(refusal).context("request failed"),
+        ] {
+            assert!(
+                matches!(two_retries().classify(&err, 0), RecoveryAction::Fail),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

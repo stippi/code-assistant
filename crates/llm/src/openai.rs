@@ -1,5 +1,6 @@
 use crate::{
-    ApiError, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk, types::*, utils,
+    ApiError, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
+    openai_responses::refusal_error, types::*, utils,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -133,7 +134,22 @@ struct OpenAIResponse {
 
 #[derive(Debug, Deserialize)]
 struct OpenAIChoice {
-    message: OpenAIChatMessage,
+    message: OpenAIResponseMessage,
+    /// `content_filter` when the provider's filter removed the answer.
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+/// The assistant message of a non-streamed response.
+#[derive(Debug, Deserialize)]
+struct OpenAIResponseMessage {
+    #[serde(default)]
+    content: Option<serde_json::Value>,
+    #[serde(default)]
+    tool_calls: Option<Vec<OpenAIToolCall>>,
+    /// The model's explanation when it declined to answer.
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +183,28 @@ struct OpenAIDelta {
     /// Z.ai/DeepSeek-style reasoning content
     #[serde(default)]
     reasoning_content: Option<String>,
+    /// A piece of the model's refusal text, when it declined to answer.
+    #[serde(default)]
+    refusal: Option<String>,
+}
+
+/// What a stream reported about why it stopped, beyond its content.
+#[derive(Debug, Default)]
+struct StreamStop {
+    /// The refusal text, accumulated from `delta.refusal`.
+    refusal: String,
+    /// The last `finish_reason` of the first choice.
+    finish_reason: Option<String>,
+}
+
+impl StreamStop {
+    /// The refusal to report instead of `content`, if any.
+    fn refusal(&self, content: &[ContentBlock]) -> Option<ProviderRefusal> {
+        let refusal = Some(self.refusal.trim())
+            .filter(|r| !r.is_empty())
+            .map(str::to_string);
+        refusal_error(content, refusal, self.finish_reason.as_deref())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -480,6 +518,8 @@ impl OpenAIClient {
                 ContentBlock::RedactedThinking { .. } => {
                     // Ignore redacted thinking blocks
                 }
+                // Tools another provider ran itself (Anthropic's tool search)
+                ContentBlock::ServerToolUse { .. } | ContentBlock::ServerToolResult { .. } => {}
                 _ => {
                     warn!(
                         "Unexpected content block type in assistant message: {:?}",
@@ -706,61 +746,7 @@ impl OpenAIClient {
         let openai_response: OpenAIResponse = serde_json::from_str(&response_text)
             .map_err(|e| ApiError::Unknown(format!("Failed to parse response: {e}")))?;
 
-        // Convert to our generic LLMResponse format
-        Ok((
-            LLMResponse {
-                content: {
-                    let mut blocks = Vec::new();
-
-                    // Add text content if present
-                    if let Some(content) = &openai_response.choices[0].message.content
-                        && let Some(text) = content.as_str()
-                        && !text.is_empty()
-                    {
-                        blocks.push(ContentBlock::Text {
-                            text: text.to_string(),
-                            phase: None,
-                            start_time: None,
-                            end_time: None,
-                        });
-                    }
-
-                    // Add tool calls if present
-                    if let Some(ref tool_calls) = openai_response.choices[0].message.tool_calls {
-                        for call in tool_calls {
-                            let input =
-                                serde_json::from_str(&call.function.arguments).map_err(|e| {
-                                    ApiError::Unknown(format!(
-                                        "Failed to parse tool arguments: {e}"
-                                    ))
-                                })?;
-                            blocks.push(ContentBlock::ToolUse {
-                                id: call.id.clone(),
-                                name: call.function.name.clone(),
-                                input,
-                                thought_signature: None,
-                                start_time: None,
-                                end_time: None,
-                            });
-                        }
-                    }
-
-                    blocks
-                },
-                usage: Usage {
-                    input_tokens: openai_response.usage.prompt_tokens,
-                    output_tokens: openai_response.usage.completion_tokens,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: openai_response
-                        .usage
-                        .prompt_tokens_details
-                        .map(|details| details.cached_tokens)
-                        .unwrap_or(0),
-                },
-                rate_limit_info: None,
-            },
-            rate_limits,
-        ))
+        Ok((convert_response(openai_response)?, rate_limits))
     }
 
     async fn try_send_request_streaming(
@@ -802,8 +788,22 @@ impl OpenAIClient {
         let response = utils::check_response_error::<OpenAIRateLimitInfo>(response).await?;
         let rate_limits = OpenAIRateLimitInfo::from_response(&response);
 
+        let mut chunk_stream = crate::streaming::HttpChunkStream::new(response);
+        let response = Self::process_chunk_stream(&mut chunk_stream, streaming_callback).await?;
+        Ok((response, rate_limits))
+    }
+
+    /// Parse a Chat Completions SSE stream into a response, streaming its
+    /// content to `streaming_callback`. Fails with `ProviderRefusal` when the
+    /// model refused or the content filter stopped the answer and nothing
+    /// usable came back.
+    async fn process_chunk_stream(
+        chunk_stream: &mut dyn crate::streaming::ChunkStream,
+        streaming_callback: &StreamingCallback,
+    ) -> Result<LLMResponse> {
         let mut content_blocks: Vec<ContentBlock> = Vec::new();
         let mut current_tool: Option<OpenAIToolCallDelta> = None;
+        let mut stop = StreamStop::default();
 
         let mut line_buffer = String::new();
         let mut usage = None;
@@ -815,6 +815,7 @@ impl OpenAIClient {
             current_tool: &mut Option<OpenAIToolCallDelta>,
             callback: &StreamingCallback,
             usage: &mut Option<OpenAIUsage>,
+            stop: &mut StreamStop,
         ) -> Result<()> {
             let chunk_str = std::str::from_utf8(chunk)?;
 
@@ -827,6 +828,7 @@ impl OpenAIClient {
                             current_tool,
                             callback,
                             usage,
+                            stop,
                         ) {
                             Ok(()) => {
                                 line_buffer.clear();
@@ -854,6 +856,7 @@ impl OpenAIClient {
             current_tool: &mut Option<OpenAIToolCallDelta>,
             callback: &StreamingCallback,
             usage: &mut Option<OpenAIUsage>,
+            stop: &mut StreamStop,
         ) -> Result<()> {
             if let Some(data) = line.strip_prefix("data: ") {
                 // Skip "[DONE]" message
@@ -865,6 +868,11 @@ impl OpenAIClient {
                     debug!("Received stream event: '{}'", data);
 
                     if let Some(delta) = chunk_response.choices.first() {
+                        // Shown only when nothing else was answered; see
+                        // `StreamStop::refusal`.
+                        if let Some(refusal) = &delta.delta.refusal {
+                            stop.refusal.push_str(refusal);
+                        }
                         // Handle reasoning_content streaming (Z.ai/DeepSeek-style)
                         if let Some(reasoning) = &delta.delta.reasoning_content
                             && !reasoning.is_empty()
@@ -1040,7 +1048,8 @@ impl OpenAIClient {
                         }
 
                         // Handle completion
-                        if delta.finish_reason.is_some() {
+                        if let Some(reason) = &delta.finish_reason {
+                            stop.finish_reason = Some(reason.clone());
                             let now = std::time::SystemTime::now();
 
                             // Complete any active tool
@@ -1073,8 +1082,6 @@ impl OpenAIClient {
         }
 
         let mut utf8 = crate::streaming::Utf8Decoder::default();
-        use crate::streaming::ChunkStream;
-        let mut chunk_stream = crate::streaming::HttpChunkStream::new(response);
         while let Some(chunk) = chunk_stream.next_chunk().await? {
             process_chunk(
                 utf8.decode(&chunk)?.as_bytes(),
@@ -1083,6 +1090,7 @@ impl OpenAIClient {
                 &mut current_tool,
                 streaming_callback,
                 &mut usage,
+                &mut stop,
             )?;
         }
 
@@ -1094,36 +1102,97 @@ impl OpenAIClient {
                 &mut current_tool,
                 streaming_callback,
                 &mut usage,
+                &mut stop,
             )?;
+        }
+
+        // A refused or filtered answer can end without content; report why
+        // instead of an empty answer.
+        if let Some(refusal) = stop.refusal(&content_blocks) {
+            return Err(refusal.into());
         }
 
         // Send StreamingComplete to indicate streaming has finished
         streaming_callback(&StreamingChunk::StreamingComplete)?;
 
-        Ok((
-            LLMResponse {
-                content: content_blocks,
-                usage: usage
-                    .map(|u| Usage {
-                        input_tokens: u.prompt_tokens,
-                        output_tokens: u.completion_tokens,
-                        cache_creation_input_tokens: 0,
-                        cache_read_input_tokens: u
-                            .prompt_tokens_details
-                            .map(|details| details.cached_tokens)
-                            .unwrap_or(0),
-                    })
-                    .unwrap_or(Usage {
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        cache_creation_input_tokens: 0,
-                        cache_read_input_tokens: 0,
-                    }),
-                rate_limit_info: None,
-            },
-            rate_limits,
-        ))
+        Ok(LLMResponse {
+            content: content_blocks,
+            usage: usage
+                .map(|u| Usage {
+                    input_tokens: u.prompt_tokens,
+                    output_tokens: u.completion_tokens,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: u
+                        .prompt_tokens_details
+                        .map(|details| details.cached_tokens)
+                        .unwrap_or(0),
+                })
+                .unwrap_or(Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                }),
+            rate_limit_info: None,
+        })
     }
+}
+
+/// Convert a non-streamed Chat Completions response into an `LLMResponse`.
+/// Fails with `ProviderRefusal` when the model refused or the content filter
+/// stopped the answer and nothing usable came back, as the streaming path
+/// does.
+fn convert_response(response: OpenAIResponse) -> Result<LLMResponse> {
+    let choice = response
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::Unknown("Response has no choices".to_string()))?;
+    let mut blocks = Vec::new();
+
+    if let Some(text) = choice.message.content.as_ref().and_then(|c| c.as_str())
+        && !text.is_empty()
+    {
+        blocks.push(ContentBlock::Text {
+            text: text.to_string(),
+            phase: None,
+            start_time: None,
+            end_time: None,
+        });
+    }
+
+    for call in choice.message.tool_calls.unwrap_or_default() {
+        let input = serde_json::from_str(&call.function.arguments)
+            .map_err(|e| ApiError::Unknown(format!("Failed to parse tool arguments: {e}")))?;
+        blocks.push(ContentBlock::ToolUse {
+            id: call.id,
+            name: call.function.name,
+            input,
+            thought_signature: None,
+            start_time: None,
+            end_time: None,
+        });
+    }
+
+    let refusal = choice.message.refusal.filter(|r| !r.trim().is_empty());
+    if let Some(refusal) = refusal_error(&blocks, refusal, choice.finish_reason.as_deref()) {
+        return Err(refusal.into());
+    }
+
+    Ok(LLMResponse {
+        content: blocks,
+        usage: Usage {
+            input_tokens: response.usage.prompt_tokens,
+            output_tokens: response.usage.completion_tokens,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: response
+                .usage
+                .prompt_tokens_details
+                .map(|details| details.cached_tokens)
+                .unwrap_or(0),
+        },
+        rate_limit_info: None,
+    })
 }
 
 #[async_trait]
@@ -1203,7 +1272,147 @@ impl LLMProvider for OpenAIClient {
 mod tests {
     use super::*;
     use crate::StreamingChunk;
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    /// Stream the given SSE `data:` payloads through the Chat Completions
+    /// parser.
+    async fn stream_events(events: &[serde_json::Value]) -> Result<LLMResponse> {
+        let chunks = events
+            .iter()
+            .map(|event| crate::recording::RecordedChunk {
+                data: format!("data: {event}\n"),
+                timestamp_ms: 0,
+            })
+            .collect();
+        let mut stream = crate::streaming::PlaybackChunkStream::new(chunks, true);
+        let callback: StreamingCallback = Box::new(|_| Ok(()));
+        OpenAIClient::process_chunk_stream(&mut stream, &callback).await
+    }
+
+    fn chunk(delta: serde_json::Value, finish_reason: Option<&str>) -> serde_json::Value {
+        json!({
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+        })
+    }
+
+    fn refusal_message(result: Result<LLMResponse>) -> String {
+        let error = result.expect_err("a refused response must fail the turn");
+        assert!(error.is::<ProviderRefusal>(), "{error:#}");
+        error.to_string()
+    }
+
+    fn text_of(response: &LLMResponse) -> String {
+        response
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// OpenAI streams a refusal as `delta.refusal` pieces instead of
+    /// `delta.content`.
+    #[tokio::test]
+    async fn streamed_refusal_is_reported_with_its_text() {
+        let message = refusal_message(
+            stream_events(&[
+                chunk(json!({"role": "assistant", "refusal": ""}), None),
+                chunk(json!({"refusal": "I'm sorry, I can't "}), None),
+                chunk(json!({"refusal": "help with that."}), None),
+                chunk(json!({}), Some("stop")),
+            ])
+            .await,
+        );
+        assert_eq!(
+            message,
+            "The provider refused this request: I'm sorry, I can't help with that."
+        );
+    }
+
+    /// Azure OpenAI (also behind AI Core) and OpenRouter end a filtered
+    /// answer with `finish_reason: "content_filter"`.
+    #[tokio::test]
+    async fn streamed_content_filter_without_content_is_reported() {
+        let message = refusal_message(
+            stream_events(&[
+                chunk(json!({"role": "assistant", "content": ""}), None),
+                chunk(json!({}), Some("content_filter")),
+            ])
+            .await,
+        );
+        assert!(message.contains("content filter"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn streamed_normal_answer_is_unaffected() -> Result<()> {
+        let response = stream_events(&[
+            chunk(json!({"role": "assistant", "content": "Hello"}), None),
+            chunk(json!({"content": " world"}), None),
+            chunk(json!({}), Some("stop")),
+        ])
+        .await?;
+        assert_eq!(text_of(&response), "Hello world");
+        Ok(())
+    }
+
+    /// A filter that stops the answer after some text keeps that text, as
+    /// for the other providers.
+    #[tokio::test]
+    async fn streamed_filter_after_partial_answer_keeps_the_answer() -> Result<()> {
+        let response = stream_events(&[
+            chunk(json!({"content": "Partial"}), None),
+            chunk(json!({}), Some("content_filter")),
+        ])
+        .await?;
+        assert_eq!(text_of(&response), "Partial");
+        Ok(())
+    }
+
+    fn convert(message: serde_json::Value, finish_reason: &str) -> Result<LLMResponse> {
+        let body = json!({
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+        });
+        convert_response(serde_json::from_value(body)?)
+    }
+
+    #[test]
+    fn non_streaming_refusal_is_reported() {
+        let message = refusal_message(convert(
+            json!({"role": "assistant", "content": null, "refusal": "I can't help with that."}),
+            "stop",
+        ));
+        assert_eq!(
+            message,
+            "The provider refused this request: I can't help with that."
+        );
+    }
+
+    #[test]
+    fn non_streaming_content_filter_is_reported() {
+        let message = refusal_message(convert(
+            json!({"role": "assistant", "content": null}),
+            "content_filter",
+        ));
+        assert!(message.contains("content filter"), "{message}");
+    }
+
+    #[test]
+    fn non_streaming_normal_and_length_limited_answers_are_unaffected() -> Result<()> {
+        let response = convert(json!({"role": "assistant", "content": "Hi"}), "stop")?;
+        assert_eq!(text_of(&response), "Hi");
+        assert_eq!(response.usage.input_tokens, 10);
+
+        // Running out of tokens is not a refusal; the agent handles the
+        // empty answer as before.
+        let response = convert(json!({"role": "assistant", "content": ""}), "length")?;
+        assert!(response.content.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn test_groq_reasoning_parsing() {

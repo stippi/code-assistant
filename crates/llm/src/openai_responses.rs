@@ -347,6 +347,28 @@ struct ResponsesResponse {
     output: Vec<ResponseOutputItem>,
     #[serde(default)]
     usage: Option<ResponsesUsage>,
+    /// Why the response stopped early, when its status is `incomplete`.
+    #[serde(default)]
+    incomplete_details: Option<IncompleteDetails>,
+}
+
+/// Why a response is `incomplete`, for example `max_output_tokens` or
+/// `content_filter`.
+#[derive(Debug, Default, Deserialize)]
+struct IncompleteDetails {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl IncompleteDetails {
+    /// The reason from a streamed `response` object, if it has one.
+    fn reason_in(response: Option<&serde_json::Value>) -> Option<String> {
+        response?
+            .get("incomplete_details")?
+            .get("reason")?
+            .as_str()
+            .map(str::to_string)
+    }
 }
 
 /// Output item from the response
@@ -389,7 +411,53 @@ enum ResponseOutputItem {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ResponseOutputContent {
-    OutputText { text: String },
+    OutputText {
+        text: String,
+    },
+    /// The model declined to answer; `refusal` is its explanation.
+    Refusal {
+        refusal: String,
+    },
+}
+
+/// The refusal texts in `output`, joined, when a message holds any.
+fn output_refusal(output: &[ResponseOutputItem]) -> Option<String> {
+    let refusals: Vec<&str> = output
+        .iter()
+        .filter_map(|item| match item {
+            ResponseOutputItem::Message { content, .. } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            ResponseOutputContent::Refusal { refusal } => Some(refusal.as_str()),
+            ResponseOutputContent::OutputText { .. } => None,
+        })
+        .collect();
+    (!refusals.is_empty()).then(|| refusals.join("\n"))
+}
+
+/// The refusal to report instead of `content` when the answer has nothing
+/// usable and the model either refused (`refusal` text) or the content
+/// filter stopped the response (`incomplete_reason`).
+pub(crate) fn refusal_error(
+    content: &[ContentBlock],
+    refusal: Option<String>,
+    incomplete_reason: Option<&str>,
+) -> Option<ProviderRefusal> {
+    if !ProviderRefusal::answer_is_empty(content) {
+        return None;
+    }
+    if refusal.is_some() {
+        return Some(ProviderRefusal {
+            category: None,
+            explanation: refusal,
+        });
+    }
+    (incomplete_reason == Some("content_filter")).then(|| ProviderRefusal {
+        category: None,
+        explanation: Some("The provider's content filter stopped the response.".to_string()),
+    })
 }
 
 /// Reasoning summary item
@@ -477,6 +545,9 @@ struct StreamEvent {
     summary_index: Option<u32>,
     #[serde(default)]
     error: Option<StreamErrorPayload>,
+    /// The full refusal text of a `response.refusal.done` event.
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 /// Error payload nested inside an "error" stream event
@@ -759,6 +830,22 @@ impl OpenAIResponsesClient {
         result
     }
 
+    /// The content and usage of a complete (non-streamed) response, or the
+    /// provider's refusal when it answered nothing usable.
+    fn convert_non_streaming_output(
+        &self,
+        response: ResponsesResponse,
+    ) -> Result<(Vec<ContentBlock>, Usage)> {
+        let refusal = output_refusal(&response.output);
+        let incomplete_reason = response.incomplete_details.and_then(|d| d.reason);
+        let content = self.convert_output(response.output);
+        if let Some(refusal) = refusal_error(&content, refusal, incomplete_reason.as_deref()) {
+            return Err(refusal.into());
+        }
+        let usage = response.usage.map_or_else(Usage::zero, |u| u.to_usage());
+        Ok((content, usage))
+    }
+
     /// Convert Responses API output to internal format
     fn convert_output(&self, output: Vec<ResponseOutputItem>) -> Vec<ContentBlock> {
         let mut blocks = Vec::new();
@@ -776,6 +863,9 @@ impl OpenAIResponsesClient {
                                     end_time: None,
                                 });
                             }
+                            // Reported by `output_refusal` when nothing
+                            // else was answered.
+                            ResponseOutputContent::Refusal { .. } => {}
                         }
                     }
                 }
@@ -913,10 +1003,7 @@ impl OpenAIResponsesClient {
             let responses_response: ResponsesResponse = serde_json::from_str(&body)
                 .map_err(|e| anyhow::anyhow!("Failed to parse recorded response body: {e}"))?;
 
-            let content = self.convert_output(responses_response.output);
-            let usage = responses_response
-                .usage
-                .map_or_else(Usage::zero, |u| u.to_usage());
+            let (content, usage) = self.convert_non_streaming_output(responses_response)?;
 
             Ok(LLMResponse {
                 content,
@@ -1018,10 +1105,7 @@ impl OpenAIResponsesClient {
         let responses_response: ResponsesResponse = serde_json::from_str(&response_text)
             .map_err(|e| ApiError::Unknown(format!("Failed to parse response: {e}")))?;
 
-        let content = self.convert_output(responses_response.output);
-        let usage = responses_response
-            .usage
-            .map_or_else(Usage::zero, |u| u.to_usage());
+        let (content, usage) = self.convert_non_streaming_output(responses_response)?;
 
         Ok((
             LLMResponse {
@@ -1136,6 +1220,12 @@ impl OpenAIResponsesClient {
         // Finalize internal state (reasoning, usage from response, etc.) if needed
         processor.on_response_completed(None)?;
 
+        // A refused or content-filtered response can complete without
+        // content; report why instead of an empty answer.
+        if let Some(refusal) = processor.refusal() {
+            return Err(refusal.into());
+        }
+
         callback(&StreamingChunk::StreamingComplete)?;
 
         Ok((
@@ -1169,6 +1259,10 @@ struct StreamProcessor<'a> {
     active_function_calls: FunctionCalls,
     block_start_times: BlockStartTimes,
     reasoning_state: ReasoningState,
+    /// The model's refusal text, when it declined to answer.
+    refusal: Option<String>,
+    /// Why the response stopped early (`response.incomplete`).
+    incomplete_reason: Option<String>,
     callback: &'a StreamingCallback,
 }
 
@@ -1186,8 +1280,19 @@ impl<'a> StreamProcessor<'a> {
             active_function_calls: HashMap::new(),
             block_start_times: HashMap::new(),
             reasoning_state: ReasoningState::default(),
+            refusal: None,
+            incomplete_reason: None,
             callback,
         }
+    }
+
+    /// The refusal to report instead of the streamed content, if any.
+    fn refusal(&self) -> Option<ProviderRefusal> {
+        refusal_error(
+            self.content_blocks,
+            self.refusal.clone(),
+            self.incomplete_reason.as_deref(),
+        )
     }
 
     fn process_line(&mut self, line: &str) -> Result<()> {
@@ -1263,7 +1368,18 @@ impl<'a> StreamProcessor<'a> {
                         self.on_output_item_done(item)?;
                     }
                 }
+                "response.refusal.done" => {
+                    if self.refusal.is_none() {
+                        self.refusal = event.refusal;
+                    }
+                }
+                "response.incomplete" => {
+                    self.incomplete_reason = IncompleteDetails::reason_in(event.response.as_ref());
+                }
                 "response.completed" => {
+                    if let Some(reason) = IncompleteDetails::reason_in(event.response.as_ref()) {
+                        self.incomplete_reason = Some(reason);
+                    }
                     self.on_response_completed(event.response.as_ref())?;
                 }
                 _ => {}
@@ -1370,6 +1486,9 @@ impl<'a> StreamProcessor<'a> {
     fn on_output_item_done(&mut self, item_data: serde_json::Value) -> Result<()> {
         let now = SystemTime::now();
         let output_item: ResponseOutputItem = serde_json::from_value(item_data.clone())?;
+        if let Some(refusal) = output_refusal(std::slice::from_ref(&output_item)) {
+            self.refusal = Some(refusal);
+        }
 
         // Get the item ID for timestamp lookup
         let item_id = item_data
@@ -1591,6 +1710,9 @@ fn convert_structured_message(
                     pending.push(ResponseContentItem::input_text(text.clone()), None, result);
                 }
             }
+            // Tools another provider ran itself (Anthropic's tool search) mean
+            // nothing here.
+            ContentBlock::ServerToolUse { .. } | ContentBlock::ServerToolResult { .. } => {}
             ContentBlock::Image {
                 media_type, data, ..
             } => {
@@ -1756,6 +1878,7 @@ mod tests {
                 "type": "object",
                 "properties": {"ref": {"type": "string"}},
             }),
+            defer_loading: false,
         });
         assert_eq!(
             tool,
@@ -2391,6 +2514,102 @@ mod tests {
         };
         let json = serde_json::to_value(&user).unwrap();
         assert!(json.get("phase").is_none());
+    }
+
+    /// Stream the given SSE `data:` payloads through the Responses parser.
+    async fn stream_events(events: &[serde_json::Value]) -> Result<LLMResponse> {
+        let chunks = events
+            .iter()
+            .map(|event| crate::recording::RecordedChunk {
+                data: format!("data: {event}"),
+                timestamp_ms: 0,
+            })
+            .collect();
+        let mut stream = PlaybackChunkStream::new(chunks, true);
+        let callback: StreamingCallback = Box::new(|_| Ok(()));
+        phase_client()
+            .process_chunk_stream(&mut stream, &callback, ResponsesRateLimitInfo::default())
+            .await
+            .map(|(response, _)| response)
+    }
+
+    #[tokio::test]
+    async fn test_streamed_refusal_is_reported_as_a_refusal() {
+        let error = stream_events(&[
+            serde_json::json!({"type": "response.output_item.added",
+                "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
+            serde_json::json!({"type": "response.refusal.done", "item_id": "msg_1",
+                "refusal": "I can't help with that."}),
+            serde_json::json!({"type": "response.output_item.done",
+                "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                    "content": [{"type": "refusal", "refusal": "I can't help with that."}]}}),
+            serde_json::json!({"type": "response.completed",
+                "response": {"id": "resp_1", "status": "completed", "output": []}}),
+        ])
+        .await
+        .expect_err("a refusal is an error");
+        assert!(error.is::<ProviderRefusal>(), "{error:#}");
+        assert_eq!(
+            error.to_string(),
+            "The provider refused this request: I can't help with that."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_streamed_content_filter_is_reported_as_a_refusal() {
+        let error = stream_events(&[serde_json::json!({"type": "response.incomplete",
+            "response": {"id": "resp_1", "status": "incomplete",
+                "incomplete_details": {"reason": "content_filter"}}})])
+        .await
+        .expect_err("a filtered response is an error");
+        assert!(error.is::<ProviderRefusal>(), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn test_streamed_text_answer_is_unchanged() {
+        let response = stream_events(&[
+            serde_json::json!({"type": "response.output_item.done",
+                "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Hello"}]}}),
+            serde_json::json!({"type": "response.completed",
+                "response": {"id": "resp_1", "status": "completed", "output": []}}),
+        ])
+        .await
+        .expect("a normal answer");
+        assert!(
+            matches!(&response.content[..], [ContentBlock::Text { text, .. }] if text == "Hello")
+        );
+    }
+
+    #[test]
+    fn test_non_streaming_refusals_are_reported() {
+        let parse = |body: serde_json::Value| -> ResponsesResponse {
+            serde_json::from_value(body).unwrap()
+        };
+        let refused = parse(serde_json::json!({"id": "resp_1", "output": [
+            {"type": "message", "id": "msg_1", "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "No."}]}
+        ]}));
+        let error = phase_client()
+            .convert_non_streaming_output(refused)
+            .expect_err("a refusal is an error");
+        assert_eq!(error.to_string(), "The provider refused this request: No.");
+
+        let filtered = parse(serde_json::json!({"id": "resp_2", "status": "incomplete",
+            "incomplete_details": {"reason": "content_filter"}, "output": []}));
+        let error = phase_client()
+            .convert_non_streaming_output(filtered)
+            .expect_err("a filtered response is an error");
+        assert!(error.is::<ProviderRefusal>());
+
+        // Running out of output tokens is not a refusal.
+        let truncated = parse(serde_json::json!({"id": "resp_3", "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"}, "output": []}));
+        assert!(
+            phase_client()
+                .convert_non_streaming_output(truncated)
+                .is_ok()
+        );
     }
 
     #[test]

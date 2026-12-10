@@ -49,6 +49,14 @@ Layer 5 (binary):     code_assistant    — CLI, config, feature-gated frontend 
   the last request has expired, persists it with the checkpoint
   (`withheld_tools`), and refuses calls of withdrawn tools in the dispatch
   check (`ToolDisabled`), so no tool implements this itself
+- Tool search: tools tagged `deferrable` (MCP tools) stay out of the
+  model's context until it loads them, once they are large. Anthropic models
+  that support it get them with `defer_loading` and load them with the API's
+  own search tool (`llm::tool_search`; search blocks kept as
+  `ContentBlock::ServerToolUse`/`ServerToolResult`); every other provider and
+  the text dialects get the loop's fallback: names in the system prompt,
+  `search_tools`, and `call_tool` unwrapped before dispatch
+  (`agent_core::tool_loading`); see `docs/tool-search.md`
 - Example: once the user renames a session (title bar, `SessionService::
   rename_session`, `ChatSession::name_set_by_user`), `name_session` is
   withdrawn and agent checkpoints keep the user's name

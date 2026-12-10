@@ -171,6 +171,27 @@ impl DefaultMessageConverter {
                                         AnthropicBlockContent::RedactedThinking { data },
                                         false,
                                     ),
+                                    // Replayed exactly as the API sent them.
+                                    ContentBlock::ServerToolUse {
+                                        id, name, input, ..
+                                    } => (
+                                        "server_tool_use".to_string(),
+                                        AnthropicBlockContent::ToolUse { id, name, input },
+                                        false,
+                                    ),
+                                    ContentBlock::ServerToolResult {
+                                        tool_use_id,
+                                        result_type,
+                                        content,
+                                        ..
+                                    } => (
+                                        result_type,
+                                        AnthropicBlockContent::ServerToolResult {
+                                            tool_use_id,
+                                            content,
+                                        },
+                                        false,
+                                    ),
                                 };
 
                                 let cache_control =
@@ -387,6 +408,13 @@ enum AnthropicBlockContent {
         #[serde(skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
     },
+
+    /// The result of a tool the API ran itself (`tool_search_tool_result`,
+    /// …), passed back unchanged.
+    ServerToolResult {
+        tool_use_id: String,
+        content: serde_json::Value,
+    },
 }
 
 /// Anthropic image source structure
@@ -408,6 +436,7 @@ struct AnthropicMessage {
 /// Response structure for Anthropic API responses
 #[derive(Debug, Deserialize)]
 struct AnthropicResponse {
+    #[serde(deserialize_with = "deserialize_response_blocks")]
     content: Vec<ContentBlock>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -422,16 +451,110 @@ struct AnthropicResponse {
     #[allow(dead_code)]
     response_type: String,
     #[serde(default)]
-    #[allow(dead_code)]
     stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<StopDetails>,
     #[serde(default)]
     #[allow(dead_code)]
     stop_sequence: Option<String>,
     usage: AnthropicUsage,
 }
 
+/// Why the model stopped, from a non-streaming response or the `delta` of a
+/// streaming `message_delta` event.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct StopInfo {
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<StopDetails>,
+}
+
+/// Details that come with some stop reasons; for `refusal`, the policy
+/// category and an explanation for the user.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct StopDetails {
+    #[serde(default, rename = "type")]
+    #[allow(dead_code)]
+    detail_type: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    explanation: Option<String>,
+}
+
+impl StopInfo {
+    /// The refusal to report instead of `content`: the model stopped with
+    /// `refusal` and produced nothing usable. A refusal after a partial
+    /// answer keeps that answer, as other stop reasons do.
+    fn refusal(&self, content: &[ContentBlock]) -> Option<ProviderRefusal> {
+        if self.stop_reason.as_deref() != Some("refusal")
+            || !ProviderRefusal::answer_is_empty(content)
+        {
+            return None;
+        }
+        let details = self.stop_details.clone().unwrap_or_default();
+        Some(ProviderRefusal {
+            category: details.category,
+            explanation: details.explanation,
+        })
+    }
+}
+
+/// What the stream reported about the whole message so far: token usage and
+/// why the model stopped.
+#[derive(Debug, Default)]
+struct MessageState {
+    usage: AnthropicUsage,
+    stop: StopInfo,
+}
+
+/// Parse the content blocks of a (non-streaming) response. Results of tools
+/// the API runs itself come in block types of their own (e.g.
+/// `tool_search_tool_result`); they are kept as
+/// [`ContentBlock::ServerToolResult`] so they can be replayed unchanged.
+fn deserialize_response_blocks<'de, D>(deserializer: D) -> Result<Vec<ContentBlock>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    values
+        .into_iter()
+        .map(response_block)
+        .collect::<Result<_, _>>()
+        .map_err(serde::de::Error::custom)
+}
+
+fn response_block(value: serde_json::Value) -> Result<ContentBlock, serde_json::Error> {
+    let block_type = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if is_server_tool_result_type(block_type) {
+        return Ok(ContentBlock::ServerToolResult {
+            result_type: block_type.to_string(),
+            tool_use_id: value
+                .get("tool_use_id")
+                .and_then(|id| id.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            content: value
+                .get("content")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            start_time: None,
+            end_time: None,
+        });
+    }
+    serde_json::from_value(value)
+}
+
+/// Block types of results of tools the API runs itself
+/// (`tool_search_tool_result`, `web_search_tool_result`, …), as opposed to
+/// `tool_result`, which the client sends.
+fn is_server_tool_result_type(block_type: &str) -> bool {
+    block_type != "tool_result" && block_type.ends_with("_tool_result")
+}
+
 /// Usage information from Anthropic API
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct AnthropicUsage {
     #[serde(default)]
     input_tokens: u32,
@@ -466,7 +589,7 @@ enum StreamEvent {
     ContentBlockStart {
         #[serde(flatten)]
         common: StreamEventCommon,
-        content_block: StreamContentBlock,
+        content_block: Box<StreamContentBlock>,
     },
     #[serde(rename = "content_block_delta")]
     ContentBlockDelta {
@@ -480,7 +603,12 @@ enum StreamEvent {
         common: StreamEventCommon,
     },
     #[serde(rename = "message_delta")]
-    MessageDelta { usage: AnthropicUsage },
+    MessageDelta {
+        #[serde(default)]
+        usage: AnthropicUsage,
+        #[serde(default)]
+        delta: StopInfo,
+    },
     #[serde(rename = "message_stop")]
     MessageStop,
     #[serde(rename = "ping")]
@@ -518,6 +646,9 @@ struct StreamContentBlock {
     id: Option<String>,
     name: Option<String>,
     input: Option<serde_json::Value>,
+    // Fields for results of tools the API runs itself
+    tool_use_id: Option<String>,
+    content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -549,6 +680,10 @@ pub struct AnthropicClient {
 
     // Custom model configuration to merge into API requests
     custom_config: Option<serde_json::Value>,
+
+    /// Whether the model supports tool search, so deferrable tools may be
+    /// left out of its context (see [`crate::tool_search`]).
+    tool_search: bool,
 }
 
 impl AnthropicClient {
@@ -560,6 +695,7 @@ impl AnthropicClient {
         Self {
             client: utils::http_client(),
             base_url,
+            tool_search: crate::tool_search::anthropic_model_supports_tool_search(&model),
             model,
             retry_policy: crate::RetryPolicy::default(),
             recorder: None,
@@ -581,6 +717,7 @@ impl AnthropicClient {
         Self {
             client: utils::http_client(),
             base_url,
+            tool_search: crate::tool_search::anthropic_model_supports_tool_search(&model),
             model,
             retry_policy: crate::RetryPolicy::default(),
             recorder: Some(APIRecorder::new(recording_path)),
@@ -603,6 +740,7 @@ impl AnthropicClient {
         Self {
             client: utils::http_client(),
             base_url,
+            tool_search: crate::tool_search::anthropic_model_supports_tool_search(&model),
             model,
             retry_policy: crate::RetryPolicy::default(),
             recorder: None,
@@ -630,6 +768,20 @@ impl AnthropicClient {
     pub fn with_custom_config(mut self, custom_config: serde_json::Value) -> Self {
         self.custom_config = Some(custom_config);
         self
+    }
+
+    /// Whether the model supports tool search. By default derived from the
+    /// model name; clients that route by deployment (AI Core) set it from the
+    /// model they serve.
+    pub fn with_tool_search(mut self, supported: bool) -> Self {
+        self.tool_search = supported;
+        self
+    }
+
+    /// The endpoint a refusal of tool search is remembered for: the URL
+    /// (which names the deployment where clients route by it) and the model.
+    fn tool_search_endpoint(&self) -> String {
+        format!("{} {}", self.get_url(false), self.model)
     }
 
     fn get_url(&self, streaming: bool) -> String {
@@ -700,6 +852,7 @@ impl AnthropicClient {
 
             let anthropic_response: AnthropicResponse = serde_json::from_str(&body)
                 .map_err(|e| anyhow::anyhow!("Failed to parse recorded response body: {e}"))?;
+            check_refusal(&anthropic_response)?;
 
             let content = anthropic_response.content;
             let usage = Usage {
@@ -794,6 +947,7 @@ impl AnthropicClient {
 
             let anthropic_response: AnthropicResponse = serde_json::from_str(&response_text)
                 .map_err(|e| ApiError::Unknown(format!("Failed to parse response: {e}")))?;
+            check_refusal(&anthropic_response)?;
 
             // Convert AnthropicResponse to LLMResponse
             let llm_response = LLMResponse {
@@ -847,18 +1001,13 @@ impl AnthropicClient {
         let mut blocks: Vec<ContentBlock> = Vec::new();
         let mut current_content = String::new();
         let mut line_buffer = String::new();
-        let mut usage = AnthropicUsage {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-        };
+        let mut message = MessageState::default();
 
         fn process_chunk(
             chunk: &[u8],
             line_buffer: &mut String,
             blocks: &mut Vec<ContentBlock>,
-            usage: &mut AnthropicUsage,
+            message: &mut MessageState,
             current_content: &mut String,
             callback: &StreamingCallback,
             recorder: &Option<APIRecorder>,
@@ -871,7 +1020,7 @@ impl AnthropicClient {
                         process_sse_line(
                             line_buffer,
                             blocks,
-                            usage,
+                            message,
                             current_content,
                             callback,
                             recorder,
@@ -888,13 +1037,14 @@ impl AnthropicClient {
         fn process_sse_line(
             line: &str,
             blocks: &mut Vec<ContentBlock>,
-            usage: &mut AnthropicUsage,
+            message: &mut MessageState,
             current_content: &mut String,
             callback: &StreamingCallback,
             recorder: &Option<APIRecorder>,
         ) -> Result<()> {
             if let Some(data) = line.strip_prefix("data: ") {
                 debug!("Received stream event: {}", data);
+                let MessageState { usage, stop } = message;
                 // Record the raw SSE line if recorder is available
                 if let Some(recorder) = &recorder {
                     recorder.record_chunk(line)?;
@@ -953,7 +1103,13 @@ impl AnthropicClient {
                             usage.cache_read_input_tokens = message.usage.cache_read_input_tokens;
                             return Ok(());
                         }
-                        StreamEvent::MessageDelta { usage: delta_usage } => {
+                        StreamEvent::MessageDelta {
+                            usage: delta_usage,
+                            delta,
+                        } => {
+                            if delta.stop_reason.is_some() {
+                                *stop = delta.clone();
+                            }
                             // Use max() to ensure counts never decrease during streaming
                             usage.input_tokens = usage.input_tokens.max(delta_usage.input_tokens);
                             usage.output_tokens = delta_usage.output_tokens;
@@ -970,6 +1126,7 @@ impl AnthropicClient {
 
                     match event {
                         StreamEvent::ContentBlockStart { content_block, .. } => {
+                            let content_block = *content_block;
                             current_content.clear();
                             let block = match content_block.block_type.as_str() {
                                 "thinking" => {
@@ -1031,6 +1188,24 @@ impl AnthropicClient {
                                         end_time: None,
                                     }
                                 }
+                                "server_tool_use" => ContentBlock::ServerToolUse {
+                                    id: content_block.id.unwrap_or_default(),
+                                    name: content_block.name.unwrap_or_default(),
+                                    input: content_block.input.unwrap_or(serde_json::Value::Null),
+                                    start_time: Some(SystemTime::now()),
+                                    end_time: None,
+                                },
+                                block_type if is_server_tool_result_type(block_type) => {
+                                    ContentBlock::ServerToolResult {
+                                        tool_use_id: content_block.tool_use_id.unwrap_or_default(),
+                                        result_type: block_type.to_string(),
+                                        content: content_block
+                                            .content
+                                            .unwrap_or(serde_json::Value::Null),
+                                        start_time: Some(SystemTime::now()),
+                                        end_time: None,
+                                    }
+                                }
                                 _ => ContentBlock::Text {
                                     text: String::new(),
                                     phase: None,
@@ -1061,6 +1236,16 @@ impl AnthropicClient {
                                 ContentDelta::Text { text: delta_text } => {
                                     current_content.push_str(delta_text);
                                     callback(&StreamingChunk::Text(delta_text.clone()))?;
+                                }
+                                ContentDelta::InputJson { partial_json }
+                                    if matches!(
+                                        blocks.last(),
+                                        Some(ContentBlock::ServerToolUse { .. })
+                                    ) =>
+                                {
+                                    // The API runs this tool itself: collect the
+                                    // input, but announce no tool call.
+                                    current_content.push_str(partial_json);
                                 }
                                 ContentDelta::InputJson { partial_json } => {
                                     let (tool_name, tool_id) =
@@ -1109,7 +1294,18 @@ impl AnthropicClient {
                                 ContentBlock::Image { end_time, .. } => {
                                     *end_time = Some(now);
                                 }
-                                ContentBlock::ToolResult { end_time, .. } => {
+                                ContentBlock::ServerToolUse {
+                                    input, end_time, ..
+                                } => {
+                                    if !current_content.is_empty()
+                                        && let Ok(json) = serde_json::from_str(current_content)
+                                    {
+                                        *input = json;
+                                    }
+                                    *end_time = Some(now);
+                                }
+                                ContentBlock::ToolResult { end_time, .. }
+                                | ContentBlock::ServerToolResult { end_time, .. } => {
                                     *end_time = Some(now);
                                 }
                             }
@@ -1129,7 +1325,7 @@ impl AnthropicClient {
                 utf8.decode(&chunk)?.as_bytes(),
                 &mut line_buffer,
                 &mut blocks,
-                &mut usage,
+                &mut message,
                 &mut current_content,
                 callback,
                 recorder,
@@ -1179,7 +1375,7 @@ impl AnthropicClient {
             process_sse_line(
                 &line_buffer,
                 &mut blocks,
-                &mut usage,
+                &mut message,
                 &mut current_content,
                 callback,
                 recorder,
@@ -1195,12 +1391,24 @@ impl AnthropicClient {
                 | ContentBlock::Text { end_time, .. }
                 | ContentBlock::Image { end_time, .. }
                 | ContentBlock::ToolUse { end_time, .. }
-                | ContentBlock::ToolResult { end_time, .. } => {
+                | ContentBlock::ToolResult { end_time, .. }
+                | ContentBlock::ServerToolUse { end_time, .. }
+                | ContentBlock::ServerToolResult { end_time, .. } => {
                     if end_time.is_none() {
                         *end_time = Some(now);
                     }
                 }
             }
+        }
+
+        // A refusal arrives as a well-formed, successful stream without
+        // content; report its reason instead of an empty answer.
+        let MessageState { usage, stop } = message;
+        if let Some(refusal) = stop.refusal(&blocks) {
+            if let Some(recorder) = recorder {
+                recorder.end_recording()?;
+            }
+            return Err(refusal.into());
         }
 
         // Send StreamingComplete to indicate streaming has finished
@@ -1230,8 +1438,26 @@ impl AnthropicClient {
     }
 }
 
+/// Fail with the provider's refusal when a non-streaming response was
+/// refused without content.
+fn check_refusal(response: &AnthropicResponse) -> Result<()> {
+    let stop = StopInfo {
+        stop_reason: response.stop_reason.clone(),
+        stop_details: response.stop_details.clone(),
+    };
+    match stop.refusal(&response.content) {
+        Some(refusal) => Err(refusal.into()),
+        None => Ok(()),
+    }
+}
+
 #[async_trait]
 impl LLMProvider for AnthropicClient {
+    fn supports_tool_search(&self) -> bool {
+        self.tool_search
+            && !crate::tool_search::endpoint_rejects_tool_search(&self.tool_search_endpoint())
+    }
+
     fn set_retry_policy(&mut self, policy: crate::RetryPolicy) {
         self.retry_policy = policy;
     }
@@ -1251,6 +1477,38 @@ impl LLMProvider for AnthropicClient {
             }),
         }]);
 
+        // Defer the deferrable tools when the model supports tool search and
+        // they are large enough to be worth it (see `crate::tool_search`).
+        let defer = self.supports_tool_search()
+            && request
+                .tools
+                .as_deref()
+                .is_some_and(crate::tool_search::worth_deferring);
+        let deferred_tools_note = if defer {
+            request
+                .tools
+                .as_deref()
+                .and_then(crate::tool_search::deferred_tools_note)
+        } else {
+            None
+        };
+        let system = match (system, deferred_tools_note) {
+            // The note follows the system prompt and takes its cache
+            // breakpoint, so the cached system part ends after it.
+            (Some(mut system), Some(note)) => {
+                let cache_control = system
+                    .last_mut()
+                    .and_then(|block| block.cache_control.take());
+                system.push(SystemBlock {
+                    block_type: "text".to_string(),
+                    text: note,
+                    cache_control,
+                });
+                Some(system)
+            }
+            (system, _) => system,
+        };
+
         // Determine if we have tools and create tool_choice
         let has_tools = request.tools.is_some();
         let tool_choice = if has_tools {
@@ -1261,31 +1519,11 @@ impl LLMProvider for AnthropicClient {
             None
         };
 
-        // Create tools array with cache control on the last tool if present
-        let tools = request.tools.map(|tools| {
-            let mut tools_json = tools
-                .into_iter()
-                .map(|tool| {
-                    serde_json::json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.parameters
-                    })
-                })
-                .collect::<Vec<serde_json::Value>>();
-
-            // Add cache_control to the last tool if any exist
-            if let Some(last_tool) = tools_json.last_mut()
-                && let Some(obj) = last_tool.as_object_mut()
-            {
-                obj.insert(
-                    "cache_control".to_string(),
-                    serde_json::json!({"type": "ephemeral"}),
-                );
-            }
-
-            tools_json
-        });
+        // Tools array with the cache breakpoint on the last tool in the prompt
+        // prefix (deferred tools are not part of it)
+        let tools = request
+            .tools
+            .map(|tools| crate::tool_search::anthropic_tools(tools, defer));
 
         // Convert messages using the message converter
         let converted_messages = self.message_converter.convert_messages(request.messages)?;
@@ -1313,14 +1551,29 @@ impl LLMProvider for AnthropicClient {
                 crate::config_merge::merge_patch(anthropic_request, custom_config.clone());
         }
 
+        // Searches of earlier requests cannot be replayed without tool search.
+        if !defer {
+            crate::tool_search::drop_tool_search_blocks(&mut anthropic_request);
+        }
+
         // Allow request customizer to modify the request
         self.request_customizer
             .customize_request(&mut anthropic_request)?;
 
         let request_start = std::time::SystemTime::now();
-        let mut response = self
+        let mut response = match self
             .send_with_retry(&anthropic_request, streaming_callback)
-            .await?;
+            .await
+        {
+            Err(error) if defer && crate::tool_search::rejects_tool_search(&error) => {
+                warn!("Tool search rejected, sending all tools from now on: {error:#}");
+                crate::tool_search::remember_tool_search_rejection(self.tool_search_endpoint());
+                crate::tool_search::strip_tool_search(&mut anthropic_request);
+                self.send_with_retry(&anthropic_request, streaming_callback)
+                    .await?
+            }
+            result => result?,
+        };
         let response_end = std::time::SystemTime::now();
 
         // For non-streaming responses, distribute timestamps across blocks
@@ -1337,6 +1590,164 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    /// Stream the given SSE `data:` payloads through the Anthropic parser.
+    async fn stream_events(events: &[serde_json::Value]) -> Result<LLMResponse> {
+        let client = AnthropicClient::new(
+            "test_key".to_string(),
+            "claude-test".to_string(),
+            AnthropicClient::default_base_url(),
+        );
+        let chunks = events
+            .iter()
+            .map(|event| crate::recording::RecordedChunk {
+                data: format!("data: {event}"),
+                timestamp_ms: 0,
+            })
+            .collect();
+        let mut stream = PlaybackChunkStream::new(chunks, true);
+        let callback: StreamingCallback = Box::new(|_| Ok(()));
+        client
+            .process_chunk_stream_without_recording(
+                &mut stream,
+                &callback,
+                AnthropicRateLimitInfo::default(),
+            )
+            .await
+            .map(|(response, _)| response)
+    }
+
+    fn message_start() -> serde_json::Value {
+        json!({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-test",
+            "content": [], "usage": {"input_tokens": 10, "output_tokens": 1}
+        }})
+    }
+
+    /// A policy refusal arrives as a successful stream without content; its
+    /// reason must reach the user instead of an "empty response".
+    #[tokio::test]
+    async fn streamed_refusal_is_reported_with_its_explanation() {
+        let error = stream_events(&[
+            message_start(),
+            json!({"type": "message_delta",
+                "delta": {"stop_reason": "refusal", "stop_details": {
+                    "type": "refusal", "category": "cyber",
+                    "explanation": "This request was blocked under the Usage Policy."
+                }},
+                "usage": {"output_tokens": 0}}),
+            json!({"type": "message_stop"}),
+        ])
+        .await
+        .expect_err("a refusal is an error");
+
+        let refusal = error
+            .downcast_ref::<ProviderRefusal>()
+            .expect("typed refusal");
+        assert_eq!(refusal.category.as_deref(), Some("cyber"));
+        assert_eq!(
+            error.to_string(),
+            "The provider refused this request (cyber content policy): \
+             This request was blocked under the Usage Policy."
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_refusal_without_details_has_a_generic_message() {
+        let error = stream_events(&[
+            message_start(),
+            json!({"type": "message_delta", "delta": {"stop_reason": "refusal"},
+                "usage": {"output_tokens": 0}}),
+            json!({"type": "message_stop"}),
+        ])
+        .await
+        .expect_err("a refusal is an error");
+        assert!(error.is::<ProviderRefusal>());
+        assert!(
+            error
+                .to_string()
+                .starts_with("The provider refused this request"),
+            "{error}"
+        );
+    }
+
+    /// Normal stop reasons keep returning the streamed content.
+    #[tokio::test]
+    async fn streamed_end_turn_returns_the_content() {
+        let response = stream_events(&[
+            message_start(),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": "Hello"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 3}}),
+            json!({"type": "message_stop"}),
+        ])
+        .await
+        .expect("a normal answer");
+        assert_eq!(response.content.len(), 1);
+        assert!(matches!(&response.content[0], ContentBlock::Text { text, .. } if text == "Hello"));
+        assert_eq!(response.usage.output_tokens, 3);
+    }
+
+    #[test]
+    fn non_streaming_refusal_is_reported() {
+        let body = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-test",
+            "content": [],
+            "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": "cyber", "explanation": "Blocked."},
+            "usage": {"input_tokens": 10, "output_tokens": 0}
+        });
+        let response: AnthropicResponse = serde_json::from_value(body).unwrap();
+        let error = check_refusal(&response).expect_err("a refusal is an error");
+        assert_eq!(
+            error.to_string(),
+            "The provider refused this request (cyber content policy): Blocked."
+        );
+
+        let body = json!({
+            "id": "msg_2", "type": "message", "role": "assistant", "model": "claude-test",
+            "content": [{"type": "text", "text": "Hi"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 1}
+        });
+        let response: AnthropicResponse = serde_json::from_value(body).unwrap();
+        assert!(check_refusal(&response).is_ok());
+    }
+
+    #[test]
+    fn non_streaming_responses_keep_server_tool_blocks() {
+        let result = json!({
+            "type": "tool_search_tool_search_result",
+            "tool_references": [{"type": "tool_reference", "tool_name": "get_weather"}]
+        });
+        let response: AnthropicResponse = serde_json::from_value(json!({
+            "content": [
+                {"type": "server_tool_use", "id": "srvtoolu_1", "name": "tool_search_tool_regex",
+                 "input": {"pattern": "weather"}},
+                {"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_1", "content": result},
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }))
+        .unwrap();
+        assert!(matches!(
+            &response.content[0],
+            ContentBlock::ServerToolUse { id, input, .. }
+                if id == "srvtoolu_1" && input == &json!({"pattern": "weather"})
+        ));
+        assert!(matches!(
+            &response.content[1],
+            ContentBlock::ServerToolResult { result_type, content, .. }
+                if result_type == "tool_search_tool_result" && content == &result
+        ));
+        assert!(matches!(&response.content[2], ContentBlock::ToolUse { .. }));
+        // `tool_result` is the client's block, not a server tool's.
+        assert!(!is_server_tool_result_type("tool_result"));
+    }
 
     /// Test per-request cache marker placement (stateless): leading marker on
     /// the last message, trailing marker directly before the last assistant

@@ -99,6 +99,9 @@ pub struct AgentRuntime {
     /// Tools the requests hold back although the scope includes them,
     /// settled when a run starts (see [`crate::tool_offer`]).
     withheld_tools: BTreeSet<String>,
+    /// How deferrable tools are offered, settled when a run starts (see
+    /// [`crate::tool_loading`]).
+    tool_loading: crate::tool_loading::ToolLoading,
     stream_hidden_tools: HiddenTools,
     command_executor: Arc<dyn CommandExecutor>,
     ui: Arc<dyn AgentUi>,
@@ -185,6 +188,7 @@ impl AgentRuntime {
             tool_capability,
             excluded_tool_capabilities,
             withheld_tools: BTreeSet::new(),
+            tool_loading: crate::tool_loading::ToolLoading::default(),
             stream_hidden_tools,
             command_executor,
             ui,
@@ -299,6 +303,33 @@ impl AgentRuntime {
             // Text dialects document the offered tools in the system prompt.
             self.invalidate_system_message_cache();
         }
+
+        // How deferrable tools are offered depends only on the tool set and
+        // on the provider, so it stays the same from run to run.
+        let tools: Vec<AnnotatedToolDefinition> = self
+            .scoped_tool_definitions()
+            .into_iter()
+            .filter(|definition| !crate::tool_loading::is_loading_tool(&definition.name))
+            .collect();
+        let native_support =
+            self.dialect.uses_native_tools() && self.llm_provider.supports_tool_search();
+        let fallback_registered = [
+            crate::tool_loading::SEARCH_TOOLS,
+            crate::tool_loading::CALL_TOOL,
+        ]
+        .iter()
+        .all(|name| {
+            self.registry
+                .tool_has_capability(name, &self.tool_capability)
+        });
+        let loading =
+            crate::tool_loading::ToolLoading::decide(&tools, native_support, fallback_registered);
+        if loading != self.tool_loading {
+            debug!("Deferrable tools offered as {loading:?}");
+            self.tool_loading = loading;
+            // The system prompt names deferred tools in the fallback.
+            self.invalidate_system_message_cache();
+        }
     }
 
     /// Whether a call of `tool` must be refused because the application
@@ -312,8 +343,9 @@ impl AgentRuntime {
                 .contains(tool)
     }
 
-    /// The definitions of the tools this run offers, in registry order.
-    pub(crate) fn offered_tool_definitions(&self) -> Vec<AnnotatedToolDefinition> {
+    /// The definitions of the tools in this run's scope, in registry order:
+    /// neither excluded nor withheld.
+    fn scoped_tool_definitions(&self) -> Vec<AnnotatedToolDefinition> {
         self.registry
             .get_tool_definitions_with_capability_excluding(
                 self.tool_capability.as_str(),
@@ -322,6 +354,57 @@ impl AgentRuntime {
             .into_iter()
             .filter(|definition| !self.withheld_tools.contains(&definition.name))
             .collect()
+    }
+
+    /// The definitions of the tools this run offers, in registry order. In
+    /// the tool-loading fallback, deferred tools are left out and the tools
+    /// loading them are offered instead (see [`crate::tool_loading`]).
+    pub(crate) fn offered_tool_definitions(&self) -> Vec<AnnotatedToolDefinition> {
+        use crate::tool_loading::{CALL_TOOL, ToolLoading, is_loading_tool};
+        let native_tools = self.dialect.uses_native_tools();
+        self.scoped_tool_definitions()
+            .into_iter()
+            .filter(|definition| match self.tool_loading {
+                ToolLoading::Eager | ToolLoading::Native => !is_loading_tool(&definition.name),
+                ToolLoading::Fallback => {
+                    !definition.defer_loading && (native_tools || definition.name != CALL_TOOL)
+                }
+            })
+            .collect()
+    }
+
+    /// The deferred tools the model can load (fallback only).
+    fn deferred_tool_definitions(&self) -> Vec<AnnotatedToolDefinition> {
+        self.scoped_tool_definitions()
+            .into_iter()
+            .filter(|definition| {
+                definition.defer_loading && !crate::tool_loading::is_loading_tool(&definition.name)
+            })
+            .collect()
+    }
+
+    /// Answer a `search_tools` call from the deferred tools of this run.
+    fn search_tools(&self, request: &ToolRequest) -> Box<dyn tools_core::AnyOutput> {
+        let input: crate::tool_loading::SearchToolsInput =
+            match serde_json::from_value(request.input.clone()) {
+                Ok(input) => input,
+                Err(error) => {
+                    return Box::new(crate::execution::RuntimeToolOutput::failed(format!(
+                        "Invalid {} input: {error}",
+                        crate::tool_loading::SEARCH_TOOLS
+                    )));
+                }
+            };
+        let deferred = self.deferred_tool_definitions();
+        Box::new(crate::tool_loading::search(
+            &input,
+            &deferred,
+            self.dialect.uses_native_tools(),
+            |found| {
+                self.dialect
+                    .render_tool_section_for_prompt(found, self.registry.as_ref())
+            },
+        ))
     }
 
     pub fn set_next_request_id(&mut self, next_request_id: u64) {
@@ -707,7 +790,17 @@ impl AgentRuntime {
             tools: &tools,
             extensions: self.extensions.as_ref(),
         };
-        let system_message = self.hooks.system_prompt.build(&ctx);
+        let mut system_message = self.hooks.system_prompt.build(&ctx);
+        if self.tool_loading == crate::tool_loading::ToolLoading::Fallback {
+            let deferred = self.deferred_tool_definitions();
+            if !deferred.is_empty() {
+                system_message.push_str("\n\n");
+                system_message.push_str(&crate::tool_loading::catalog_section(
+                    &deferred,
+                    self.dialect.uses_native_tools(),
+                ));
+            }
+        }
 
         // Cache the system message for the current model hint
         self.cached_system_prompts

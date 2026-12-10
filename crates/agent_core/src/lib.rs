@@ -16,6 +16,7 @@ pub mod hooks;
 pub mod native;
 pub mod persistence;
 pub mod runtime;
+pub mod tool_loading;
 pub mod tool_offer;
 pub mod tree;
 pub mod types;

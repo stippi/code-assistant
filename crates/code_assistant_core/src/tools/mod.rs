@@ -185,5 +185,9 @@ pub fn register_default_tools(registry: &mut ToolRegistry, config: &ToolsConfig)
     registry.register(Box::new(ListSkillsTool));
     registry.register(Box::new(ReadSkillTool));
 
+    // Loading deferred tools (MCP tools), offered only where the provider
+    // cannot load them itself (see `agent_core::tool_loading`)
+    agent_core::tool_loading::register(registry, crate::tools::mcp::MCP_TOOL_SCOPES);
+
     builtin_selection::tag_groups(registry);
 }

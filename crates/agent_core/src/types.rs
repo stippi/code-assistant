@@ -16,6 +16,7 @@ pub fn to_tool_definition(tool: &AnnotatedToolDefinition) -> llm::ToolDefinition
         name: tool.name.clone(),
         description: tool.description.clone(),
         parameters: tool.parameters.clone(),
+        defer_loading: tool.defer_loading,
     }
 }
 

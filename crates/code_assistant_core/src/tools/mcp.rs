@@ -15,15 +15,28 @@ pub use mcp_client::{
     McpServersConfig, McpTransport, OAuthAuthorizer, discover_tools, parse_local_mcp_json,
 };
 
-/// Scope tags every MCP tool carries in code-assistant: offered to the main
-/// agent and to sub-agents (both dialect variants each), not through the MCP
-/// server mode. Sub-agents share the parent's registry and session config, so
-/// they see the same servers the session has switched on.
+/// Scopes of every MCP tool in code-assistant: offered to the main agent and
+/// to sub-agents (both dialect variants each), not through the MCP server
+/// mode. Sub-agents share the parent's registry and session config, so they
+/// see the same servers the session has switched on.
 pub const MCP_TOOL_SCOPES: &[&str] = &[
     capabilities::SCOPE_AGENT,
     capabilities::SCOPE_AGENT_DIFF,
     capabilities::SCOPE_SUBAGENT_DEFAULT,
     capabilities::SCOPE_SUBAGENT_DEFAULT_DIFF,
+];
+
+/// Capability tags every MCP tool carries: its [`MCP_TOOL_SCOPES`], and
+/// deferrable: with many servers their definitions are large and most of
+/// them go unused in a session, so they are loaded on demand (natively where
+/// the provider supports tool search, see `llm::tool_search`, else through
+/// `agent_core::tool_loading`).
+pub const MCP_TOOL_CAPABILITIES: &[&str] = &[
+    capabilities::SCOPE_AGENT,
+    capabilities::SCOPE_AGENT_DIFF,
+    capabilities::SCOPE_SUBAGENT_DEFAULT,
+    capabilities::SCOPE_SUBAGENT_DEFAULT_DIFF,
+    capabilities::DEFERRABLE,
 ];
 
 /// Path of the MCP servers configuration file.
@@ -420,7 +433,7 @@ pub async fn register_configured_mcp_tools_in(
     // local override of a global server) is not failing: that one connects.
     skipped.retain(|status| !config.servers.contains_key(&status.server));
     let mut statuses =
-        mcp_client::register_mcp_tools_pooled(registry, &config, MCP_TOOL_SCOPES, pool).await;
+        mcp_client::register_mcp_tools_pooled(registry, &config, MCP_TOOL_CAPABILITIES, pool).await;
     for status in &statuses {
         match &status.result {
             Ok(tools) => tracing::info!(
@@ -544,9 +557,10 @@ mod tests {
             ToolScope::SubAgentDefault,
             ToolScope::SubAgentDefaultWithDiffBlocks,
         ] {
-            assert!(MCP_TOOL_SCOPES.contains(&scope.tag()), "{scope:?}");
+            assert!(MCP_TOOL_CAPABILITIES.contains(&scope.tag()), "{scope:?}");
         }
-        assert!(!MCP_TOOL_SCOPES.contains(&ToolScope::McpServer.tag()));
+        assert!(!MCP_TOOL_CAPABILITIES.contains(&ToolScope::McpServer.tag()));
+        assert!(MCP_TOOL_CAPABILITIES.contains(&capabilities::DEFERRABLE));
     }
 
     #[test]

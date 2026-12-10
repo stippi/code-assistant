@@ -156,6 +156,97 @@ pub fn delete_file(root: &Path, rel: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The last component of `rel` (refusing the root itself).
+fn entry_name(rel: &Path) -> Result<&std::ffi::OsStr> {
+    rel.file_name()
+        .ok_or_else(|| anyhow!("The project folder itself cannot be moved"))
+}
+
+/// Refuse `dest` when something (even a dangling symlink) is already there.
+fn ensure_free(dest: &Path, name: &std::ffi::OsStr) -> Result<()> {
+    if dest.symlink_metadata().is_ok() {
+        bail!(
+            "The destination already contains {}",
+            Path::new(name).display()
+        );
+    }
+    Ok(())
+}
+
+/// Move the file or folder `from` into the folder `to_dir` (the user dragging
+/// it in a file viewer), both relative to `root`. Returns the new relative
+/// path. Refuses to overwrite and to move a folder into itself.
+pub fn move_entry(root: &Path, from: &Path, to_dir: &Path) -> Result<PathBuf> {
+    let source = resolve_inside(root, from)?;
+    let name = entry_name(from)?;
+    source.symlink_metadata()?;
+    let target_dir = resolve_inside(root, to_dir)?;
+    if !target_dir.is_dir() {
+        bail!("{} is not a folder", to_dir.display());
+    }
+    if to_dir.starts_with(from) {
+        bail!("A folder cannot be moved into itself");
+    }
+    let new_rel = to_dir.join(name);
+    if new_rel == from {
+        return Ok(new_rel);
+    }
+    let dest = target_dir.join(name);
+    ensure_free(&dest, name)?;
+    std::fs::rename(&source, &dest)?;
+    Ok(new_rel)
+}
+
+/// Copy the file or folder at the absolute path `source` (dropped in from
+/// outside the viewer) into the folder `to_dir` relative to `root`. Returns
+/// the new relative path. Refuses to overwrite and to copy a folder into
+/// itself.
+pub fn copy_into(root: &Path, source: &Path, to_dir: &Path) -> Result<PathBuf> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| anyhow!("{} has no name", source.display()))?;
+    let metadata = source.symlink_metadata()?;
+    let target_dir = resolve_inside(root, to_dir)?;
+    if !target_dir.is_dir() {
+        bail!("{} is not a folder", to_dir.display());
+    }
+    if metadata.is_dir()
+        && target_dir
+            .canonicalize()?
+            .starts_with(source.canonicalize()?)
+    {
+        bail!("A folder cannot be copied into itself");
+    }
+    let dest = target_dir.join(name);
+    ensure_free(&dest, name)?;
+    copy_recursive(source, &dest)?;
+    Ok(to_dir.join(name))
+}
+
+/// Copy a file, a symlink (as a link) or a folder with everything in it.
+fn copy_recursive(source: &Path, dest: &Path) -> Result<()> {
+    let file_type = source.symlink_metadata()?.file_type();
+    if file_type.is_symlink() {
+        let target = std::fs::read_link(source)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, dest)?;
+        #[cfg(not(unix))]
+        {
+            let _ = target;
+            std::fs::copy(source, dest)?;
+        }
+    } else if file_type.is_dir() {
+        std::fs::create_dir(dest)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+    } else {
+        std::fs::copy(source, dest)?;
+    }
+    Ok(())
+}
+
 /// Every file under `root` that gitignore keeps, as `/`-separated relative
 /// paths in walk order, at most [`MAX_LISTED_FILES`]. Symlinked folders are
 /// walked too (the walker skips links that loop back). The flag tells whether
@@ -335,6 +426,111 @@ mod tests {
             files,
             vec![".gitignore", "README.md", "src/lib.rs", "src/nested/b.rs"]
         );
+    }
+
+    #[test]
+    fn moves_files_and_folders_into_a_folder() {
+        let dir = project();
+        let root = dir.path();
+        assert_eq!(
+            move_entry(root, Path::new("README.md"), Path::new("src")).unwrap(),
+            PathBuf::from("src/README.md")
+        );
+        assert!(root.join("src/README.md").is_file());
+        assert!(!root.join("README.md").exists());
+
+        assert_eq!(
+            move_entry(root, Path::new("src/nested"), Path::new("")).unwrap(),
+            PathBuf::from("nested")
+        );
+        assert!(root.join("nested/b.rs").is_file());
+        assert!(!root.join("src/nested").exists());
+    }
+
+    #[test]
+    fn refuses_moves_that_overwrite_or_leave_the_root() {
+        let dir = project();
+        let root = dir.path();
+        fs::write(root.join("src/README.md"), "other\n").unwrap();
+        assert!(move_entry(root, Path::new("README.md"), Path::new("src")).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "hello\n"
+        );
+
+        assert!(move_entry(root, Path::new("src"), Path::new("src/nested")).is_err());
+        assert!(move_entry(root, Path::new("src"), Path::new("src")).is_err());
+        assert!(move_entry(root, Path::new(""), Path::new("src")).is_err());
+        assert!(move_entry(root, Path::new("README.md"), Path::new("..")).is_err());
+        assert!(move_entry(root, Path::new("../x"), Path::new("src")).is_err());
+        assert!(move_entry(root, Path::new("README.md"), Path::new("src/lib.rs")).is_err());
+        assert!(move_entry(root, Path::new("missing"), Path::new("src")).is_err());
+    }
+
+    #[test]
+    fn moving_into_the_same_folder_changes_nothing() {
+        let dir = project();
+        assert_eq!(
+            move_entry(dir.path(), Path::new("src/lib.rs"), Path::new("src")).unwrap(),
+            PathBuf::from("src/lib.rs")
+        );
+        assert!(dir.path().join("src/lib.rs").is_file());
+    }
+
+    #[test]
+    fn copies_files_and_folders_in_from_outside() {
+        let dir = project();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("notes.txt"), "n\n").unwrap();
+        fs::create_dir_all(outside.path().join("assets/icons")).unwrap();
+        fs::write(outside.path().join("assets/icons/a.svg"), "<svg/>").unwrap();
+
+        assert_eq!(
+            copy_into(
+                dir.path(),
+                &outside.path().join("notes.txt"),
+                Path::new("src")
+            )
+            .unwrap(),
+            PathBuf::from("src/notes.txt")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("src/notes.txt")).unwrap(),
+            "n\n"
+        );
+        assert!(
+            outside.path().join("notes.txt").exists(),
+            "the source stays"
+        );
+
+        copy_into(dir.path(), &outside.path().join("assets"), Path::new("")).unwrap();
+        assert!(dir.path().join("assets/icons/a.svg").is_file());
+
+        // Same name again: refused, nothing overwritten.
+        assert!(
+            copy_into(
+                dir.path(),
+                &outside.path().join("notes.txt"),
+                Path::new("src")
+            )
+            .is_err()
+        );
+        assert!(
+            copy_into(
+                dir.path(),
+                &outside.path().join("notes.txt"),
+                Path::new("..")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn refuses_to_copy_a_folder_into_itself() {
+        let dir = project();
+        let src = dir.path().join("src");
+        assert!(copy_into(dir.path(), &src, Path::new("src/nested")).is_err());
+        assert!(!dir.path().join("src/nested/src").exists());
     }
 
     #[test]

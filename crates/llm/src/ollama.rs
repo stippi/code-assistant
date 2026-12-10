@@ -137,6 +137,8 @@ impl OllamaClient {
                 ContentBlock::RedactedThinking { .. } => {
                     // Ignore redacted thinking blocks
                 }
+                // Tools another provider ran itself (Anthropic's tool search)
+                ContentBlock::ServerToolUse { .. } | ContentBlock::ServerToolResult { .. } => {}
                 _ => {
                     warn!(
                         "Unexpected content block type in assistant message: {:?}",
