@@ -88,32 +88,93 @@ impl GitRepository {
     /// List files that differ between the working tree (including staged
     /// changes and untracked files) and `HEAD`.
     pub async fn changed_files_working_tree(&self) -> Result<Vec<ChangedFile>> {
-        let out = self
-            .git
-            .run_bytes(
-                self.workdir(),
-                &[
-                    "-c",
-                    "core.quotepath=false",
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--untracked-files=all",
-                ],
-            )
-            .await?;
-        let mut files = parse_status_z(&out);
+        let (head, use_git) = {
+            let repo = self.repo.to_thread_local();
+            let head = repo
+                .head_id()
+                .map(|id| id.to_string())
+                .unwrap_or_else(|_| "unborn".to_owned());
+            (head, requires_git_status(&repo)?)
+        };
+        let mut files = if use_git {
+            let out = self
+                .git
+                .run_bytes(
+                    self.workdir(),
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "status",
+                        "--porcelain=v1",
+                        "-z",
+                        "--untracked-files=all",
+                    ],
+                )
+                .await?;
+            parse_status_z(&out)
+        } else {
+            let repo = self.repo.to_thread_local();
+            let status = repo
+                .status(gix::progress::Discard)?
+                .untracked_files(gix::status::UntrackedFiles::Files)
+                .tree_index_track_renames(gix::status::tree_index::TrackRenames::AsConfigured)
+                .into_iter(None)?;
+            let mut files = std::collections::BTreeMap::new();
 
-        // Fingerprint: HEAD (the old side of every diff) plus the working-tree
-        // file's mtime and size (the new side). Cheap — one stat per changed
-        // file — and precise enough to notice edits made while a diff is shown.
-        let head = self
-            .repo
-            .to_thread_local()
-            .head_id()
-            .map(|id| id.to_string())
-            .unwrap_or_else(|_| "unborn".to_owned());
+            for item in status {
+                match item? {
+                    gix::status::Item::TreeIndex(change) => {
+                        let file = changed_file_from_index_change(change);
+                        files.insert(file.path.clone(), file);
+                    }
+                    gix::status::Item::IndexWorktree(change) => match change {
+                        gix::status::index_worktree::Item::Modification {
+                            rela_path,
+                            status,
+                            ..
+                        } => {
+                            use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
+                            let status = match status {
+                                EntryStatus::Conflict { .. } => ChangeStatus::Modified,
+                                EntryStatus::IntentToAdd => ChangeStatus::Added,
+                                EntryStatus::Change(Change::Removed) => ChangeStatus::Deleted,
+                                EntryStatus::Change(Change::Type { .. }) => {
+                                    ChangeStatus::TypeChanged
+                                }
+                                EntryStatus::Change(
+                                    Change::Modification { .. } | Change::SubmoduleModification(_),
+                                ) => ChangeStatus::Modified,
+                                _ => continue,
+                            };
+                            let path = path_string(rela_path.as_ref());
+                            merge_worktree_change(&mut files, path, status);
+                        }
+                        change @ gix::status::index_worktree::Item::DirectoryContents {
+                            entry:
+                                gix::dir::Entry {
+                                    status: gix::dir::entry::Status::Untracked,
+                                    ..
+                                },
+                            ..
+                        } => {
+                            let path = path_string(change.rela_path().as_ref());
+                            files.entry(path.clone()).or_insert_with(|| ChangedFile {
+                                path,
+                                orig_path: None,
+                                status: ChangeStatus::Untracked,
+                                fingerprint: None,
+                            });
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            files.into_values().collect()
+        };
+
         for file in &mut files {
+            // HEAD is the old side of every diff; file metadata cheaply tracks
+            // edits made while a diff is open.
             let new_side = match tokio::fs::metadata(self.workdir().join(&file.path)).await {
                 Ok(meta) => {
                     let mtime = meta
@@ -134,39 +195,23 @@ impl GitRepository {
     /// List files that differ between `base` and `HEAD` using three-dot
     /// (merge-base) semantics, matching what a pull request would show.
     pub async fn changed_files_vs_base(&self, base: &str) -> Result<Vec<ChangedFile>> {
-        let range = format!("{base}...HEAD");
-        let out = self
-            .git
-            .run_bytes(
-                self.workdir(),
-                &[
-                    "-c",
-                    "core.quotepath=false",
-                    "diff",
-                    "--raw",
-                    "--no-abbrev",
-                    "-M",
-                    "-z",
-                    &range,
-                ],
-            )
-            .await?;
-        Ok(parse_diff_raw_z(&out))
+        let repo = self.repo.to_thread_local();
+        let (old_tree, new_tree) = comparison_trees(&repo, base)?;
+        tree_diff(&repo, &old_tree, &new_tree)
     }
 
     /// Load both sides of the diff for `file` in working-tree mode:
     /// old = the `HEAD` version, new = the current working-tree file.
     pub async fn file_diff_working_tree(&self, file: &ChangedFile) -> Result<FileDiffContent> {
         let old_ref_path = file.orig_path.as_deref().unwrap_or(&file.path);
-        let old = if matches!(file.status, ChangeStatus::Added | ChangeStatus::Untracked) {
-            Side::Absent
-        } else {
-            let bytes = self
-                .git
-                .run_bytes(self.workdir(), &["show", &format!("HEAD:{old_ref_path}")])
-                .await
-                .with_context(|| format!("reading HEAD:{old_ref_path}"))?;
-            Side::from_bytes(bytes)
+        let old = {
+            let repo = self.repo.to_thread_local();
+            if matches!(file.status, ChangeStatus::Added | ChangeStatus::Untracked) {
+                Side::Absent
+            } else {
+                let head_tree = repo.find_tree(repo.head_tree_id_or_empty()?)?;
+                blob_side_at_path(&repo, &head_tree, old_ref_path)?
+            }
         };
 
         let new = if matches!(file.status, ChangeStatus::Deleted) {
@@ -174,7 +219,6 @@ impl GitRepository {
         } else {
             self.read_workdir_file(&file.path).await?
         };
-
         Ok(build_diff_content(old, new))
     }
 
@@ -185,61 +229,55 @@ impl GitRepository {
         base: &str,
         file: &ChangedFile,
     ) -> Result<FileDiffContent> {
-        let merge_base = self
-            .git
-            .run(self.workdir(), &["merge-base", base, "HEAD"])
-            .await
-            .with_context(|| format!("merge-base {base} HEAD"))?;
-        let merge_base = merge_base.trim();
-
+        let repo = self.repo.to_thread_local();
+        let (old_tree, new_tree) = comparison_trees(&repo, base)?;
         let old_ref_path = file.orig_path.as_deref().unwrap_or(&file.path);
         let old = if matches!(file.status, ChangeStatus::Added) {
             Side::Absent
         } else {
-            let bytes = self
-                .git
-                .run_bytes(
-                    self.workdir(),
-                    &["show", &format!("{merge_base}:{old_ref_path}")],
-                )
-                .await
-                .with_context(|| format!("reading {merge_base}:{old_ref_path}"))?;
-            Side::from_bytes(bytes)
+            blob_side_at_path(&repo, &old_tree, old_ref_path)
+                .with_context(|| format!("reading {} from merge base", old_ref_path))?
         };
-
         let new = if matches!(file.status, ChangeStatus::Deleted) {
             Side::Absent
         } else {
-            let bytes = self
-                .git
-                .run_bytes(self.workdir(), &["show", &format!("HEAD:{}", file.path)])
-                .await
-                .with_context(|| format!("reading HEAD:{}", file.path))?;
-            Side::from_bytes(bytes)
+            blob_side_at_path(&repo, &new_tree, &file.path)
+                .with_context(|| format!("reading {} from HEAD", file.path))?
         };
-
         Ok(build_diff_content(old, new))
     }
 
     /// Aggregate added/deleted line counts of the working tree (staged +
     /// unstaged) vs `HEAD`. Untracked files are not counted.
     pub async fn diff_stats_working_tree(&self) -> Result<DiffStats> {
-        let out = self
-            .git
-            .run_bytes(self.workdir(), &["diff", "--numstat", "-M", "HEAD"])
-            .await?;
-        Ok(parse_numstat(&out))
+        let files = self.changed_files_working_tree().await?;
+        let repo = self.repo.to_thread_local();
+        if requires_git_status(&repo)? {
+            drop(repo);
+            let out = self
+                .git
+                .run_bytes(self.workdir(), &["diff", "--numstat", "-M", "HEAD"])
+                .await?;
+            return Ok(parse_numstat(&out));
+        }
+        let head_tree = repo.find_tree(repo.head_tree_id_or_empty()?)?;
+        let mut resources = repo.diff_resource_cache(
+            gix::diff::blob::pipeline::Mode::ToGit,
+            gix::diff::blob::pipeline::WorktreeRoots {
+                old_root: None,
+                new_root: Some(self.workdir().to_path_buf()),
+            },
+        )?;
+        working_tree_stats(&repo, &head_tree, &files, &mut resources, self.workdir())
     }
 
     /// Aggregate added/deleted line counts of `base...HEAD` (merge-base
     /// semantics, matching [`Self::changed_files_vs_base`]).
     pub async fn diff_stats_vs_base(&self, base: &str) -> Result<DiffStats> {
-        let range = format!("{base}...HEAD");
-        let out = self
-            .git
-            .run_bytes(self.workdir(), &["diff", "--numstat", "-M", &range])
-            .await?;
-        Ok(parse_numstat(&out))
+        let repo = self.repo.to_thread_local();
+        let (old_tree, new_tree) = comparison_trees(&repo, base)?;
+        let mut resources = repo.diff_resource_cache_for_tree_diff()?;
+        tree_diff_stats(&repo, &old_tree, &new_tree, &mut resources)
     }
 
     /// Candidate base refs for branch-vs-base comparison: local branches plus
@@ -275,7 +313,7 @@ impl GitRepository {
     async fn read_workdir_file(&self, rel_path: &str) -> Result<Side> {
         let full = self.workdir().join(rel_path);
         match tokio::fs::metadata(&full).await {
-            Ok(meta) if meta.len() as usize > MAX_DIFF_BYTES => Ok(Side::TooLarge),
+            Ok(meta) if meta.len() > MAX_DIFF_BYTES as u64 => Ok(Side::TooLarge),
             Ok(_) => match tokio::fs::read(&full).await {
                 Ok(bytes) => Ok(Side::from_bytes(bytes)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Side::Absent),
@@ -287,50 +325,146 @@ impl GitRepository {
     }
 }
 
-/// Classify a porcelain `XY` status pair into a single net `ChangeStatus`.
-fn classify_status(x: char, y: char) -> ChangeStatus {
-    if x == '?' || y == '?' {
-        return ChangeStatus::Untracked;
-    }
-    let has = |c: char| x == c || y == c;
-    if has('R') {
-        ChangeStatus::Renamed
-    } else if has('C') {
-        ChangeStatus::Copied
-    } else if has('A') {
-        ChangeStatus::Added
-    } else if has('D') {
-        ChangeStatus::Deleted
-    } else if has('T') {
-        ChangeStatus::TypeChanged
-    } else {
-        ChangeStatus::Modified
+fn changed_file_from_index_change(change: gix::diff::index::Change) -> ChangedFile {
+    use gix::diff::index::Change;
+
+    let (path, orig_path, status, old_id, new_id) = match change {
+        Change::Addition { location, id, .. } => (
+            path_string(location.as_ref()),
+            None,
+            ChangeStatus::Added,
+            gix::ObjectId::null(id.kind()),
+            id.into_owned(),
+        ),
+        Change::Deletion { location, id, .. } => {
+            let null_id = gix::ObjectId::null(id.kind());
+            (
+                path_string(location.as_ref()),
+                None,
+                ChangeStatus::Deleted,
+                id.into_owned(),
+                null_id,
+            )
+        }
+        Change::Modification {
+            location,
+            previous_entry_mode,
+            previous_id,
+            entry_mode,
+            id,
+            ..
+        } => (
+            path_string(location.as_ref()),
+            None,
+            if previous_entry_mode
+                .to_tree_entry_mode()
+                .map(|mode| mode.kind())
+                == entry_mode.to_tree_entry_mode().map(|mode| mode.kind())
+            {
+                ChangeStatus::Modified
+            } else {
+                ChangeStatus::TypeChanged
+            },
+            previous_id.into_owned(),
+            id.into_owned(),
+        ),
+        Change::Rewrite {
+            source_location,
+            source_id,
+            location,
+            id,
+            copy,
+            ..
+        } => (
+            path_string(location.as_ref()),
+            Some(path_string(source_location.as_ref())),
+            if copy {
+                ChangeStatus::Copied
+            } else {
+                ChangeStatus::Renamed
+            },
+            source_id.into_owned(),
+            id.into_owned(),
+        ),
+    };
+    ChangedFile {
+        path,
+        orig_path,
+        status,
+        fingerprint: Some(format!("{old_id}:{new_id}")),
     }
 }
 
-/// Parse the output of `git status --porcelain=v1 -z`.
-///
-/// Records are NUL-terminated. Each record is `XY<space>PATH`. For renames and
-/// copies the `-z` format omits the ` -> ` and reverses the field order, so the
-/// new path is in the record itself and the original path is the *next*
-/// NUL-terminated field.
+fn merge_worktree_change(
+    files: &mut std::collections::BTreeMap<String, ChangedFile>,
+    path: String,
+    status: ChangeStatus,
+) {
+    let remove = matches!(
+        files.get(&path),
+        Some(existing)
+            if existing.status == ChangeStatus::Added && status == ChangeStatus::Deleted
+    );
+    if remove {
+        files.remove(&path);
+        return;
+    }
+
+    if let Some(existing) = files.get_mut(&path) {
+        match existing.status {
+            ChangeStatus::Added | ChangeStatus::Renamed | ChangeStatus::Copied => {}
+            _ => match status {
+                ChangeStatus::Deleted => {
+                    existing.status = ChangeStatus::Deleted;
+                    existing.orig_path = None;
+                }
+                ChangeStatus::TypeChanged => existing.status = ChangeStatus::TypeChanged,
+                ChangeStatus::Modified => existing.status = ChangeStatus::Modified,
+                ChangeStatus::Untracked => {}
+                ChangeStatus::Added | ChangeStatus::Renamed | ChangeStatus::Copied => {
+                    existing.status = status;
+                }
+            },
+        }
+    } else {
+        files.insert(
+            path.clone(),
+            ChangedFile {
+                path,
+                orig_path: None,
+                status,
+                fingerprint: None,
+            },
+        );
+    }
+}
+
+fn path_string(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
+}
+
+/// Use Git's status path for repository features gix cannot handle
+/// efficiently or reliably.
+fn requires_git_status(repo: &gix::Repository) -> Result<bool> {
+    let config = repo.config_snapshot();
+    let fs_monitor = config.boolean("core.fsmonitor").unwrap_or(false);
+    let reftables = config
+        .string("extensions.refstorage")
+        .is_some_and(|value| value.as_slice() == b"reftable");
+    Ok(fs_monitor || reftables || repo.index_or_empty()?.is_sparse())
+}
+
 fn parse_status_z(bytes: &[u8]) -> Vec<ChangedFile> {
     let mut files = Vec::new();
-    let mut chunks = bytes.split(|&b| b == 0);
+    let mut chunks = bytes.split(|&byte| byte == 0);
     while let Some(chunk) = chunks.next() {
         if chunk.len() < 4 {
-            // Empty trailing chunk or malformed record; skip.
             continue;
         }
-        let x = chunk[0] as char;
-        let y = chunk[1] as char;
-        // chunk[2] is the separating space; path starts at index 3.
-        let path = String::from_utf8_lossy(&chunk[3..]).into_owned();
-        let status = classify_status(x, y);
+        let status = classify_status(chunk[0] as char, chunk[1] as char);
+        let path = path_string(&chunk[3..]);
         let orig_path = if matches!(status, ChangeStatus::Renamed | ChangeStatus::Copied) {
-            chunks
-                .next()
-                .map(|c| String::from_utf8_lossy(c).into_owned())
+            chunks.next().map(path_string)
         } else {
             None
         };
@@ -344,76 +478,260 @@ fn parse_status_z(bytes: &[u8]) -> Vec<ChangedFile> {
     files
 }
 
-/// Parse the output of `git diff --raw --no-abbrev -M -z`.
-///
-/// Fields are NUL-terminated. A record starts with a header
-/// `:<old mode> <new mode> <old blob> <new blob> <STATUS>[score]`, followed by
-/// `PATH` — or, for renames/copies, the source path and then the destination
-/// path. The two blob ids make up the file's fingerprint.
-fn parse_diff_raw_z(bytes: &[u8]) -> Vec<ChangedFile> {
-    let mut files = Vec::new();
-    let mut chunks = bytes.split(|&b| b == 0).filter(|c| !c.is_empty());
-    while let Some(header) = chunks.next() {
-        let header = String::from_utf8_lossy(header);
-        let mut fields = header.trim_start_matches(':').split(' ');
-        let (Some(_old_mode), Some(_new_mode), Some(old_blob), Some(new_blob), Some(status)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            break;
-        };
-        let status = match status.chars().next() {
-            Some('A') => ChangeStatus::Added,
-            Some('D') => ChangeStatus::Deleted,
-            Some('R') => ChangeStatus::Renamed,
-            Some('C') => ChangeStatus::Copied,
-            Some('T') => ChangeStatus::TypeChanged,
-            _ => ChangeStatus::Modified,
-        };
-        let fingerprint = Some(format!("{old_blob}:{new_blob}"));
-        if matches!(status, ChangeStatus::Renamed | ChangeStatus::Copied) {
-            let Some(old) = chunks.next() else { break };
-            let Some(new) = chunks.next() else { break };
-            files.push(ChangedFile {
-                path: String::from_utf8_lossy(new).into_owned(),
-                orig_path: Some(String::from_utf8_lossy(old).into_owned()),
-                status,
-                fingerprint,
-            });
-        } else {
-            let Some(path) = chunks.next() else { break };
-            files.push(ChangedFile {
-                path: String::from_utf8_lossy(path).into_owned(),
-                orig_path: None,
-                status,
-                fingerprint,
-            });
-        }
+fn classify_status(x: char, y: char) -> ChangeStatus {
+    if x == '?' || y == '?' {
+        ChangeStatus::Untracked
+    } else if x == 'R' || y == 'R' {
+        ChangeStatus::Renamed
+    } else if x == 'C' || y == 'C' {
+        ChangeStatus::Copied
+    } else if x == 'A' || y == 'A' {
+        ChangeStatus::Added
+    } else if x == 'D' || y == 'D' {
+        ChangeStatus::Deleted
+    } else if x == 'T' || y == 'T' {
+        ChangeStatus::TypeChanged
+    } else {
+        ChangeStatus::Modified
     }
-    files
 }
 
-/// Parse `git diff --numstat` output and sum the per-file counts.
-///
-/// Each line is `ADDED<TAB>DELETED<TAB>PATH`; binary files report `-` in the
-/// numeric columns and are skipped.
 fn parse_numstat(bytes: &[u8]) -> DiffStats {
     let mut stats = DiffStats::default();
-    for line in bytes.split(|&b| b == b'\n') {
-        let mut fields = line.split(|&b| b == b'\t');
-        let (Some(add), Some(del)) = (fields.next(), fields.next()) else {
+    for line in bytes.split(|&byte| byte == b'\n') {
+        let mut fields = line.split(|&byte| byte == b'\t');
+        let (Some(additions), Some(deletions)) = (fields.next(), fields.next()) else {
             continue;
         };
-        let parse = |f: &[u8]| std::str::from_utf8(f).ok()?.parse::<usize>().ok();
-        if let (Some(add), Some(del)) = (parse(add), parse(del)) {
-            stats.additions += add;
-            stats.deletions += del;
+        let parse = |field: &[u8]| std::str::from_utf8(field).ok()?.parse::<usize>().ok();
+        if let (Some(additions), Some(deletions)) = (parse(additions), parse(deletions)) {
+            stats.additions += additions;
+            stats.deletions += deletions;
         }
     }
     stats
+}
+fn comparison_trees<'repo>(
+    repo: &'repo gix::Repository,
+    base: &str,
+) -> Result<(gix::Tree<'repo>, gix::Tree<'repo>)> {
+    let base_spec = format!("{base}^{{commit}}");
+    let base_commit = repo.rev_parse_single(base_spec.as_bytes())?;
+    let head_commit = repo.rev_parse_single(b"HEAD^{commit}")?;
+    let merge_base = repo
+        .merge_base(base_commit, head_commit)?
+        .with_context(|| format!("no merge base between {base} and HEAD"))?;
+    let old_tree = repo.find_commit(merge_base)?.tree()?;
+    let new_tree = repo.find_commit(head_commit)?.tree()?;
+    Ok((old_tree, new_tree))
+}
+
+fn changes_between_trees(
+    repo: &gix::Repository,
+    old_tree: &gix::Tree<'_>,
+    new_tree: &gix::Tree<'_>,
+) -> Result<Vec<gix::object::tree::diff::ChangeDetached>> {
+    let mut options = gix::diff::Options::default();
+    options.track_rewrites(Some(gix::diff::Rewrites::default()));
+    Ok(repo.diff_tree_to_tree(Some(old_tree), Some(new_tree), options)?)
+}
+
+fn tree_diff(
+    repo: &gix::Repository,
+    old_tree: &gix::Tree<'_>,
+    new_tree: &gix::Tree<'_>,
+) -> Result<Vec<ChangedFile>> {
+    use gix::object::tree::diff::ChangeDetached;
+
+    let changes = changes_between_trees(repo, old_tree, new_tree)?;
+    let mut files = Vec::with_capacity(changes.len());
+    for change in changes {
+        let (path, orig_path, status, old_id, new_id) = match change {
+            ChangeDetached::Addition { location, id, .. } => (
+                path_string(location.as_ref()),
+                None,
+                ChangeStatus::Added,
+                gix::ObjectId::null(repo.object_hash()),
+                id,
+            ),
+            ChangeDetached::Deletion { location, id, .. } => (
+                path_string(location.as_ref()),
+                None,
+                ChangeStatus::Deleted,
+                id,
+                gix::ObjectId::null(repo.object_hash()),
+            ),
+            ChangeDetached::Modification {
+                location,
+                previous_entry_mode,
+                previous_id,
+                entry_mode,
+                id,
+            } => (
+                path_string(location.as_ref()),
+                None,
+                if previous_entry_mode.kind() == entry_mode.kind() {
+                    ChangeStatus::Modified
+                } else {
+                    ChangeStatus::TypeChanged
+                },
+                previous_id,
+                id,
+            ),
+            ChangeDetached::Rewrite {
+                source_location,
+                source_id,
+                location,
+                id,
+                copy,
+                ..
+            } => (
+                path_string(location.as_ref()),
+                Some(path_string(source_location.as_ref())),
+                if copy {
+                    ChangeStatus::Copied
+                } else {
+                    ChangeStatus::Renamed
+                },
+                source_id,
+                id,
+            ),
+        };
+        files.push(ChangedFile {
+            path,
+            orig_path,
+            status,
+            fingerprint: Some(format!("{old_id}:{new_id}")),
+        });
+    }
+    Ok(files)
+}
+
+fn blob_side_at_path(repo: &gix::Repository, tree: &gix::Tree<'_>, path: &str) -> Result<Side> {
+    let Some(entry) = tree.lookup_entry_by_path(std::path::Path::new(path))? else {
+        return Ok(Side::Absent);
+    };
+    if entry.mode().is_commit() {
+        return Ok(Side::from_bytes(entry.object_id().to_string().into_bytes()));
+    }
+    blob_side(repo, entry.object_id())
+}
+
+fn blob_side(repo: &gix::Repository, id: gix::ObjectId) -> Result<Side> {
+    let header = repo.find_header(id)?;
+    if header.size() > MAX_DIFF_BYTES as u64 {
+        return Ok(Side::TooLarge);
+    }
+    let mut blob = repo.find_object(id)?.try_into_blob()?;
+    Ok(Side::from_bytes(blob.take_data()))
+}
+
+fn working_tree_stats(
+    repo: &gix::Repository,
+    head_tree: &gix::Tree<'_>,
+    files: &[ChangedFile],
+    resources: &mut gix::diff::blob::Platform,
+    workdir: &std::path::Path,
+) -> Result<DiffStats> {
+    use gix::object::tree::EntryKind;
+    use gix::object::tree::diff::{Change as TreeChange, ChangeDetached};
+
+    let null_id = gix::ObjectId::null(repo.object_hash());
+    let mut total = DiffStats::default();
+    for file in files {
+        if file.status == ChangeStatus::Untracked {
+            continue;
+        }
+        let old_path = file.orig_path.as_deref().unwrap_or(&file.path);
+        let old_entry = head_tree.lookup_entry_by_path(std::path::Path::new(old_path))?;
+        if old_entry
+            .as_ref()
+            .is_some_and(|entry| !entry.mode().is_blob_or_symlink())
+        {
+            continue;
+        }
+        let old_id = old_entry
+            .as_ref()
+            .map(|entry| entry.object_id())
+            .unwrap_or(null_id);
+        let old_mode = old_entry
+            .as_ref()
+            .map(|entry| entry.mode())
+            .unwrap_or_else(|| EntryKind::Blob.into());
+        let new_kind = std::fs::symlink_metadata(workdir.join(&file.path))
+            .ok()
+            .filter(|meta| meta.file_type().is_symlink())
+            .map(|_| EntryKind::Link)
+            .unwrap_or(old_mode.kind());
+        let new_mode = new_kind.into();
+        let change = if old_path == file.path {
+            ChangeDetached::Modification {
+                location: file.path.as_bytes().into(),
+                previous_entry_mode: old_mode,
+                previous_id: old_id,
+                entry_mode: new_mode,
+                id: null_id,
+            }
+        } else {
+            ChangeDetached::Rewrite {
+                source_location: old_path.as_bytes().into(),
+                source_relation: None,
+                source_entry_mode: old_mode,
+                source_id: old_id,
+                similarity: None,
+                entry_mode: new_mode,
+                id: null_id,
+                location: file.path.as_bytes().into(),
+                relation: None,
+                copy: false,
+            }
+        };
+        let change = TreeChange::from_change_ref(change.to_ref(), repo, repo);
+        if let Some(counts) = change.diff(resources)?.line_counts()? {
+            total.additions += counts.insertions as usize;
+            total.deletions += counts.removals as usize;
+        }
+        resources.clear_resource_cache_keep_allocation();
+    }
+    Ok(total)
+}
+
+fn tree_diff_stats(
+    repo: &gix::Repository,
+    old_tree: &gix::Tree<'_>,
+    new_tree: &gix::Tree<'_>,
+    resources: &mut gix::diff::blob::Platform,
+) -> Result<DiffStats> {
+    use gix::object::tree::diff::{Change as TreeChange, ChangeDetached};
+
+    let changes = changes_between_trees(repo, old_tree, new_tree)?;
+    let mut total = DiffStats::default();
+    for change in changes {
+        let modes_are_diffable = match &change {
+            ChangeDetached::Addition { entry_mode, .. }
+            | ChangeDetached::Deletion { entry_mode, .. } => entry_mode.is_blob_or_symlink(),
+            ChangeDetached::Modification {
+                previous_entry_mode,
+                entry_mode,
+                ..
+            } => previous_entry_mode.is_blob_or_symlink() && entry_mode.is_blob_or_symlink(),
+            ChangeDetached::Rewrite {
+                source_entry_mode,
+                entry_mode,
+                ..
+            } => source_entry_mode.is_blob_or_symlink() && entry_mode.is_blob_or_symlink(),
+        };
+        if !modes_are_diffable {
+            continue;
+        }
+        let change = TreeChange::from_change_ref(change.to_ref(), repo, repo);
+        if let Some(counts) = change.diff(resources)?.line_counts()? {
+            total.additions += counts.insertions as usize;
+            total.deletions += counts.removals as usize;
+        }
+        resources.clear_resource_cache_keep_allocation();
+    }
+    Ok(total)
 }
 
 /// Decode both raw sides into a [`FileDiffContent`], flagging binary and
@@ -483,47 +801,37 @@ mod tests {
     }
 
     #[test]
-    fn parse_status_handles_rename_pair() {
-        // Rename record: new path in-record, old path in following field.
-        let raw = b"R  new_name.txt\0old_name.txt\0M  other.txt\0";
+    fn fallback_status_parser_handles_renames_and_untracked_paths() {
+        let raw = b"R  new name.txt\0old name.txt\0?? untracked file.txt\0 M modified.txt\0";
         let files = parse_status_z(raw);
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].status, ChangeStatus::Renamed);
-        assert_eq!(files[0].path, "new_name.txt");
-        assert_eq!(files[0].orig_path.as_deref(), Some("old_name.txt"));
-        assert_eq!(files[1].status, ChangeStatus::Modified);
-        assert_eq!(files[1].path, "other.txt");
-        assert_eq!(files[1].orig_path, None);
-    }
-
-    #[test]
-    fn parse_status_handles_untracked_and_paths_with_spaces() {
-        let raw = b"?? a file.txt\0 M tracked.rs\0";
-        let files = parse_status_z(raw);
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].status, ChangeStatus::Untracked);
-        assert_eq!(files[0].path, "a file.txt");
-        assert_eq!(files[1].status, ChangeStatus::Modified);
-        assert_eq!(files[1].path, "tracked.rs");
-    }
-
-    #[test]
-    fn parse_diff_raw_handles_rename_and_fingerprints() {
-        let raw = b":100644 100644 aaa bbb M\0a.txt\0\
-                    :100644 100644 ccc ccc R100\0old.txt\0new.txt\0\
-                    :000000 100644 000 ddd A\0added.txt\0";
-        let files = parse_diff_raw_z(raw);
         assert_eq!(files.len(), 3);
-        assert_eq!(files[0].status, ChangeStatus::Modified);
-        assert_eq!(files[0].path, "a.txt");
-        assert_eq!(files[0].fingerprint.as_deref(), Some("aaa:bbb"));
-        assert_eq!(files[1].status, ChangeStatus::Renamed);
-        assert_eq!(files[1].orig_path.as_deref(), Some("old.txt"));
-        assert_eq!(files[1].path, "new.txt");
-        assert_eq!(files[1].fingerprint.as_deref(), Some("ccc:ccc"));
-        assert_eq!(files[2].status, ChangeStatus::Added);
-        assert_eq!(files[2].path, "added.txt");
-        assert_eq!(files[2].fingerprint.as_deref(), Some("000:ddd"));
+        assert_eq!(files[0].status, ChangeStatus::Renamed);
+        assert_eq!(files[0].path, "new name.txt");
+        assert_eq!(files[0].orig_path.as_deref(), Some("old name.txt"));
+        assert_eq!(files[1].status, ChangeStatus::Untracked);
+        assert_eq!(files[1].path, "untracked file.txt");
+        assert_eq!(files[2].status, ChangeStatus::Modified);
+    }
+
+    #[test]
+    fn fallback_numstat_ignores_binary_files() {
+        assert_eq!(
+            parse_numstat(b"3\t1\tsrc/a.rs\n-\t-\tblob.bin\n10\t0\tnew.txt\n"),
+            DiffStats {
+                additions: 13,
+                deletions: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn fsmonitor_config_selects_git_status_fallback() {
+        let dir = TempDir::new().unwrap();
+        init_repo_with_commit(dir.path());
+        git(dir.path(), &["config", "core.fsmonitor", "true"]);
+
+        let repo = GitRepository::open(dir.path()).unwrap();
+        assert!(requires_git_status(&repo.repo.to_thread_local()).unwrap());
     }
 
     #[tokio::test]
@@ -577,20 +885,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_numstat_sums_and_skips_binary() {
-        let raw = b"3\t1\tsrc/a.rs\n-\t-\tblob.bin\n10\t0\tnew.txt\n";
-        let stats = parse_numstat(raw);
-        assert_eq!(
-            stats,
-            DiffStats {
-                additions: 13,
-                deletions: 1
-            }
-        );
-        assert_eq!(parse_numstat(b""), DiffStats::default());
-    }
-
     #[tokio::test]
     async fn diff_stats_working_tree_counts_lines() {
         let dir = TempDir::new().unwrap();
@@ -600,7 +894,9 @@ mod tests {
         git(dir.path(), &["add", "."]);
         git(dir.path(), &["commit", "-m", "seed"]);
 
-        // Replace one line and add one (net: +2 -1).
+        // The index and worktree both change relative to HEAD (+2, -1 total).
+        write(dir.path(), "a.txt", b"one\nTWO\nthree\n");
+        git(dir.path(), &["add", "a.txt"]);
         write(dir.path(), "a.txt", b"one\nTWO\nthree\nfour\n");
 
         let repo = GitRepository::open(dir.path()).unwrap();
@@ -723,6 +1019,7 @@ mod tests {
 
         // Base commit on the default branch.
         write(dir.path(), "shared.txt", b"base line\n");
+        write(dir.path(), "old_name.txt", b"stable rename content\n");
         git(dir.path(), &["add", "."]);
         git(dir.path(), &["commit", "-m", "base"]);
         let base_branch = {
@@ -730,8 +1027,10 @@ mod tests {
             repo.current_branch().unwrap()
         };
 
-        // Diverge onto a feature branch: modify shared, add a file.
+        // Diverge onto a feature branch: modify shared, add a file, and rename one.
         git(dir.path(), &["checkout", "-b", "feature"]);
+        git(dir.path(), &["mv", "old_name.txt", "renamed_name.txt"]);
+        git(dir.path(), &["config", "diff.renames", "false"]);
         write(dir.path(), "shared.txt", b"feature line\n");
         write(dir.path(), "feature_only.txt", b"new on feature\n");
         git(dir.path(), &["add", "."]);
@@ -743,12 +1042,28 @@ mod tests {
         assert_eq!(find(&files, "shared.txt").status, ChangeStatus::Modified);
         assert_eq!(find(&files, "feature_only.txt").status, ChangeStatus::Added);
 
+        let renamed = find(&files, "renamed_name.txt");
+        assert_eq!(renamed.status, ChangeStatus::Renamed);
+        assert_eq!(renamed.orig_path.as_deref(), Some("old_name.txt"));
+
+        assert_eq!(
+            repo.diff_stats_vs_base(&base_branch).await.unwrap(),
+            DiffStats {
+                additions: 2,
+                deletions: 1,
+            }
+        );
+
         let d = repo
             .file_diff_vs_base(&base_branch, find(&files, "shared.txt"))
             .await
             .unwrap();
         assert_eq!(d.old_text.as_deref(), Some("base line\n"));
         assert_eq!(d.new_text.as_deref(), Some("feature line\n"));
+
+        let d = repo.file_diff_vs_base(&base_branch, renamed).await.unwrap();
+        assert_eq!(d.old_text.as_deref(), Some("stable rename content\n"));
+        assert_eq!(d.new_text.as_deref(), Some("stable rename content\n"));
 
         let d = repo
             .file_diff_vs_base(&base_branch, find(&files, "feature_only.txt"))
@@ -776,6 +1091,27 @@ mod tests {
             find(&files, "feature_only.txt").fingerprint.as_deref(),
             Some(only1.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn branch_vs_unrelated_base_reports_missing_merge_base() {
+        let dir = TempDir::new().unwrap();
+        let gix_repo = init_repo_with_commit(dir.path());
+        let empty_tree = gix::ObjectId::empty_tree(gix_repo.object_hash());
+        gix_repo
+            .commit(
+                "refs/heads/unrelated",
+                "unrelated root",
+                empty_tree,
+                [] as [gix::ObjectId; 0],
+            )
+            .unwrap();
+
+        let repo = GitRepository::open(dir.path()).unwrap();
+        let err = repo.changed_files_vs_base("unrelated").await.unwrap_err();
+        assert!(err.to_string().contains("no merge base"), "{err}");
+        let err = repo.diff_stats_vs_base("unrelated").await.unwrap_err();
+        assert!(err.to_string().contains("no merge base"), "{err}");
     }
 
     #[tokio::test]

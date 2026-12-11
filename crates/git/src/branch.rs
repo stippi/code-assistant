@@ -182,8 +182,8 @@ fn is_branch_merged(repo: &gix::Repository, full_name: &str) -> Result<bool> {
 
     // Merged iff branch_tip is an ancestor of base_tip,
     // i.e. their merge base IS branch_tip.
-    let merge_base = repo.merge_base(branch_tip, base_tip)?.detach();
-    Ok(merge_base == branch_tip)
+    let merge_base = repo.merge_base(branch_tip, base_tip)?;
+    Ok(merge_base.is_some_and(|id| id.detach() == branch_tip))
 }
 
 #[cfg(test)]
@@ -302,6 +302,31 @@ mod tests {
         assert!(err.downcast_ref::<BranchNotMerged>().is_some());
         // Branch should still exist
         assert_eq!(repo.list_branches().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn delete_branch_with_unrelated_history_without_force_fails() {
+        let dir = TempDir::new().unwrap();
+        let gix_repo = init_repo_with_commit(dir.path());
+        let empty_tree = gix::ObjectId::empty_tree(gix_repo.object_hash());
+        gix_repo
+            .commit(
+                "refs/heads/unrelated",
+                "unrelated root",
+                empty_tree,
+                [] as [gix::ObjectId; 0],
+            )
+            .unwrap();
+
+        let repo = GitRepository::open(dir.path()).unwrap();
+        let err = repo.delete_branch("unrelated", false).unwrap_err();
+        assert!(err.downcast_ref::<BranchNotMerged>().is_some());
+        assert!(
+            repo.list_branches()
+                .unwrap()
+                .iter()
+                .any(|b| b.name == "unrelated")
+        );
     }
 
     #[test]

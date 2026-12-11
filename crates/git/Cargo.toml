@@ -13,9 +13,9 @@ tokio = { version = "1.40.0", features = ["fs", "process", "time"] }
 tracing = "0.1.40"
 
 [dependencies.gix]
-version = "0.83.0"
+version = "0.91.0"
 default-features = false
-features = ["max-performance", "revision", "sha1", "sha256", "worktree-mutation"]
+features = ["max-performance", "revision", "sha1", "sha256", "status", "worktree-mutation"]
 
 
 [dev-dependencies]

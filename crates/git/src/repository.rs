@@ -30,7 +30,7 @@ impl GitRepository {
                 match_ceiling_dir_or_error: false,
                 ..Default::default()
             },
-            Default::default(),
+            |options, _| options,
         )
         .with_context(|| format!("No git repository found at {}", path.display()))?;
 
@@ -64,7 +64,10 @@ impl GitRepository {
             .flatten()
             .map(|name| name.shorten().to_string());
 
-        let has_origin = repo.remote_names().iter().any(|n| n.as_ref() == b"origin");
+        let has_origin = repo
+            .remote_names()
+            .iter()
+            .any(|n| n.as_slice() == b"origin");
 
         Ok(RepoInfo {
             workdir: self.workdir.clone(),
@@ -81,7 +84,7 @@ impl GitRepository {
         repo.remote_names()
             .iter()
             .filter_map(|name| {
-                let remote = repo.find_remote(name.as_ref()).ok()?;
+                let remote = repo.find_remote(name.as_slice()).ok()?;
                 let url = remote.url(gix::remote::Direction::Fetch)?;
                 Some(Remote {
                     name: name.to_string(),
