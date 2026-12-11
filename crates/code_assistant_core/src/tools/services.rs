@@ -63,6 +63,9 @@ pub struct ToolServices {
     /// The file contents this agent has seen; changes to files that changed
     /// since go through [`SeenFiles::change`] and fail.
     pub seen_files: Arc<SeenFiles>,
+    /// Where the agent writes tool results too large for the conversation;
+    /// the file tools read this session's files there without asking.
+    pub output_spill: Option<Arc<crate::tools::output_spill::OutputSpill>>,
 }
 
 impl ToolServices {
@@ -80,6 +83,7 @@ impl ToolServices {
             session_source: None,
             mcp_resources: None,
             seen_files: Arc::default(),
+            output_spill: None,
         }
     }
 }

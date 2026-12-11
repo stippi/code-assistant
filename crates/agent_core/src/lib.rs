@@ -28,8 +28,8 @@ pub use runtime::{AgentRuntime, AgentRuntimeComponents};
 pub use tool_offer::{AllToolsAvailable, ToolAvailability, ToolDisabled};
 pub use tree::{Conversation, ConversationPath, MessageNode, NodeId};
 pub use types::{
-    ParseError, PromptTooLongError, SerializedToolExecution, ToolExecution, ToolRequest,
-    text_summary_from_blocks, to_tool_definition, to_tool_definitions,
+    ParseError, PromptTooLongError, SerializedToolExecution, SpilledToolOutput, ToolExecution,
+    ToolRequest, text_summary_from_blocks, to_tool_definition, to_tool_definitions,
 };
 pub use ui::{
     AgentActivity, AgentUi, AgentUiEvent, DisplayFragment, HiddenTools, StreamProcessorTrait,

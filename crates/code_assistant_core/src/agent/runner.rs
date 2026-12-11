@@ -69,6 +69,10 @@ pub struct AgentComponents {
     /// with its session instance so it survives across agent runs; every
     /// sub-agent has its own.
     pub seen_files: Arc<crate::tools::seen_files::SeenFiles>,
+
+    /// Where tool results too large for the conversation go; `None` keeps
+    /// every result in the conversation.
+    pub output_spill: Option<Arc<crate::tools::output_spill::OutputSpill>>,
 }
 
 impl AgentComponents {
@@ -101,6 +105,7 @@ impl AgentComponents {
             session_source: None,
             hooks_factory: None,
             seen_files: Arc::default(),
+            output_spill: None,
         }
     }
 }
@@ -137,6 +142,7 @@ impl Agent {
             session_source,
             hooks_factory,
             seen_files,
+            output_spill,
         } = components;
 
         let app_state = AgentAppState::new(session_config.clone());
@@ -174,6 +180,7 @@ impl Agent {
                 &disabled_mcp_servers,
             ),
             seen_files,
+            output_spill: output_spill.clone(),
         });
 
         let runtime = AgentRuntime::new(AgentRuntimeComponents {
@@ -188,6 +195,8 @@ impl Agent {
             permission_handler,
             permissions,
             services_provider,
+            output_spill: output_spill
+                .map(|spill| spill as Arc<dyn agent_core::hooks::ToolOutputSpill>),
             state_persistence: Box::new(SessionStateAdapter::new(state_persistence)),
             hooks: hooks_factory
                 .map(|factory| factory())

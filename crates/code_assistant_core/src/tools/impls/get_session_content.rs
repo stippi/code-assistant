@@ -234,6 +234,8 @@ impl Tool for GetSessionContentTool {
             })),
             capabilities: ToolSpec::capabilities(&[
                 capabilities::READ_ONLY,
+                // Limits its output itself (see the guards above).
+                capabilities::FULL_OUTPUT,
                 capabilities::SCOPE_AGENT,
                 capabilities::SCOPE_AGENT_DIFF,
                 capabilities::SCOPE_SUBAGENT_DEFAULT,

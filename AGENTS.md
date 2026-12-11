@@ -222,6 +222,16 @@ Layer 5 (binary):     code_assistant    — CLI, config, feature-gated frontend 
   `SessionService::load_tool_outputs`; agent runs resolve all of them
 - Flat legacy session files are migrated at startup; see
   `docs/session-storage.md`
+- Blobs only keep the record small; the model still gets every result in
+  full. When a tool finishes, the runtime renders its result once and
+  offers it to the `ToolOutputSpill` hook (`agent_core::hooks`); results
+  over `large_tool_output.threshold_bytes` (`tools.json`, 32 KiB by
+  default; tools tagged `full_output` never) go to
+  `<data_dir>/tool-output/<session id>/`, and the execution
+  keeps a `SpilledToolOutput` whose stub (path, first and last lines) the
+  model sees on every turn (`tools::output_spill`). The file tools read
+  the session's own spill files without asking; they are removed with the
+  session or after `retention_days`
 
 ### Session Lifecycle
 - Visits and settlement per session live in `sessions/lifecycle.json`,

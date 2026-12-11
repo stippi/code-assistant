@@ -150,6 +150,7 @@ fn runtime() -> (AgentRuntime, Capture) {
         permission_handler: None,
         permissions: Default::default(),
         services_provider: Arc::new(Stub),
+        output_spill: None,
         state_persistence: Box::new(capture.clone()),
         hooks: HookRegistry {
             interceptors: vec![],

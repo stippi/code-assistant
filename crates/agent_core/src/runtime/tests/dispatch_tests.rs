@@ -396,3 +396,107 @@ async fn dispatch_checkpoint_failure_prevents_further_side_effects() {
         "persistence failure is not an ordinary tool error"
     );
 }
+
+/// Spills every result whose text mentions "big".
+struct SpillBig;
+
+impl crate::hooks::ToolOutputSpill for SpillBig {
+    fn spill(
+        &self,
+        session_id: Option<&str>,
+        request: &ToolRequest,
+        text: &str,
+    ) -> Option<crate::types::SpilledToolOutput> {
+        text.contains("big")
+            .then(|| crate::types::SpilledToolOutput {
+                path: Some(format!("/spill/{}/{}.txt", session_id.unwrap(), request.id).into()),
+                bytes: text.len(),
+                lines: text.lines().count(),
+                stub: format!("[stub of {}]", request.id),
+            })
+    }
+}
+
+fn tool_result_text(agent: &AgentRuntime, id: &str) -> String {
+    agent
+        .render_tool_results_in_messages()
+        .iter()
+        .find_map(|message| match &message.content {
+            MessageContent::Structured(blocks) => blocks.iter().find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == id => Some(content.text_content().to_string()),
+                _ => None,
+            }),
+            MessageContent::Text(_) => None,
+        })
+        .unwrap_or_else(|| panic!("no result for {id}"))
+}
+
+#[tokio::test]
+async fn large_results_of_any_tool_reach_the_model_as_the_spill_stub() {
+    let requests = vec![request("big", false), request("small", false)];
+    let mut f = fixture(&requests);
+    f.agent.output_spill = Some(Arc::new(SpillBig));
+    f.agent.manage_tool_execution(&requests).await.unwrap();
+
+    assert_eq!(tool_result_text(&f.agent, "big"), "[stub of big]");
+    assert_eq!(tool_result_text(&f.agent, "small"), "result for small");
+
+    // The stub is saved with the execution: a session loaded again shows
+    // the model the same stub, while the full result stays for the UI.
+    let saved = f.saved.saved();
+    let big = saved
+        .executions
+        .iter()
+        .find(|execution| execution.tool_request.id == "big")
+        .unwrap();
+    let spilled = big.spilled.clone().expect("spilled");
+    assert_eq!(spilled.path, Some("/spill/test-session/big.txt".into()));
+    assert_eq!(
+        big.result.as_render().render(&mut ResourcesTracker::new()),
+        "result for big"
+    );
+    let stored = serde_json::to_value(big.serialize().unwrap()).unwrap();
+    let small = saved
+        .executions
+        .iter()
+        .find(|execution| execution.tool_request.id == "small")
+        .unwrap();
+    assert!(small.spilled.is_none());
+    assert!(
+        serde_json::to_value(small.serialize().unwrap())
+            .unwrap()
+            .get("spilled")
+            .is_none()
+    );
+
+    let registry = probe_registry(&f, &["test"]);
+    let restored: crate::types::SerializedToolExecution = serde_json::from_value(stored).unwrap();
+    let restored = restored.deserialize(&registry).unwrap();
+    assert_eq!(restored.spilled, Some(spilled));
+    assert_eq!(
+        restored.render_for_model(&mut ResourcesTracker::new()),
+        "[stub of big]"
+    );
+}
+
+#[tokio::test]
+async fn results_of_tools_that_need_their_full_output_are_never_spilled() {
+    // Tools whose output the model needs whole (loaded tool definitions)
+    // or that limit their output themselves (read_files) are left alone.
+    let requests = vec![request("big", false)];
+    let mut f = fixture(&requests);
+    f.agent.registry = Arc::new(probe_registry(
+        &f,
+        &["test", tools_core::spec::capabilities::FULL_OUTPUT],
+    ));
+    f.agent.output_spill = Some(Arc::new(SpillBig));
+    f.agent.manage_tool_execution(&requests).await.unwrap();
+
+    assert_eq!(tool_result_text(&f.agent, "big"), "result for big");
+    let saved = f.saved.saved();
+    assert!(saved.executions[0].spilled.is_none());
+}

@@ -20,6 +20,11 @@ pub mod capabilities {
     /// model looks for it (tool search), where the provider supports that.
     /// Meant for large groups of rarely used tools, e.g. those of MCP servers.
     pub const DEFERRABLE: &str = "deferrable";
+    /// The model gets the tool's result in full, however large: the agent
+    /// never moves it to a file. For tools whose output the model needs
+    /// whole (tool definitions, skills) or that limit their output
+    /// themselves (`read_files` refuses large files without a line range).
+    pub const FULL_OUTPUT: &str = "full_output";
 }
 
 /// Specification for a tool, including metadata

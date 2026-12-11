@@ -3464,6 +3464,7 @@ mod tests {
                         },
                         tool_name: "schedule_wakeup".into(),
                         result_json: serde_json::to_value(&output)?,
+                        spilled: None,
                     });
                 Ok(())
             })
