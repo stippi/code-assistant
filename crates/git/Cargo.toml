@@ -9,13 +9,13 @@ process_env = { path = "../process_env" }
 anyhow = "1.0.95"
 notify = { version = "7", features = ["macos_fsevent"] }
 serde = { version = "1.0.215", features = ["derive"] }
-tokio = { version = "1.40.0", features = ["fs", "process", "time"] }
+tokio = { version = "1.40.0", features = ["fs", "process", "rt", "time"] }
 tracing = "0.1.40"
 
 [dependencies.gix]
-version = "0.83.0"
+version = "0.91.0"
 default-features = false
-features = ["max-performance", "revision", "sha1", "sha256", "worktree-mutation"]
+features = ["max-performance", "revision", "sha1", "sha256", "status", "worktree-mutation"]
 
 
 [dev-dependencies]
