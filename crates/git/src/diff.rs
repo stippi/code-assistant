@@ -543,15 +543,57 @@ fn tree_diff(
 ) -> Result<Vec<ChangedFile>> {
     use gix::object::tree::diff::ChangeDetached;
 
+    let null_id = gix::ObjectId::null(repo.object_hash());
     let changes = changes_between_trees(repo, old_tree, new_tree)?;
     let mut files = Vec::with_capacity(changes.len());
     for change in changes {
+        // The tree diff also reports every directory on the way to a changed
+        // file; `git diff` lists files only. A path that turned from a file
+        // into a directory (or back) is, like in `git diff`, the file's
+        // deletion (or addition) — the directory's files come as additions
+        // (deletions) of their own.
         let (path, orig_path, status, old_id, new_id) = match change {
+            ChangeDetached::Addition { entry_mode, .. }
+            | ChangeDetached::Deletion { entry_mode, .. }
+                if entry_mode.is_tree() =>
+            {
+                continue;
+            }
+            ChangeDetached::Modification {
+                previous_entry_mode,
+                entry_mode,
+                ..
+            } if previous_entry_mode.is_tree() && entry_mode.is_tree() => continue,
+            ChangeDetached::Modification {
+                location,
+                previous_entry_mode,
+                previous_id,
+                entry_mode,
+                id,
+            } if previous_entry_mode.is_tree() || entry_mode.is_tree() => {
+                if entry_mode.is_tree() {
+                    (
+                        path_string(location.as_ref()),
+                        None,
+                        ChangeStatus::Deleted,
+                        previous_id,
+                        null_id,
+                    )
+                } else {
+                    (
+                        path_string(location.as_ref()),
+                        None,
+                        ChangeStatus::Added,
+                        null_id,
+                        id,
+                    )
+                }
+            }
             ChangeDetached::Addition { location, id, .. } => (
                 path_string(location.as_ref()),
                 None,
                 ChangeStatus::Added,
-                gix::ObjectId::null(repo.object_hash()),
+                null_id,
                 id,
             ),
             ChangeDetached::Deletion { location, id, .. } => (
@@ -559,7 +601,7 @@ fn tree_diff(
                 None,
                 ChangeStatus::Deleted,
                 id,
-                gix::ObjectId::null(repo.object_hash()),
+                null_id,
             ),
             ChangeDetached::Modification {
                 location,
@@ -604,6 +646,8 @@ fn tree_diff(
             fingerprint: Some(format!("{old_id}:{new_id}")),
         });
     }
+    // The tree diff walks breadth-first; list files in path order like `git diff`.
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
@@ -1090,6 +1134,56 @@ mod tests {
         assert_eq!(
             find(&files, "feature_only.txt").fingerprint.as_deref(),
             Some(only1.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_vs_base_lists_only_files_sorted_by_path() {
+        let dir = TempDir::new().unwrap();
+        init_repo_with_commit(dir.path());
+        write(dir.path(), "src/deep/inner.txt", b"base\n");
+        write(dir.path(), "z_top.txt", b"base\n");
+        write(dir.path(), "kind", b"a file\n");
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "base"]);
+        let base_branch = {
+            let repo = GitRepository::open(dir.path()).unwrap();
+            repo.current_branch().unwrap()
+        };
+
+        git(dir.path(), &["checkout", "-b", "feature"]);
+        // A file that becomes a directory.
+        git(dir.path(), &["rm", "-q", "kind"]);
+        write(dir.path(), "kind/child.txt", b"in a directory now\n");
+        write(dir.path(), "src/deep/inner.txt", b"feature\n");
+        write(dir.path(), "src/new.txt", b"new\n");
+        write(dir.path(), "z_top.txt", b"feature\n");
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "feature work"]);
+
+        let repo = GitRepository::open(dir.path()).unwrap();
+        let files = repo.changed_files_vs_base(&base_branch).await.unwrap();
+        let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        // Like `git diff`: files only (no `src` or `src/deep` tree entries),
+        // in path order.
+        assert_eq!(
+            paths,
+            [
+                "kind",
+                "kind/child.txt",
+                "src/deep/inner.txt",
+                "src/new.txt",
+                "z_top.txt"
+            ]
+        );
+        assert_eq!(find(&files, "kind").status, ChangeStatus::Deleted);
+        assert_eq!(find(&files, "kind/child.txt").status, ChangeStatus::Added);
+        assert_eq!(
+            repo.diff_stats_vs_base(&base_branch).await.unwrap(),
+            DiffStats {
+                additions: 4,
+                deletions: 3,
+            }
         );
     }
 
