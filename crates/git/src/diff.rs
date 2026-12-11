@@ -327,33 +327,22 @@ impl GitRepository {
     }
 }
 
+/// One staged change (`HEAD` vs index). No fingerprint: the working-tree
+/// listing sets it for every file afterwards (`HEAD` plus file metadata).
 fn changed_file_from_index_change(change: gix::diff::index::Change) -> ChangedFile {
     use gix::diff::index::Change;
 
-    let (path, orig_path, status, old_id, new_id) = match change {
-        Change::Addition { location, id, .. } => (
-            path_string(location.as_ref()),
-            None,
-            ChangeStatus::Added,
-            gix::ObjectId::null(id.kind()),
-            id.into_owned(),
-        ),
-        Change::Deletion { location, id, .. } => {
-            let null_id = gix::ObjectId::null(id.kind());
-            (
-                path_string(location.as_ref()),
-                None,
-                ChangeStatus::Deleted,
-                id.into_owned(),
-                null_id,
-            )
+    let (path, orig_path, status) = match change {
+        Change::Addition { location, .. } => {
+            (path_string(location.as_ref()), None, ChangeStatus::Added)
+        }
+        Change::Deletion { location, .. } => {
+            (path_string(location.as_ref()), None, ChangeStatus::Deleted)
         }
         Change::Modification {
             location,
             previous_entry_mode,
-            previous_id,
             entry_mode,
-            id,
             ..
         } => (
             path_string(location.as_ref()),
@@ -367,14 +356,10 @@ fn changed_file_from_index_change(change: gix::diff::index::Change) -> ChangedFi
             } else {
                 ChangeStatus::TypeChanged
             },
-            previous_id.into_owned(),
-            id.into_owned(),
         ),
         Change::Rewrite {
             source_location,
-            source_id,
             location,
-            id,
             copy,
             ..
         } => (
@@ -385,15 +370,13 @@ fn changed_file_from_index_change(change: gix::diff::index::Change) -> ChangedFi
             } else {
                 ChangeStatus::Renamed
             },
-            source_id.into_owned(),
-            id.into_owned(),
         ),
     };
     ChangedFile {
         path,
         orig_path,
         status,
-        fingerprint: Some(format!("{old_id}:{new_id}")),
+        fingerprint: None,
     }
 }
 
