@@ -1581,7 +1581,10 @@ impl SessionService {
                         .await
                         .context("Failed to list working-tree changes")?;
                     // Stats are best-effort (e.g. unborn HEAD has no diff base).
-                    let stats = repo.diff_stats_working_tree().await.unwrap_or_default();
+                    let stats = repo
+                        .diff_stats_working_tree(&files)
+                        .await
+                        .unwrap_or_default();
                     (files, stats, None)
                 }
                 ReviewMode::BranchVsBase | ReviewMode::Unpushed => {

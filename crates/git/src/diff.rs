@@ -249,8 +249,10 @@ impl GitRepository {
 
     /// Aggregate added/deleted line counts of the working tree (staged +
     /// unstaged) vs `HEAD`. Untracked files are not counted.
-    pub async fn diff_stats_working_tree(&self) -> Result<DiffStats> {
-        let files = self.changed_files_working_tree().await?;
+    ///
+    /// `files` is the listing [`Self::changed_files_working_tree`] returned,
+    /// so the status is not computed twice.
+    pub async fn diff_stats_working_tree(&self, files: &[ChangedFile]) -> Result<DiffStats> {
         let repo = self.repo.to_thread_local();
         if requires_git_status(&repo)? {
             drop(repo);
@@ -268,7 +270,7 @@ impl GitRepository {
                 new_root: Some(self.workdir().to_path_buf()),
             },
         )?;
-        working_tree_stats(&repo, &head_tree, &files, &mut resources, self.workdir())
+        working_tree_stats(&repo, &head_tree, files, &mut resources, self.workdir())
     }
 
     /// Aggregate added/deleted line counts of `base...HEAD` (merge-base
@@ -944,7 +946,8 @@ mod tests {
         write(dir.path(), "a.txt", b"one\nTWO\nthree\nfour\n");
 
         let repo = GitRepository::open(dir.path()).unwrap();
-        let stats = repo.diff_stats_working_tree().await.unwrap();
+        let files = repo.changed_files_working_tree().await.unwrap();
+        let stats = repo.diff_stats_working_tree(&files).await.unwrap();
         assert_eq!(
             stats,
             DiffStats {
