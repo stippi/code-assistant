@@ -88,88 +88,39 @@ impl GitRepository {
     /// List files that differ between the working tree (including staged
     /// changes and untracked files) and `HEAD`.
     pub async fn changed_files_working_tree(&self) -> Result<Vec<ChangedFile>> {
-        let (head, use_git) = {
-            let repo = self.repo.to_thread_local();
-            let head = repo
-                .head_id()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|_| "unborn".to_owned());
-            (head, requires_git_status(&repo)?)
-        };
-        let mut files = if use_git {
-            let out = self
-                .git
-                .run_bytes(
-                    self.workdir(),
-                    &[
-                        "-c",
-                        "core.quotepath=false",
-                        "status",
-                        "--porcelain=v1",
-                        "-z",
-                        "--untracked-files=all",
-                    ],
-                )
-                .await?;
-            parse_status_z(&out)
-        } else {
-            let repo = self.repo.to_thread_local();
-            let status = repo
-                .status(gix::progress::Discard)?
-                .untracked_files(gix::status::UntrackedFiles::Files)
-                .tree_index_track_renames(gix::status::tree_index::TrackRenames::AsConfigured)
-                .into_iter(None)?;
-            let mut files = std::collections::BTreeMap::new();
-
-            for item in status {
-                match item? {
-                    gix::status::Item::TreeIndex(change) => {
-                        let file = changed_file_from_index_change(change);
-                        files.insert(file.path.clone(), file);
-                    }
-                    gix::status::Item::IndexWorktree(change) => match change {
-                        gix::status::index_worktree::Item::Modification {
-                            rela_path,
-                            status,
-                            ..
-                        } => {
-                            use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
-                            let status = match status {
-                                EntryStatus::Conflict { .. } => ChangeStatus::Modified,
-                                EntryStatus::IntentToAdd => ChangeStatus::Added,
-                                EntryStatus::Change(Change::Removed) => ChangeStatus::Deleted,
-                                EntryStatus::Change(Change::Type { .. }) => {
-                                    ChangeStatus::TypeChanged
-                                }
-                                EntryStatus::Change(
-                                    Change::Modification { .. } | Change::SubmoduleModification(_),
-                                ) => ChangeStatus::Modified,
-                                _ => continue,
-                            };
-                            let path = path_string(rela_path.as_ref());
-                            merge_worktree_change(&mut files, path, status);
-                        }
-                        change @ gix::status::index_worktree::Item::DirectoryContents {
-                            entry:
-                                gix::dir::Entry {
-                                    status: gix::dir::entry::Status::Untracked,
-                                    ..
-                                },
-                            ..
-                        } => {
-                            let path = path_string(change.rela_path().as_ref());
-                            files.entry(path.clone()).or_insert_with(|| ChangedFile {
-                                path,
-                                orig_path: None,
-                                status: ChangeStatus::Untracked,
-                                fingerprint: None,
-                            });
-                        }
-                        _ => {}
-                    },
-                }
+        let (head, files) = self
+            .with_repo(|repo| {
+                let head = repo
+                    .head_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|_| "unborn".to_owned());
+                let files = if requires_git_status(repo)? {
+                    None
+                } else {
+                    Some(working_tree_status(repo)?)
+                };
+                Ok((head, files))
+            })
+            .await?;
+        let mut files = match files {
+            Some(files) => files,
+            None => {
+                let out = self
+                    .git
+                    .run_bytes(
+                        self.workdir(),
+                        &[
+                            "-c",
+                            "core.quotepath=false",
+                            "status",
+                            "--porcelain=v1",
+                            "-z",
+                            "--untracked-files=all",
+                        ],
+                    )
+                    .await?;
+                parse_status_z(&out)
             }
-            files.into_values().collect()
         };
 
         for file in &mut files {
@@ -195,23 +146,26 @@ impl GitRepository {
     /// List files that differ between `base` and `HEAD` using three-dot
     /// (merge-base) semantics, matching what a pull request would show.
     pub async fn changed_files_vs_base(&self, base: &str) -> Result<Vec<ChangedFile>> {
-        let repo = self.repo.to_thread_local();
-        let (old_tree, new_tree) = comparison_trees(&repo, base)?;
-        tree_diff(&repo, &old_tree, &new_tree)
+        let base = base.to_owned();
+        self.with_repo(move |repo| {
+            let (old_tree, new_tree) = comparison_trees(repo, &base)?;
+            tree_diff(repo, &old_tree, &new_tree)
+        })
+        .await
     }
 
     /// Load both sides of the diff for `file` in working-tree mode:
     /// old = the `HEAD` version, new = the current working-tree file.
     pub async fn file_diff_working_tree(&self, file: &ChangedFile) -> Result<FileDiffContent> {
-        let old_ref_path = file.orig_path.as_deref().unwrap_or(&file.path);
-        let old = {
-            let repo = self.repo.to_thread_local();
-            if matches!(file.status, ChangeStatus::Added | ChangeStatus::Untracked) {
-                Side::Absent
-            } else {
+        let old = if matches!(file.status, ChangeStatus::Added | ChangeStatus::Untracked) {
+            Side::Absent
+        } else {
+            let old_ref_path = file.orig_path.clone().unwrap_or_else(|| file.path.clone());
+            self.with_repo(move |repo| {
                 let head_tree = repo.find_tree(repo.head_tree_id_or_empty()?)?;
-                blob_side_at_path(&repo, &head_tree, old_ref_path)?
-            }
+                blob_side_at_path(repo, &head_tree, &old_ref_path)
+            })
+            .await?
         };
 
         let new = if matches!(file.status, ChangeStatus::Deleted) {
@@ -229,22 +183,26 @@ impl GitRepository {
         base: &str,
         file: &ChangedFile,
     ) -> Result<FileDiffContent> {
-        let repo = self.repo.to_thread_local();
-        let (old_tree, new_tree) = comparison_trees(&repo, base)?;
-        let old_ref_path = file.orig_path.as_deref().unwrap_or(&file.path);
-        let old = if matches!(file.status, ChangeStatus::Added) {
-            Side::Absent
-        } else {
-            blob_side_at_path(&repo, &old_tree, old_ref_path)
-                .with_context(|| format!("reading {} from merge base", old_ref_path))?
-        };
-        let new = if matches!(file.status, ChangeStatus::Deleted) {
-            Side::Absent
-        } else {
-            blob_side_at_path(&repo, &new_tree, &file.path)
-                .with_context(|| format!("reading {} from HEAD", file.path))?
-        };
-        Ok(build_diff_content(old, new))
+        let base = base.to_owned();
+        let file = file.clone();
+        self.with_repo(move |repo| {
+            let (old_tree, new_tree) = comparison_trees(repo, &base)?;
+            let old_ref_path = file.orig_path.as_deref().unwrap_or(&file.path);
+            let old = if matches!(file.status, ChangeStatus::Added) {
+                Side::Absent
+            } else {
+                blob_side_at_path(repo, &old_tree, old_ref_path)
+                    .with_context(|| format!("reading {old_ref_path} from merge base"))?
+            };
+            let new = if matches!(file.status, ChangeStatus::Deleted) {
+                Side::Absent
+            } else {
+                blob_side_at_path(repo, &new_tree, &file.path)
+                    .with_context(|| format!("reading {} from HEAD", file.path))?
+            };
+            Ok(build_diff_content(old, new))
+        })
+        .await
     }
 
     /// Aggregate added/deleted line counts of the working tree (staged +
@@ -253,33 +211,44 @@ impl GitRepository {
     /// `files` is the listing [`Self::changed_files_working_tree`] returned,
     /// so the status is not computed twice.
     pub async fn diff_stats_working_tree(&self, files: &[ChangedFile]) -> Result<DiffStats> {
-        let repo = self.repo.to_thread_local();
-        if requires_git_status(&repo)? {
-            drop(repo);
-            let out = self
-                .git
-                .run_bytes(self.workdir(), &["diff", "--numstat", "-M", "HEAD"])
-                .await?;
-            return Ok(parse_numstat(&out));
+        let files = files.to_vec();
+        let workdir = self.workdir().to_path_buf();
+        let stats = self
+            .with_repo(move |repo| {
+                if requires_git_status(repo)? {
+                    return Ok(None);
+                }
+                let head_tree = repo.find_tree(repo.head_tree_id_or_empty()?)?;
+                let mut resources = repo.diff_resource_cache(
+                    gix::diff::blob::pipeline::Mode::ToGit,
+                    gix::diff::blob::pipeline::WorktreeRoots {
+                        old_root: None,
+                        new_root: Some(workdir.clone()),
+                    },
+                )?;
+                working_tree_stats(repo, &head_tree, &files, &mut resources, &workdir).map(Some)
+            })
+            .await?;
+        if let Some(stats) = stats {
+            return Ok(stats);
         }
-        let head_tree = repo.find_tree(repo.head_tree_id_or_empty()?)?;
-        let mut resources = repo.diff_resource_cache(
-            gix::diff::blob::pipeline::Mode::ToGit,
-            gix::diff::blob::pipeline::WorktreeRoots {
-                old_root: None,
-                new_root: Some(self.workdir().to_path_buf()),
-            },
-        )?;
-        working_tree_stats(&repo, &head_tree, files, &mut resources, self.workdir())
+        let out = self
+            .git
+            .run_bytes(self.workdir(), &["diff", "--numstat", "-M", "HEAD"])
+            .await?;
+        Ok(parse_numstat(&out))
     }
 
     /// Aggregate added/deleted line counts of `base...HEAD` (merge-base
     /// semantics, matching [`Self::changed_files_vs_base`]).
     pub async fn diff_stats_vs_base(&self, base: &str) -> Result<DiffStats> {
-        let repo = self.repo.to_thread_local();
-        let (old_tree, new_tree) = comparison_trees(&repo, base)?;
-        let mut resources = repo.diff_resource_cache_for_tree_diff()?;
-        tree_diff_stats(&repo, &old_tree, &new_tree, &mut resources)
+        let base = base.to_owned();
+        self.with_repo(move |repo| {
+            let (old_tree, new_tree) = comparison_trees(repo, &base)?;
+            let mut resources = repo.diff_resource_cache_for_tree_diff()?;
+            tree_diff_stats(repo, &old_tree, &new_tree, &mut resources)
+        })
+        .await
     }
 
     /// Candidate base refs for branch-vs-base comparison: local branches plus
@@ -310,6 +279,19 @@ impl GitRepository {
         Ok(out)
     }
 
+    /// Run gix work on tokio's blocking pool: a status or tree diff reads
+    /// many files and objects and would otherwise hold an async worker.
+    async fn with_repo<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&gix::Repository) -> Result<T> + Send + 'static,
+    {
+        let shared = self.repo.clone();
+        tokio::task::spawn_blocking(move || f(&shared.to_thread_local()))
+            .await
+            .context("git task panicked")?
+    }
+
     /// Read a working-tree file as a diff `Side`, mapping a missing file to
     /// `Absent` and an oversized file to `TooLarge` (without reading it).
     async fn read_workdir_file(&self, rel_path: &str) -> Result<Side> {
@@ -325,6 +307,63 @@ impl GitRepository {
             Err(e) => Err(e).with_context(|| format!("stat {}", full.display())),
         }
     }
+}
+
+/// `HEAD` vs index vs working tree with gix, staged and unstaged changes
+/// merged into one entry per path.
+fn working_tree_status(repo: &gix::Repository) -> Result<Vec<ChangedFile>> {
+    let status = repo
+        .status(gix::progress::Discard)?
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .tree_index_track_renames(gix::status::tree_index::TrackRenames::AsConfigured)
+        .into_iter(None)?;
+    let mut files = std::collections::BTreeMap::new();
+
+    for item in status {
+        match item? {
+            gix::status::Item::TreeIndex(change) => {
+                let file = changed_file_from_index_change(change);
+                files.insert(file.path.clone(), file);
+            }
+            gix::status::Item::IndexWorktree(change) => match change {
+                gix::status::index_worktree::Item::Modification {
+                    rela_path, status, ..
+                } => {
+                    use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
+                    let status = match status {
+                        EntryStatus::Conflict { .. } => ChangeStatus::Modified,
+                        EntryStatus::IntentToAdd => ChangeStatus::Added,
+                        EntryStatus::Change(Change::Removed) => ChangeStatus::Deleted,
+                        EntryStatus::Change(Change::Type { .. }) => ChangeStatus::TypeChanged,
+                        EntryStatus::Change(
+                            Change::Modification { .. } | Change::SubmoduleModification(_),
+                        ) => ChangeStatus::Modified,
+                        _ => continue,
+                    };
+                    let path = path_string(rela_path.as_ref());
+                    merge_worktree_change(&mut files, path, status);
+                }
+                change @ gix::status::index_worktree::Item::DirectoryContents {
+                    entry:
+                        gix::dir::Entry {
+                            status: gix::dir::entry::Status::Untracked,
+                            ..
+                        },
+                    ..
+                } => {
+                    let path = path_string(change.rela_path().as_ref());
+                    files.entry(path.clone()).or_insert_with(|| ChangedFile {
+                        path,
+                        orig_path: None,
+                        status: ChangeStatus::Untracked,
+                        fingerprint: None,
+                    });
+                }
+                _ => {}
+            },
+        }
+    }
+    Ok(files.into_values().collect())
 }
 
 /// One staged change (`HEAD` vs index). No fingerprint: the working-tree

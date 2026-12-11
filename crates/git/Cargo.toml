@@ -9,7 +9,7 @@ process_env = { path = "../process_env" }
 anyhow = "1.0.95"
 notify = { version = "7", features = ["macos_fsevent"] }
 serde = { version = "1.0.215", features = ["derive"] }
-tokio = { version = "1.40.0", features = ["fs", "process", "time"] }
+tokio = { version = "1.40.0", features = ["fs", "process", "rt", "time"] }
 tracing = "0.1.40"
 
 [dependencies.gix]
