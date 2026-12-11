@@ -177,6 +177,10 @@ pub enum RecoveryAction {
     Fail,
 }
 
+/// The status of a tool card whose result was withheld from the model after
+/// a provider refusal (see [`RecoveryAction::Refused`]).
+pub const BLOCKED_BY_PROVIDER: &str = "Blocked by the provider";
+
 /// Classifies failed LLM requests into recovery actions.
 pub trait RecoveryPolicy: Send + Sync {
     /// `completed_retries` counts the retries already performed for the

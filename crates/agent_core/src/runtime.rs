@@ -1387,7 +1387,7 @@ impl AgentRuntime {
                 .send_ui(AgentUiEvent::UpdateToolStatus {
                     tool_id: id,
                     status: crate::ui::ToolStatus::Error,
-                    message: Some("Blocked by the provider".to_string()),
+                    message: Some(crate::hooks::BLOCKED_BY_PROVIDER.to_string()),
                     output: Some(notice.clone()),
                     duration_seconds: None,
                     images: vec![],
