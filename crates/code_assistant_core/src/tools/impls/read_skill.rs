@@ -102,6 +102,8 @@ impl Tool for ReadSkillTool {
                 capabilities::SCOPE_MCP,
                 capabilities::SCOPE_AGENT,
                 capabilities::SCOPE_AGENT_DIFF,
+                // A skill's instructions are of no use cut short.
+                capabilities::FULL_OUTPUT,
             ]),
             multiline_params: &[],
             hidden: false,

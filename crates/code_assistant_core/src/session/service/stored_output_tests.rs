@@ -35,6 +35,7 @@ fn command(id: &str, output: &str, success: bool) -> SerializedToolExecution {
             "output": output,
             "success": success,
         }),
+        spilled: None,
     }
 }
 

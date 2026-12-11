@@ -369,6 +369,8 @@ impl Tool for ReadFilesTool {
             })),
             capabilities: ToolSpec::capabilities(&[
                 capabilities::READ_ONLY,
+                // Refuses files over MAX_FILE_SIZE without a line range.
+                capabilities::FULL_OUTPUT,
                 capabilities::SCOPE_MCP,
                 capabilities::SCOPE_AGENT,
                 capabilities::SCOPE_AGENT_DIFF,
@@ -1280,5 +1282,63 @@ mod tests {
             assert!(output.failed_files.is_empty(), "{:?}", output.failed_files);
         }
         assert_eq!(mediator.asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_sessions_spill_files_are_read_without_asking() {
+        let (dir, fixture) = outside_setup();
+        let mediator = OutsideAccessMediator::new(tools_core::PermissionDecision::Denied);
+        let mut fixture = fixture
+            .with_permission_handler(mediator.clone())
+            .with_session_id("proj/2026-12-09-001".into())
+            .with_spill_threshold(10);
+        let spill = fixture.output_spill().unwrap().clone();
+        let own = spill
+            .spill_text(
+                Some("proj/2026-12-09-001"),
+                "execute_command",
+                Some("a"),
+                "first\nsecond\nthird\n",
+            )
+            .and_then(|spilled| spilled.path)
+            .unwrap();
+        let other = spill
+            .spill_text(
+                Some("proj/2026-12-09-002"),
+                "execute_command",
+                Some("b"),
+                "another session's\n",
+            )
+            .and_then(|spilled| spilled.path)
+            .unwrap();
+        let own_range = format!("{}:2-3", own.display());
+        let other_path = other.display().to_string();
+        let outside = dir.path().join("outside.txt");
+        let outside = outside.to_str().unwrap();
+        let mut input = read_input(&[&own_range, &other_path, outside]);
+
+        let output = ReadFilesTool
+            .execute(&mut fixture.context(), &mut input)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            output.loaded_files[&PathBuf::from(&own_range)].content,
+            "second\nthird"
+        );
+        // Another session's spill file and ordinary outside files still
+        // need approval, which was denied.
+        let failed: Vec<_> = output
+            .failed_files
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(
+            failed,
+            vec![PathBuf::from(&other_path), PathBuf::from(outside)]
+        );
+        let asked = mediator.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert!(!asked[0].contains(&own), "{asked:?}");
     }
 }

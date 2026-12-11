@@ -138,6 +138,28 @@ impl ToolResult for PromptTooLongError {
 pub struct ToolExecution {
     pub tool_request: ToolRequest,
     pub result: Box<dyn AnyOutput>,
+    /// The result's text was too large for the conversation and went to a
+    /// file; the model sees [`SpilledToolOutput::stub`] instead.
+    pub spilled: Option<SpilledToolOutput>,
+}
+
+/// A tool result whose text was too large for the conversation. The whole
+/// conversation is sent to the model on every request, so a large result
+/// would cost its full size on every later turn. Its complete text went to
+/// a file instead (see [`crate::hooks::ToolOutputSpill`]), and the model
+/// sees a short stub. Stored with the execution, so the model sees the same
+/// stub on every turn and after the session is loaded again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpilledToolOutput {
+    /// The file with the complete text; `None` when writing it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<std::path::PathBuf>,
+    /// Size of the complete text in bytes.
+    pub bytes: usize,
+    /// Number of lines of the complete text.
+    pub lines: usize,
+    /// What the model sees instead of the complete text.
+    pub stub: String,
 }
 
 impl std::fmt::Debug for ToolExecution {
@@ -182,7 +204,17 @@ impl ToolExecution {
         Ok(Self {
             tool_request: self.tool_request.clone(),
             result: self.result.try_clone()?,
+            spilled: self.spilled.clone(),
         })
+    }
+
+    /// The result's text as the model sees it: the stub when it was
+    /// spilled to a file, else the full rendering.
+    pub fn render_for_model(&self, tracker: &mut ResourcesTracker) -> String {
+        match &self.spilled {
+            Some(spilled) => spilled.stub.clone(),
+            None => self.result.as_render().render(tracker),
+        }
     }
 
     /// Create a ToolExecution for a parse error
@@ -199,6 +231,7 @@ impl ToolExecution {
         Self {
             tool_request,
             result: Box::new(parse_error),
+            spilled: None,
         }
     }
 
@@ -221,6 +254,7 @@ impl ToolExecution {
             tool_request: self.tool_request.clone(),
             result_json,
             tool_name: tool_name.to_string(),
+            spilled: self.spilled.clone(),
         })
     }
 }
@@ -234,6 +268,9 @@ pub struct SerializedToolExecution {
     pub result_json: serde_json::Value,
     /// Tool name for deserialization
     pub tool_name: String,
+    /// The result's text went to a file (see [`SpilledToolOutput`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spilled: Option<SpilledToolOutput>,
 }
 
 impl SerializedToolExecution {
@@ -255,6 +292,7 @@ impl SerializedToolExecution {
                 result: Box::new(serde_json::from_value::<RuntimeToolOutput>(
                     self.result_json.clone(),
                 )?),
+                spilled: self.spilled.clone(),
             });
         }
         // Special handling for parse errors
@@ -265,6 +303,7 @@ impl SerializedToolExecution {
             return Ok(ToolExecution {
                 tool_request: self.tool_request.clone(),
                 result,
+                spilled: self.spilled.clone(),
             });
         }
 
@@ -277,6 +316,7 @@ impl SerializedToolExecution {
         Ok(ToolExecution {
             tool_request: self.tool_request.clone(),
             result,
+            spilled: self.spilled.clone(),
         })
     }
 }

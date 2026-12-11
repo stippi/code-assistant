@@ -1483,6 +1483,14 @@ impl SessionManager {
             permissions
         };
 
+        // Tool results too large for the conversation go to files next to
+        // the sessions, with the current `tools.json` settings.
+        let output_spill = Some(Arc::new(
+            crate::tools::output_spill::OutputSpill::from_config(
+                self.persistence.tool_output_dir(),
+            ),
+        ));
+
         let sub_agent_runner: Arc<dyn crate::agent::SubAgentRunner> = Arc::new(
             DefaultSubAgentRunner::new(
                 model_for_subagent,
@@ -1497,6 +1505,7 @@ impl SessionManager {
                 self.hooks_factory.clone(),
             )
             .with_parent_cancellation(cancellation.clone())
+            .with_output_spill(output_spill.clone())
             .with_session_browsers(
                 self.active_sessions
                     .get(session_id)
@@ -1583,6 +1592,7 @@ impl SessionManager {
                 .get(session_id)
                 .map(|instance| instance.seen_files.clone())
                 .unwrap_or_default(),
+            output_spill,
         };
 
         let mut agent = Agent::new(components, session_config.clone());

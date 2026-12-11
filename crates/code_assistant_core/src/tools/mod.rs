@@ -36,6 +36,7 @@ pub mod services;
 pub mod terminal_interrupts;
 
 // code-assistant's tool selection vocabulary (ToolScope, scope:* tags)
+pub mod output_spill;
 pub mod scope;
 pub mod seen_files;
 

@@ -391,6 +391,8 @@ pub struct DefaultSubAgentRunner {
     running: Option<(String, Arc<RunningSubAgents>)>,
     background: Option<BackgroundSupport>,
     transcripts: Option<Arc<dyn SubAgentTranscripts>>,
+    /// Where the parent spills tool results too large for the conversation.
+    output_spill: Option<Arc<crate::tools::output_spill::OutputSpill>>,
 }
 
 impl DefaultSubAgentRunner {
@@ -427,7 +429,17 @@ impl DefaultSubAgentRunner {
             running: None,
             background: None,
             transcripts: None,
+            output_spill: None,
         }
+    }
+
+    /// Spill sub-agents' large tool results where the parent spills its own.
+    pub fn with_output_spill(
+        mut self,
+        output_spill: Option<Arc<crate::tools::output_spill::OutputSpill>>,
+    ) -> Self {
+        self.output_spill = output_spill;
+        self
     }
 
     /// Keep each listed sub-agent's conversation as a transcript.
@@ -612,6 +624,7 @@ impl DefaultSubAgentRunner {
             // seen: a file the parent changes meanwhile must make the
             // sub-agent's next change to it fail, and the other way round.
             seen_files: Arc::default(),
+            output_spill: self.output_spill.clone(),
         };
 
         let mut agent = Agent::new(components, session_config);

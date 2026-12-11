@@ -16,6 +16,46 @@ pub struct ToolsConfig {
     /// and on in new sessions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub builtin_tools: BTreeMap<String, BuiltinToolGroupSettings>,
+    /// When a tool output is too large for the conversation, it goes to a
+    /// file instead (see [`crate::tools::output_spill`]).
+    #[serde(default, skip_serializing_if = "LargeToolOutputConfig::is_default")]
+    pub large_tool_output: LargeToolOutputConfig,
+}
+
+/// Settings for tool outputs that are too large for the conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LargeToolOutputConfig {
+    /// Outputs larger than this many bytes are written to a file, and the
+    /// model sees only a short summary with the file's path. `0` turns this
+    /// off.
+    #[serde(default = "default_threshold_bytes")]
+    pub threshold_bytes: usize,
+    /// Days after which such files are removed.
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u64,
+}
+
+impl Default for LargeToolOutputConfig {
+    fn default() -> Self {
+        Self {
+            threshold_bytes: default_threshold_bytes(),
+            retention_days: default_retention_days(),
+        }
+    }
+}
+
+impl LargeToolOutputConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn default_threshold_bytes() -> usize {
+    crate::tools::output_spill::DEFAULT_THRESHOLD_BYTES
+}
+
+fn default_retention_days() -> u64 {
+    crate::tools::output_spill::DEFAULT_RETENTION_DAYS
 }
 
 /// Global settings of one built-in tool group.

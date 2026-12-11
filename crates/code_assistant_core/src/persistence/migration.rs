@@ -593,6 +593,7 @@ mod tests {
                 },
                 result_json: serde_json::json!({ "content": "x".repeat(20_000) }),
                 tool_name: "read_files".into(),
+                spilled: None,
             }];
             std::fs::write(
                 self.sessions().join(format!("{old_id}.json")),

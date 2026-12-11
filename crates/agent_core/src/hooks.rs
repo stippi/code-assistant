@@ -102,6 +102,21 @@ pub trait ToolServicesProvider: Send + Sync {
     fn detached(&self, tool_id: &str) -> Box<dyn Any + Send>;
 }
 
+/// Keeps tool results that are too large out of the conversation. The
+/// runtime renders each result's text once when the tool finishes and
+/// offers it here; an implementation that finds it too large writes it to a
+/// file and returns the stub the model sees instead (see
+/// [`crate::types::SpilledToolOutput`]).
+pub trait ToolOutputSpill: Send + Sync {
+    /// `None` keeps `text` in the conversation.
+    fn spill(
+        &self,
+        session_id: Option<&str>,
+        request: &crate::types::ToolRequest,
+        text: &str,
+    ) -> Option<crate::types::SpilledToolOutput>;
+}
+
 /// Conversation measurements a [`CompactionPolicy`] bases its decision on.
 #[derive(Debug, Clone, Default)]
 pub struct ContextSnapshot {

@@ -201,6 +201,7 @@ fn journal_outcomes_survive_disk_reload_without_the_original_tools() -> Result<(
             agent_core::ToolExecution {
                 tool_request: request,
                 result: Box::new(output),
+                spilled: None,
             }
             .serialize()?,
         );

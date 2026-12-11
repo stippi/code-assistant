@@ -358,6 +358,7 @@ pub fn deserialize_tool_execution(
         return Ok(agent_core::ToolExecution {
             tool_request: se.tool_request.clone(),
             result: mcp_client::deserialize_mcp_output(se.result_json.clone())?,
+            spilled: se.spilled.clone(),
         });
     }
     se.deserialize(registry)
@@ -812,12 +813,41 @@ mod tests {
             },
             result_json: serde_json::json!({ "text": "3 issues", "is_error": false }),
             tool_name: "mcp__jira__search".into(),
+            spilled: None,
         };
         let empty = ToolRegistry::new();
         assert!(execution_renderable(&se, &empty));
         let execution = deserialize_tool_execution(&se, &empty).unwrap();
         assert!(execution.result.is_success());
         assert_eq!(execution.result.as_render().status(), "3 issues");
+    }
+
+    #[test]
+    fn a_spilled_mcp_result_keeps_its_stub_when_loaded_again() {
+        let spilled = agent_core::SpilledToolOutput {
+            path: Some("/spill/p/1/x.txt".into()),
+            bytes: 100_000,
+            lines: 2_000,
+            stub: "[stub]".into(),
+        };
+        let se = agent_core::SerializedToolExecution {
+            tool_request: agent_core::ToolRequest {
+                id: "1".into(),
+                name: "mcp__jira__search".into(),
+                input: serde_json::Value::Null,
+                start_offset: None,
+                end_offset: None,
+            },
+            result_json: serde_json::json!({ "text": "a very long answer", "is_error": false }),
+            tool_name: "mcp__jira__search".into(),
+            spilled: Some(spilled.clone()),
+        };
+        let execution = deserialize_tool_execution(&se, &ToolRegistry::new()).unwrap();
+        assert_eq!(execution.spilled, Some(spilled));
+        assert_eq!(
+            execution.render_for_model(&mut tools_core::ResourcesTracker::new()),
+            "[stub]"
+        );
     }
 
     #[test]
@@ -832,6 +862,7 @@ mod tests {
             },
             result_json: serde_json::json!({}),
             tool_name: "vanished_tool".into(),
+            spilled: None,
         };
         let empty = ToolRegistry::new();
         assert!(!execution_renderable(&se, &empty));

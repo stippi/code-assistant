@@ -7,8 +7,8 @@ use super::*;
 use crate::agent::persistence::NoOpStatePersistence;
 use crate::mocks::MockLLMProvider;
 use crate::mocks::{
-    MockProjectManager, MockUI, create_command_executor_mock, create_test_response,
-    create_test_response_text,
+    MockCommandExecutor, MockProjectManager, MockUI, create_command_executor_mock,
+    create_test_response, create_test_response_text,
 };
 use crate::persistence::SessionModelConfig;
 use crate::session::instance::SessionActivityState;
@@ -16,6 +16,7 @@ use crate::session::{SessionConfig, SessionState};
 use crate::types::*;
 use crate::ui::ui_events::UiEvent;
 use anyhow::Result;
+use command_executor::CommandOutput;
 use fs_explorer::Explorer;
 use llm::types::*;
 use sandbox::SandboxPolicy;
@@ -1976,6 +1977,118 @@ async fn test_render_tool_results_handles_multiple_missing_tools() -> Result<()>
         panic!("Expected Structured content for unknown tool results");
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> Result<()> {
+    // A command's result above the threshold goes to a spill file; the next
+    // request carries only a stub with the file's path and a preview.
+    // read_files limits its output itself, so a large file the model asked
+    // for in full still arrives in full.
+    let large_content: String = (1..=5000).map(|n| format!("line {n}\n")).collect();
+    let mut files = HashMap::new();
+    files.insert(PathBuf::from("./root/big.txt"), large_content.clone());
+    let explorer = crate::mocks::MockExplorer::new(files, None);
+    let project_manager = MockProjectManager::new().with_project_path(
+        "test",
+        PathBuf::from("./root"),
+        Box::new(explorer),
+    );
+    let mock_llm = MockLLMProvider::new(vec![
+        Ok(create_test_response_text("Done.")),
+        Ok(create_test_response(
+            "read-big-file",
+            "read_files",
+            serde_json::json!({
+                "project": "test",
+                "paths": ["big.txt"],
+                "ignore_size_limit": true
+            }),
+            "Let me read this large file",
+        )),
+        Ok(create_test_response(
+            "cat-big-file",
+            "execute_command",
+            serde_json::json!({
+                "project": "test",
+                "command_line": "cat big.txt"
+            }),
+            "Let me print this large file",
+        )),
+    ]);
+    let mock_llm_ref = mock_llm.clone();
+    let command_executor =
+        MockCommandExecutor::new(vec![Ok(CommandOutput::success(large_content.clone()))]);
+    let spill_dir = tempdir()?;
+    let mut components = AgentComponents::new(
+        Box::new(mock_llm),
+        Arc::new(project_manager),
+        Arc::new(command_executor),
+        Arc::new(MockUI::default()),
+        Box::new(NoOpStatePersistence),
+        crate::tools::test_registry(),
+    );
+    components.output_spill = Some(Arc::new(crate::tools::output_spill::OutputSpill::new(
+        spill_dir.path().to_path_buf(),
+    )));
+    let session_config = SessionConfig {
+        init_path: Some(PathBuf::from("./test_path")),
+        initial_project: String::new(),
+        tool_syntax: ToolSyntax::Native,
+        use_diff_blocks: false,
+        sandbox_policy: SandboxPolicy::DangerFullAccess,
+        ..SessionConfig::default()
+    };
+    let mut agent = Agent::new(components, session_config);
+    agent.disable_naming_reminders();
+
+    agent
+        .start_with_task("Look at the big file".to_string())
+        .await?;
+
+    let requests = mock_llm_ref.get_requests();
+    assert_eq!(requests.len(), 3);
+    let result_of = |id: &str| {
+        requests[2]
+            .messages
+            .iter()
+            .find_map(|msg| match &msg.content {
+                MessageContent::Structured(blocks) => blocks.iter().find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } if tool_use_id == id => Some(content.text_content().to_string()),
+                    _ => None,
+                }),
+                MessageContent::Text(_) => None,
+            })
+            .unwrap_or_else(|| panic!("result of {id} in the last request"))
+    };
+
+    let result = result_of("cat-big-file");
+    assert!(result.len() < 4 * 1024, "{} bytes", result.len());
+    assert!(result.contains("too large to show in full"), "{result}");
+    assert!(
+        result.contains("line 1\n") && result.contains("line 5000"),
+        "{result}"
+    );
+    assert!(!result.contains("line 2500\n"), "{result}");
+    let path = result
+        .split("saved in the file ")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .expect("spill path in the stub");
+    assert!(PathBuf::from(path).starts_with(spill_dir.path().canonicalize()?));
+    let saved = std::fs::read_to_string(path)?;
+    assert!(
+        saved.contains(&large_content),
+        "the file holds the full result"
+    );
+
+    let read = result_of("read-big-file");
+    assert!(read.contains("line 2500\n"), "read_files is not spilled");
     Ok(())
 }
 
