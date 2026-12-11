@@ -1966,6 +1966,12 @@ fn append_text(message: &mut Message, text: &str) {
 /// What the model sees in place of a tool result the provider refused to
 /// process, with the provider's reason.
 fn blocked_tool_result_notice(refusal: &anyhow::Error) -> String {
+    // The refusal may arrive wrapped in context, which would hide the
+    // provider's reason behind the outer message.
+    let refusal = refusal
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<llm::ProviderRefusal>())
+        .map_or_else(|| format!("{refusal:#}"), ToString::to_string);
     format!(
         "This tool result was withheld: the model provider refused to process a request \
          that contained it. Provider message: {refusal}\n\

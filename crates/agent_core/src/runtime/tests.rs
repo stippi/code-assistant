@@ -834,6 +834,8 @@ impl RecoveryPolicy for RefusalsRecover {
 struct Refusing {
     script: Arc<Mutex<std::collections::VecDeque<Option<Vec<ContentBlock>>>>>,
     requests: Arc<Mutex<Vec<LLMRequest>>>,
+    /// Context the refusal arrives wrapped in, as a provider wrapper may add.
+    context: Option<&'static str>,
 }
 
 impl Refusing {
@@ -857,11 +859,16 @@ impl LLMProvider for Refusing {
                 usage: llm::Usage::zero(),
                 rate_limit_info: None,
             }),
-            None => Err(llm::ProviderRefusal {
-                category: None,
-                explanation: Some("the prompt was blocked (SAFETY).".to_string()),
+            None => {
+                let refusal = anyhow::Error::from(llm::ProviderRefusal {
+                    category: None,
+                    explanation: Some("the prompt was blocked (SAFETY).".to_string()),
+                });
+                Err(match self.context {
+                    Some(context) => refusal.context(context),
+                    None => refusal,
+                })
             }
-            .into()),
         }
     }
 }
@@ -959,6 +966,35 @@ async fn a_refused_tool_result_is_withheld_and_the_turn_continues() {
         !rendered.contains("content the provider blocks"),
         "{rendered}"
     );
+}
+
+/// The notice names the provider's reason also when the refusal arrives
+/// wrapped in context.
+#[tokio::test]
+async fn the_notice_names_the_reason_of_a_wrapped_refusal() {
+    let (mut runtime, llm, _) = runtime_after_tool_result(vec![
+        None,
+        Some(vec![ContentBlock::new_text("The page could not be read.")]),
+    ]);
+    llm_with_context(&mut runtime, &llm, "request failed");
+
+    runtime.run_single_iteration().await.unwrap();
+
+    let (withheld, _) = tool_result_in(&llm.requests()[1], "a");
+    assert!(
+        withheld.contains("the prompt was blocked (SAFETY)."),
+        "{withheld}"
+    );
+    assert!(!withheld.contains("request failed"), "{withheld}");
+}
+
+/// Let `runtime` talk to a copy of `llm` whose refusals arrive wrapped in
+/// `context`; requests are still recorded in `llm`.
+fn llm_with_context(runtime: &mut AgentRuntime, llm: &Refusing, context: &'static str) {
+    runtime.llm_provider = Box::new(Refusing {
+        context: Some(context),
+        ..llm.clone()
+    });
 }
 
 /// When the user's own message is refused there is nothing to withhold;
