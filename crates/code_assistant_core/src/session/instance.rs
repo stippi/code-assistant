@@ -1052,6 +1052,21 @@ impl SessionInstance {
             let tool_id = &serialized_execution.tool_request.id;
             let recorded = recorded.get(tool_id.as_str());
             let duration_seconds = recorded.and_then(|result| result.duration_seconds);
+            // The model never sees a result the provider refused; its card
+            // shows why, as it did right after the refusal.
+            if let Some(notice) = self.session.blocked_tool_results.get(tool_id) {
+                tool_results.push(crate::ui::ui_events::ToolResultData {
+                    tool_id: tool_id.clone(),
+                    status: crate::ui::ToolStatus::Error,
+                    message: Some(agent_core::hooks::BLOCKED_BY_PROVIDER.to_string()),
+                    output: Some(notice.clone()),
+                    styled_output: None,
+                    duration_seconds,
+                    images: Vec::new(),
+                    output_deferred: false,
+                });
+                continue;
+            }
             let is_stored =
                 crate::persistence::is_blob_reference(&serialized_execution.result_json);
             // The conversation records whether the run failed; failures are

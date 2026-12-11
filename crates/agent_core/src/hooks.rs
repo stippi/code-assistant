@@ -168,9 +168,18 @@ pub enum RecoveryAction {
         attempt: u32,
         max_attempts: u32,
     },
+    /// The provider refused the request under its content policy. When the
+    /// newest message holds tool results, the loop withholds them from the
+    /// model (they likely carry what the provider blocked) and sends the
+    /// request again, once; otherwise it fails like [`Self::Fail`].
+    Refused,
     /// Not recoverable; propagate the error.
     Fail,
 }
+
+/// The status of a tool card whose result was withheld from the model after
+/// a provider refusal (see [`RecoveryAction::Refused`]).
+pub const BLOCKED_BY_PROVIDER: &str = "Blocked by the provider";
 
 /// Classifies failed LLM requests into recovery actions.
 pub trait RecoveryPolicy: Send + Sync {

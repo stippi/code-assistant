@@ -230,6 +230,11 @@ pub struct ChatSession {
     /// cache (see `agent_core::tool_offer`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub withheld_tools: BTreeSet<String>,
+    /// Tool results withheld from the model because the provider refused a
+    /// request that carried them: tool call id to the notice the model sees
+    /// instead (see `agent_core::hooks::RecoveryAction::Refused`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocked_tool_results: BTreeMap<String, String>,
     /// Model configuration for this session
     #[serde(default)]
     pub model_config: Option<SessionModelConfig>,
@@ -339,6 +344,7 @@ impl ChatSession {
             config,
             next_request_id: 1,
             withheld_tools: BTreeSet::new(),
+            blocked_tool_results: BTreeMap::new(),
             model_config,
             legacy_init_path: None,
             legacy_initial_project: None,
@@ -682,6 +688,7 @@ impl ChatSession {
             config: self.config.clone(),
             next_request_id: self.next_request_id,
             withheld_tools: self.withheld_tools.clone(),
+            blocked_tool_results: self.blocked_tool_results.clone(),
             model_config: self.model_config.clone(),
             legacy_init_path: self.legacy_init_path.clone(),
             legacy_initial_project: self.legacy_initial_project.clone(),
@@ -706,6 +713,7 @@ impl ChatSession {
             self.name = checkpoint.name.to_string();
         }
         self.withheld_tools = checkpoint.withheld_tools.clone();
+        self.blocked_tool_results = checkpoint.blocked_tool_results.clone();
         for node in checkpoint.changed_nodes {
             self.message_nodes.insert(node.id, (*node).clone());
         }
@@ -1781,6 +1789,7 @@ mod tests {
                 active_skills: &[],
                 next_request_id: 1,
                 withheld_tools: &BTreeSet::new(),
+                blocked_tool_results: &BTreeMap::new(),
             })
             .unwrap();
 
@@ -1806,6 +1815,10 @@ mod tests {
             .unwrap();
 
         let withheld = BTreeSet::from(["name_session".to_string()]);
+        let blocked = BTreeMap::from([(
+            "tool-1-1".to_string(),
+            "This tool result was withheld.".to_string(),
+        )]);
         let metadata = persistence
             .commit_checkpoint(&crate::session::SessionCheckpoint {
                 session_id: "p/s",
@@ -1818,6 +1831,7 @@ mod tests {
                 active_skills: &[],
                 next_request_id: 1,
                 withheld_tools: &withheld,
+                blocked_tool_results: &blocked,
             })
             .unwrap();
 
@@ -1826,6 +1840,7 @@ mod tests {
         assert_eq!(loaded.name, "Chosen by the user");
         assert!(loaded.name_set_by_user);
         assert_eq!(loaded.withheld_tools, withheld);
+        assert_eq!(loaded.blocked_tool_results, blocked);
     }
 
     #[test]
@@ -2246,6 +2261,7 @@ mod tests {
             config: SessionConfig::default(),
             next_request_id: 1,
             withheld_tools: BTreeSet::new(),
+            blocked_tool_results: BTreeMap::new(),
             model_config: None,
             legacy_init_path: None,
             legacy_initial_project: None,

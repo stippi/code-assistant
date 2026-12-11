@@ -94,6 +94,7 @@ struct Saved {
     last_delta: (usize, usize),
     commits: usize,
     withheld_tools: std::collections::BTreeSet<String>,
+    blocked_tool_results: BTreeMap<String, String>,
 }
 
 /// Merges checkpoints the way a session store does.
@@ -132,6 +133,7 @@ impl CheckpointPersistence for Capture {
         );
         saved.commits += 1;
         saved.withheld_tools = checkpoint.withheld_tools.clone();
+        saved.blocked_tool_results = checkpoint.blocked_tool_results.clone();
         Ok(())
     }
 }
@@ -175,6 +177,7 @@ fn reload(saved: Saved) -> AgentRuntime {
     let nodes = serde_json::from_value(serde_json::to_value(saved.nodes).unwrap()).unwrap();
     restored.restore_conversation(nodes, saved.active_path, saved.next_node_id, Vec::new());
     restored.set_tool_executions(saved.executions);
+    restored.set_blocked_tool_results(saved.blocked_tool_results);
     restored
 }
 
@@ -809,4 +812,218 @@ async fn an_empty_answer_is_retried_under_the_recovery_policy() {
     let messages: Vec<_> = runtime.conversation.active_messages().collect();
     assert_eq!(messages.len(), 2, "the empty answer is not recorded");
     assert_eq!(messages[1].role, MessageRole::Assistant);
+}
+
+/// Treats provider refusals as `Refused` and fails on everything else, like
+/// the application's recovery policy.
+struct RefusalsRecover;
+
+impl RecoveryPolicy for RefusalsRecover {
+    fn classify(&self, error: &anyhow::Error, _: u32) -> RecoveryAction {
+        if error.is::<llm::ProviderRefusal>() {
+            RecoveryAction::Refused
+        } else {
+            RecoveryAction::Fail
+        }
+    }
+}
+
+/// LLM provider that refuses or answers from a script and records the
+/// requests.
+#[derive(Clone, Default)]
+struct Refusing {
+    script: Arc<Mutex<std::collections::VecDeque<Option<Vec<ContentBlock>>>>>,
+    requests: Arc<Mutex<Vec<LLMRequest>>>,
+    /// Context the refusal arrives wrapped in, as a provider wrapper may add.
+    context: Option<&'static str>,
+}
+
+impl Refusing {
+    fn requests(&self) -> Vec<LLMRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for Refusing {
+    async fn send_message(
+        &mut self,
+        request: LLMRequest,
+        _: Option<&StreamingCallback>,
+    ) -> Result<llm::LLMResponse> {
+        self.requests.lock().unwrap().push(request);
+        let next = self.script.lock().unwrap().pop_front();
+        match next.expect("an unscripted LLM call") {
+            Some(content) => Ok(llm::LLMResponse {
+                content,
+                usage: llm::Usage::zero(),
+                rate_limit_info: None,
+            }),
+            None => {
+                let refusal = anyhow::Error::from(llm::ProviderRefusal {
+                    category: None,
+                    explanation: Some("the prompt was blocked (SAFETY).".to_string()),
+                });
+                Err(match self.context {
+                    Some(context) => refusal.context(context),
+                    None => refusal,
+                })
+            }
+        }
+    }
+}
+
+/// A runtime whose provider follows `script` (`None` refuses), with a tool
+/// call `a` and its result as the newest messages.
+fn runtime_after_tool_result(
+    script: Vec<Option<Vec<ContentBlock>>>,
+) -> (AgentRuntime, Refusing, Capture) {
+    let (mut runtime, saved) = runtime();
+    let llm = Refusing {
+        script: Arc::new(Mutex::new(script.into())),
+        ..Default::default()
+    };
+    runtime.llm_provider = Box::new(llm.clone());
+    runtime.hooks.recovery = Box::new(RefusalsRecover);
+    runtime
+        .append_message(Message::new_user("Read the page"))
+        .unwrap();
+    runtime
+        .append_message(Message::new_assistant_content(vec![call("a")]))
+        .unwrap();
+    runtime
+        .append_message(Message::new_user_content(vec![result("a")]))
+        .unwrap();
+    runtime.journal.record(ToolExecution::create_parse_error(
+        "a".into(),
+        "content the provider blocks".into(),
+    ));
+    runtime.checkpoint().unwrap();
+    (runtime, llm, saved)
+}
+
+/// The result of tool call `id` in the newest message of `request`.
+fn tool_result_in(request: &LLMRequest, id: &str) -> (String, Option<bool>) {
+    let MessageContent::Structured(blocks) = &request.messages.last().unwrap().content else {
+        panic!("expected tool results");
+    };
+    blocks
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } if tool_use_id == id => Some((content.text_content().to_string(), *is_error)),
+            _ => None,
+        })
+        .expect("the tool result")
+}
+
+/// A refusal right after a tool ran most likely comes from its result. The
+/// loop withholds that result, tells the model why, and lets it go on.
+#[tokio::test]
+async fn a_refused_tool_result_is_withheld_and_the_turn_continues() {
+    let (mut runtime, llm, saved) = runtime_after_tool_result(vec![
+        None,
+        Some(vec![ContentBlock::new_text("The page could not be read.")]),
+    ]);
+
+    runtime.run_single_iteration().await.unwrap();
+
+    let requests = llm.requests();
+    assert_eq!(requests.len(), 2);
+    let (refused, _) = tool_result_in(&requests[0], "a");
+    assert!(refused.contains("content the provider blocks"), "{refused}");
+    let (withheld, is_error) = tool_result_in(&requests[1], "a");
+    assert!(
+        withheld.contains("This tool result was withheld"),
+        "{withheld}"
+    );
+    assert!(
+        withheld.contains("the prompt was blocked (SAFETY)."),
+        "{withheld}"
+    );
+    assert!(
+        !withheld.contains("content the provider blocks"),
+        "{withheld}"
+    );
+    assert_eq!(is_error, Some(true));
+
+    let messages: Vec<_> = runtime.conversation.active_messages().collect();
+    assert_eq!(messages.last().unwrap().role, MessageRole::Assistant);
+
+    // The blocked content stays out of every later request, also after the
+    // session is loaded again for the next user message.
+    let restored = reload(saved.saved());
+    let rendered = serde_json::to_string(&restored.render_tool_results_in_messages()).unwrap();
+    assert!(
+        rendered.contains("This tool result was withheld"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("content the provider blocks"),
+        "{rendered}"
+    );
+}
+
+/// The notice names the provider's reason also when the refusal arrives
+/// wrapped in context.
+#[tokio::test]
+async fn the_notice_names_the_reason_of_a_wrapped_refusal() {
+    let (mut runtime, llm, _) = runtime_after_tool_result(vec![
+        None,
+        Some(vec![ContentBlock::new_text("The page could not be read.")]),
+    ]);
+    llm_with_context(&mut runtime, &llm, "request failed");
+
+    runtime.run_single_iteration().await.unwrap();
+
+    let (withheld, _) = tool_result_in(&llm.requests()[1], "a");
+    assert!(
+        withheld.contains("the prompt was blocked (SAFETY)."),
+        "{withheld}"
+    );
+    assert!(!withheld.contains("request failed"), "{withheld}");
+}
+
+/// Let `runtime` talk to a copy of `llm` whose refusals arrive wrapped in
+/// `context`; requests are still recorded in `llm`.
+fn llm_with_context(runtime: &mut AgentRuntime, llm: &Refusing, context: &'static str) {
+    runtime.llm_provider = Box::new(Refusing {
+        context: Some(context),
+        ..llm.clone()
+    });
+}
+
+/// When the user's own message is refused there is nothing to withhold;
+/// the refusal is reported.
+#[tokio::test]
+async fn a_refused_user_message_fails_the_turn() {
+    let (mut runtime, _) = runtime();
+    let llm = Refusing {
+        script: Arc::new(Mutex::new(vec![None].into())),
+        ..Default::default()
+    };
+    runtime.llm_provider = Box::new(llm.clone());
+    runtime.hooks.recovery = Box::new(RefusalsRecover);
+    runtime.append_message(Message::new_user("Hi")).unwrap();
+
+    let error = runtime.run_single_iteration().await.unwrap_err();
+
+    assert!(error.is::<llm::ProviderRefusal>(), "{error:#}");
+    assert_eq!(llm.requests().len(), 1);
+}
+
+/// A second refusal after withholding means the cause lies elsewhere; the
+/// loop reports it instead of trying again.
+#[tokio::test]
+async fn a_refusal_after_withholding_fails_the_turn() {
+    let (mut runtime, llm, _) = runtime_after_tool_result(vec![None, None]);
+
+    let error = runtime.run_single_iteration().await.unwrap_err();
+
+    assert!(error.is::<llm::ProviderRefusal>(), "{error:#}");
+    assert_eq!(llm.requests().len(), 2);
 }

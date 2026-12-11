@@ -190,3 +190,40 @@ async fn an_agent_sees_the_large_outputs_of_earlier_runs() {
     let rendered = serde_json::to_string(&requests[0].messages).unwrap();
     assert!(rendered.contains(&large), "the stored output was not sent");
 }
+
+/// A result the provider refused stays blocked on its card when the session
+/// is shown again, like it was right after the refusal; its stored output
+/// is not read.
+#[tokio::test]
+async fn showing_a_session_shows_results_blocked_by_the_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, _) = test_service_with_manager(tmp.path());
+    let id = service.create_session(None, None).await.unwrap();
+    store_runs(
+        tmp.path(),
+        &id,
+        vec![
+            (command("blocked", &"x".repeat(10_000), true), true),
+            (command("small", "ok", true), true),
+        ],
+    );
+    let notice = "This tool result was withheld.";
+    store(tmp.path())
+        .update_entry(&id, |session| {
+            session.blocked_tool_results = [("blocked".to_string(), notice.to_string())].into();
+            Ok(())
+        })
+        .unwrap();
+
+    let snapshot = service.load_session(id.clone(), None).await.unwrap();
+
+    let blocked = result(&snapshot, "blocked");
+    assert_eq!(blocked.status, ToolStatus::Error);
+    assert_eq!(
+        blocked.message.as_deref(),
+        Some(agent_core::hooks::BLOCKED_BY_PROVIDER)
+    );
+    assert_eq!(blocked.output.as_deref(), Some(notice));
+    assert!(!blocked.output_deferred);
+    assert_eq!(result(&snapshot, "small").status, ToolStatus::Success);
+}

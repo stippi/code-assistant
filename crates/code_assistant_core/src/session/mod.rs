@@ -277,6 +277,8 @@ pub struct SessionState {
     pub name_set_by_user: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Tools the agent's requests held back so far.
     pub withheld_tools: std::collections::BTreeSet<String>,
+    /// Tool results withheld from the model after a provider refusal.
+    pub blocked_tool_results: BTreeMap<String, String>,
 
     // ========================================================================
     // Branching: Tree-based message storage
@@ -323,6 +325,8 @@ pub struct SessionCheckpoint<'a> {
     pub next_request_id: u64,
     /// Tools the agent's requests hold back (see `agent_core::tool_offer`).
     pub withheld_tools: &'a std::collections::BTreeSet<String>,
+    /// Tool results withheld from the model after a provider refusal.
+    pub blocked_tool_results: &'a BTreeMap<String, String>,
 }
 
 #[cfg(test)]
@@ -370,6 +374,7 @@ impl SessionState {
             name: name.into(),
             name_set_by_user: Default::default(),
             withheld_tools: Default::default(),
+            blocked_tool_results: Default::default(),
             message_nodes,
             active_path,
             next_node_id,

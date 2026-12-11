@@ -1365,6 +1365,7 @@ impl SessionManager {
                 name,
                 name_set_by_user: session_instance.name_set_by_user.clone(),
                 withheld_tools: session_instance.session.withheld_tools.clone(),
+                blocked_tool_results: session_instance.session.blocked_tool_results.clone(),
                 message_nodes: session_instance.session.message_nodes.clone(),
                 active_path: session_instance.session.active_path.clone(),
                 next_node_id: session_instance.session.next_node_id,
@@ -3063,6 +3064,7 @@ mod tests {
                 active_skills: &[],
                 next_request_id: 1,
                 withheld_tools: &Default::default(),
+                blocked_tool_results: &Default::default(),
             })
             .unwrap();
     }

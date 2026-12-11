@@ -367,6 +367,8 @@ impl Agent {
             .set_tool_executions(session_state.tool_executions);
         self.runtime
             .set_withheld_tools(session_state.withheld_tools);
+        self.runtime
+            .set_blocked_tool_results(session_state.blocked_tool_results);
 
         {
             let state = self.app_state_mut();
