@@ -123,7 +123,13 @@ pub fn render_file_header<V: CodeHost>(
         .border_color(theme.border)
         .child(toggle)
         .when(mark.stale, |d| {
-            d.child(div().flex_none().text_color(theme.warning).child("Changed"))
+            d.child(
+                div()
+                    .flex_none()
+                    .debug_selector(move || format!("{prefix}-changed-{ix}"))
+                    .text_color(theme.warning)
+                    .child("Changed"),
+            )
         })
         .children(this.render_header_stat(ix, cx))
         .child(checkbox)

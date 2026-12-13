@@ -1,13 +1,16 @@
-//! The Review tab in a window, fed listings and diffs as the core would.
+//! The Review tab in a window, with both scripted and real repository data.
 
 use super::*;
 use crate::comments::{CommentBus, CommentBusGlobal, CommentChange};
 use crate::main_screen::right_panel::code_view::list::CodeHost;
 use crate::shared::file_icons;
-use code_assistant_core::session::ReviewScanState;
+use crate::test_support::{MainScreenTest, TestCore};
+use code_assistant_core::mocks::PendingLLMProvider;
+use code_assistant_core::session::{ReviewScanState, SessionConfig};
 use git::{ChangeStatus, FileDiffContent};
 use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 
 fn listed(path: &str, status: ChangeStatus, fingerprint: &str) -> ChangedFile {
@@ -252,6 +255,95 @@ fn ticking_folds_and_a_changed_file_shows_it(cx: &mut TestAppContext) {
             }
         );
         assert!(!view.list.folds.is_folded("a.rs"), "a changed file opens");
+    });
+}
+
+#[gpui_kit::test]
+fn an_edit_in_a_real_checkout_marks_a_viewed_diff_changed(cx: &mut TestAppContext) {
+    fn git(dir: &Path, args: &[&str]) {
+        let output = process_env::std_command("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let path = root.join("notes.txt");
+    git(root, &["init", "-q", "-b", "main"]);
+    std::fs::write(&path, "original\n").unwrap();
+    git(root, &["add", "--", "notes.txt"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Review test",
+            "-c",
+            "user.email=review@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Initial notes",
+        ],
+    );
+    std::fs::write(&path, "first edit\n").unwrap();
+
+    let core = TestCore::new(PendingLLMProvider::default().into_factory());
+    let config = SessionConfig {
+        init_path: Some(root.to_path_buf()),
+        ..SessionConfig::default()
+    };
+    let session_id = core
+        .block_on(core.service.create_session_with_config(None, config, None))
+        .unwrap();
+    let mut test = MainScreenTest::with_core(cx, core);
+    test.gpui.cmd_load_session(session_id.clone(), None);
+    test.wait_until("the checkout session is shown", |test| {
+        test.gpui.get_current_session_id().as_deref() == Some(session_id.as_str())
+    });
+    test.click("right-panel-view-Review");
+    let review = test.main_screen.read_with(&test.cx, |screen, cx| {
+        screen.right_panel.read(cx).review_view.clone()
+    });
+    test.wait_until(
+        "the real diff has loaded and can be marked Viewed",
+        |test| {
+            test.shows("review-viewed-0")
+                && review.read_with(&test.cx, |view, _| {
+                    view.review_file("notes.txt")
+                        .is_some_and(|file| file.current() && file.content.is_some())
+                })
+        },
+    );
+    test.click("review-viewed-0");
+    assert!(!test.shows("review-changed-0"));
+    review.read_with(&test.cx, |view, _| {
+        assert_eq!(
+            view.tick_of(view.review_file("notes.txt").unwrap()),
+            Tick::Viewed
+        );
+        assert!(view.list.folds.is_folded("notes.txt"));
+    });
+
+    // The real watcher rescans the worktree and the view fetches a fresh diff.
+    // The size changes, so coarse filesystem timestamps cannot hide the edit.
+    std::fs::write(&path, "a different second edit\n").unwrap();
+    test.wait_until("Changed appears next to the file", |test| {
+        test.shows("review-changed-0")
+    });
+    review.read_with(&test.cx, |view, _| {
+        assert_eq!(
+            view.tick_of(view.review_file("notes.txt").unwrap()),
+            Tick::Changed
+        );
+        assert!(!view.list.folds.is_folded("notes.txt"));
     });
 }
 
