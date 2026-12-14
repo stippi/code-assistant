@@ -37,6 +37,9 @@ pub struct WriteStdinOutput {
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The user's Stop ended the wait early; the process was left alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 impl Render for WriteStdinOutput {
@@ -67,6 +70,11 @@ impl Render for WriteStdinOutput {
                 formatted.push_str(&format!(" (exit code: {code})"));
             }
             formatted.push('\n');
+        }
+        if self.stopped {
+            formatted.push_str(
+                "The wait for output was stopped by the user; the output below is what arrived until then\n",
+            );
         }
         formatted.push_str(">>>>> OUTPUT:\n");
         formatted.push_str(&self.output);
@@ -193,7 +201,13 @@ impl Tool for WriteStdinTool {
         // continuously and across turns. Here we only poll for the
         // sanitized window text: the model result, plus a plain ToolOutput
         // chunk on this write_stdin card as a record of what came back.
-        let collected = session.collect_output(yield_time).await;
+        // The user's Stop ends the wait, not the process: like a
+        // background sub-agent, the session outlives the run (the
+        // terminal card's stop button is what interrupts it).
+        let collected = session
+            .collect_output_until(yield_time, context.cancelled())
+            .await;
+        let stopped = context.is_cancelled();
 
         if !collected.output.is_empty()
             && let (Some(ui), Some(tool_id)) = (context.ui(), &context.tool_id)
@@ -210,6 +224,7 @@ impl Tool for WriteStdinTool {
                 output: collected.output,
                 running: true,
                 exit_code: None,
+                stopped,
             },
             PtySessionStatus::Exited(code) => {
                 // The process is gone; stop tracking the session.
@@ -219,6 +234,7 @@ impl Tool for WriteStdinTool {
                     output: collected.output,
                     running: false,
                     exit_code: code,
+                    stopped: false,
                 }
             }
         };
@@ -310,6 +326,46 @@ mod tests {
         assert!(!result.running, "process should have been interrupted");
 
         drop(context);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_ends_a_poll_with_what_arrived_and_leaves_the_session_running() -> Result<()> {
+        let (mut fixture, session_id) =
+            fixture_with_session("echo first-line; sleep 1; echo second-line; sleep 30", true);
+        let cancellation = tools_core::RunCancellation::default();
+        let mut context = fixture.context();
+        context.cancellation = Some(cancellation.clone());
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            cancellation.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let mut poll = input(session_id, "", 300_000);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            WriteStdinTool.execute(&mut context, &mut poll),
+        )
+        .await
+        .expect("Stop did not end the wait")?;
+        stopper.await?;
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(result.running);
+        assert!(result.stopped);
+        assert!(result.output.contains("first-line"), "{}", result.output);
+        assert!(result.output.contains("second-line"), "{}", result.output);
+        assert!(
+            result
+                .render(&mut ResourcesTracker::new())
+                .contains("stopped by the user"),
+        );
+        drop(context);
+        let sessions = fixture.pty_sessions().unwrap();
+        let session = sessions.get(session_id).expect("the session stays");
+        assert_eq!(session.status(), PtySessionStatus::Running);
+        sessions.terminate_all();
         Ok(())
     }
 

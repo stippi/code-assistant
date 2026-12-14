@@ -137,3 +137,10 @@ round-trip, a recurring source of stalls, is gone):
   interrupted this way: the backend PTY executor and the sandboxed one on
   macOS; `DefaultCommandExecutor` and the ACP terminal executor run the
   command to its end.
+- A `write_stdin` wait (up to 5 minutes for a poll) ends at the run's
+  Stop with the output that arrived so far
+  (`PtySession::collect_output_until`); the result says the user stopped
+  the wait. The session itself keeps running — it is a background process
+  by design, and only the terminal card's stop button (or a Ctrl-C sent by
+  the agent) interrupts it. Session mode's initial 5-second wait in
+  `execute_command` does not watch the Stop.
