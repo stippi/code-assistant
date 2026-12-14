@@ -33,7 +33,8 @@
 //! the connection is marked busy before a request goes out and only a terminal event
 //! clears the mark (`ensure_connection` retires a marked socket); output events before
 //! this request's `response.created` fail the request as stale; and a rejected chain or
-//! a stale stream is retried once on a fresh connection with the full input.
+//! a stale stream is retried on a fresh connection with the full input (at most three
+//! attempts in all).
 //!
 //! ## Usage
 //!
@@ -290,7 +291,6 @@ enum WsResponseOutputItem {
         phase: Option<MessagePhase>,
     },
     Reasoning {
-        #[allow(dead_code)]
         id: String,
         #[serde(default)]
         summary: Vec<WsReasoningSummary>,
@@ -488,7 +488,7 @@ fn is_response_output_event(event_type: &str) -> bool {
         )
 }
 
-/// Request failures worth one more attempt on a fresh connection: the socket
+/// Request failures worth another attempt on a fresh connection: the socket
 /// itself went bad, or the server's view of the conversation diverged from
 /// ours — it no longer knows the response our incremental input chains to
 /// (`previous_response_not_found`), or it delivered another response's
@@ -1676,7 +1676,7 @@ impl LLMProvider for OpenAIResponsesWsClient {
         request: LLMRequest,
         streaming_callback: Option<&StreamingCallback>,
     ) -> Result<LLMResponse> {
-        // Retry loop (max 3 attempts) to handle transient WebSocket issues
+        // Retry loop (at most 3 attempts) for transient WebSocket issues
         let max_retries = 3u32;
         let mut attempts = 0u32;
 
