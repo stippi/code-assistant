@@ -62,6 +62,10 @@ pub struct ExecuteCommandOutput {
     /// still-running process exits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_on_exit: bool,
+    /// The user stopped the command (the run's Stop or the terminal card's
+    /// stop button); `output` is what it printed until then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 // Render implementation for output formatting
@@ -73,6 +77,8 @@ impl Render for ExecuteCommandOutput {
                 self.pty_session_id.unwrap_or(0),
                 self.command_line
             )
+        } else if self.stopped {
+            format!("Command stopped by the user: {}", self.command_line)
         } else if self.success {
             format!("Command executed successfully: {}", self.command_line)
         } else {
@@ -89,6 +95,10 @@ impl Render for ExecuteCommandOutput {
                 "Status: Still running (session_id: {})\n",
                 self.pty_session_id.unwrap_or(0)
             ));
+        } else if self.stopped {
+            formatted.push_str(
+                "Status: Stopped by the user before it finished; the output below is what it printed until then\n",
+            );
         } else if self.success {
             formatted.push_str("Status: Success\n");
         } else {
@@ -135,63 +145,74 @@ impl ToolResult for ExecuteCommandOutput {
     }
 }
 
-/// Streaming callback implementation for tool output
+/// Streaming callback of a blocking command: forwards output to the tool's
+/// card and tells the executor when the user stopped the command.
 struct ToolOutputStreamer<'a> {
-    ui: &'a dyn UserInterface,
-    tool_id: String,
+    /// The UI and the tool's id, when there is a card to stream to.
+    card: Option<(&'a dyn UserInterface, String)>,
     /// Set by the UI's terminal-card stop button to interrupt this command.
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The run's token: the user's Stop interrupts the command the same way.
+    run: Option<tools_core::RunCancellation>,
 }
 
-impl<'a> StreamingCallback for ToolOutputStreamer<'a> {
+impl ToolOutputStreamer<'_> {
+    fn display(&self, fragment: impl FnOnce(String) -> DisplayFragment) {
+        if let Some((ui, tool_id)) = &self.card {
+            let _ = ui.display_fragment(&fragment(tool_id.clone()));
+        }
+    }
+
+    /// Whether the user stopped the command, by either control.
+    fn stop_requested(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            || self
+                .run
+                .as_ref()
+                .is_some_and(tools_core::RunCancellation::is_cancelled)
+    }
+}
+
+impl StreamingCallback for ToolOutputStreamer<'_> {
     fn on_output_chunk(&self, chunk: &str) -> Result<()> {
-        let fragment = DisplayFragment::ToolOutput {
-            tool_id: self.tool_id.clone(),
+        self.display(|tool_id| DisplayFragment::ToolOutput {
+            tool_id,
             chunk: chunk.to_string(),
-        };
-
-        // Send to UI synchronously (don't spawn a task to avoid lifetime issues)
-        let _ = self.ui.display_fragment(&fragment);
-
+        });
         Ok(())
     }
 
     fn on_terminal_output_chunk(&self, bytes: &[u8]) -> Result<()> {
-        let fragment = DisplayFragment::ToolTerminalOutput {
-            tool_id: self.tool_id.clone(),
+        self.display(|tool_id| DisplayFragment::ToolTerminalOutput {
+            tool_id,
             bytes: bytes.to_vec(),
-        };
-
-        let _ = self.ui.display_fragment(&fragment);
-
+        });
         Ok(())
     }
 
     fn on_terminal_attached(&self, terminal_id: &str) -> Result<()> {
-        let fragment = DisplayFragment::ToolTerminal {
-            tool_id: self.tool_id.clone(),
+        self.display(|tool_id| DisplayFragment::ToolTerminal {
+            tool_id,
             terminal_id: terminal_id.to_string(),
-        };
-
-        let _ = self.ui.display_fragment(&fragment);
-
+        });
         Ok(())
     }
 
     fn on_terminal_exit(&self, exit_code: Option<i32>) -> Result<()> {
-        self.ui.stream_terminal_exit(&self.tool_id, exit_code);
+        if let Some((ui, tool_id)) = &self.card {
+            ui.stream_terminal_exit(tool_id, exit_code);
+        }
         Ok(())
     }
 
     fn tool_id(&self) -> Option<&str> {
-        Some(&self.tool_id)
+        self.card.as_ref().map(|(_, tool_id)| tool_id.as_str())
     }
 
     fn should_continue(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .map(|flag| !flag.load(std::sync::atomic::Ordering::Relaxed))
-            .unwrap_or(true)
+        !self.stop_requested()
     }
 }
 
@@ -302,39 +323,28 @@ impl Tool for ExecuteCommandTool {
             _ => None,
         };
 
-        // Execute the command using streaming
-        let result = match (context.ui(), &context.tool_id) {
-            (Some(ui), Some(tool_id)) => {
-                // Create streaming callback for UI output
-                let callback = ToolOutputStreamer {
-                    ui,
-                    tool_id: tool_id.clone(),
-                    cancel: cancel.clone(),
-                };
-
-                context
-                    .command_executor
-                    .execute_streaming(
-                        &input.command_line,
-                        Some(&effective_working_dir),
-                        Some(&callback),
-                        Some(&sandbox_request),
-                    )
-                    .await
-            }
-            _ => {
-                // No UI available, use regular execution
-                context
-                    .command_executor
-                    .execute_streaming(
-                        &input.command_line,
-                        Some(&effective_working_dir),
-                        None,
-                        Some(&sandbox_request),
-                    )
-                    .await
-            }
+        // The callback streams to the card, if any, and lets the executor
+        // interrupt the command when the user stops it. Without a card or a
+        // way to stop, the executor runs without one.
+        let callback = ToolOutputStreamer {
+            card: context.ui().zip(context.tool_id.clone()),
+            cancel: cancel.clone(),
+            run: context.cancellation.clone(),
         };
+        let has_callback =
+            callback.card.is_some() || callback.cancel.is_some() || callback.run.is_some();
+        let result = context
+            .command_executor
+            .execute_streaming(
+                &input.command_line,
+                Some(&effective_working_dir),
+                has_callback.then_some(&callback as &dyn StreamingCallback),
+                Some(&sandbox_request),
+            )
+            .await;
+        // An executor that interrupts on request returns a failed result;
+        // one that finished first returns its own outcome.
+        let stopped = callback.stop_requested() && result.as_ref().is_ok_and(|r| !r.success);
 
         // Always stop tracking the cancel flag, whether the command
         // succeeded, failed, or was interrupted.
@@ -353,6 +363,7 @@ impl Tool for ExecuteCommandTool {
             exit_code: result.exit_code,
             running: false,
             notify_on_exit: false,
+            stopped,
         })
     }
 }
@@ -570,6 +581,7 @@ impl ExecuteCommandTool {
                     exit_code: None,
                     running: true,
                     notify_on_exit,
+                    stopped: false,
                 }
             }
             pty_session::PtySessionStatus::Exited(code) => ExecuteCommandOutput {
@@ -582,6 +594,7 @@ impl ExecuteCommandTool {
                 exit_code: code,
                 running: false,
                 notify_on_exit: false,
+                stopped: false,
             },
         };
 
@@ -642,6 +655,7 @@ mod tests {
             exit_code: None,
             running: false,
             notify_on_exit: false,
+            stopped: false,
         };
 
         let mut tracker = ResourcesTracker::new();
@@ -665,6 +679,7 @@ mod tests {
             exit_code: None,
             running: false,
             notify_on_exit: false,
+            stopped: false,
         };
 
         let mut tracker = ResourcesTracker::new();
@@ -1242,6 +1257,69 @@ mod tests {
 
         drop(context);
         fixture.pty_sessions().unwrap().terminate_all();
+        Ok(())
+    }
+
+    fn blocking_input(command_line: &str) -> ExecuteCommandInput {
+        ExecuteCommandInput {
+            background: false,
+            ..background_input(command_line)
+        }
+    }
+
+    /// Run a blocking `sleep` on the PTY executor and stop the run once it
+    /// printed; returns the result and how long the call took.
+    async fn stop_blocking_sleep(
+        fixture: &mut ToolTestFixture,
+    ) -> Result<(ExecuteCommandOutput, std::time::Duration)> {
+        let cancellation = tools_core::RunCancellation::default();
+        let mut context = fixture.context();
+        context.command_executor = &command_executor::PtyCommandExecutor;
+        context.cancellation = Some(cancellation.clone());
+        let mut input = blocking_input("echo started; sleep 30");
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            cancellation.cancel();
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            ExecuteCommandTool.execute(&mut context, &mut input),
+        )
+        .await
+        .expect("Stop did not end the command")?;
+        stopper.await?;
+        Ok((result, started.elapsed()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_ends_a_blocking_command_and_returns_its_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut fixture = session_mode_fixture(dir.path())
+            .with_ui()
+            .with_tool_id("tool-1".to_string());
+
+        let (result, elapsed) = stop_blocking_sleep(&mut fixture).await?;
+
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert!(!result.success);
+        assert!(result.stopped);
+        assert!(result.output.contains("started"), "{}", result.output);
+        let rendered = result.render(&mut ResourcesTracker::new());
+        assert!(rendered.contains("Stopped by the user"), "{rendered}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_ends_a_blocking_command_without_a_ui() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut fixture = session_mode_fixture(dir.path());
+
+        let (result, elapsed) = stop_blocking_sleep(&mut fixture).await?;
+
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert!(result.stopped);
+        assert!(result.output.contains("started"), "{}", result.output);
         Ok(())
     }
 }
