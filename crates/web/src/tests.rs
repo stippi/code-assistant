@@ -1,6 +1,4 @@
 #[cfg(test)]
-use super::WebClient;
-#[cfg(test)]
 use super::{BrowserLaunchConfig, LaunchedBrowser};
 #[cfg(test)]
 use super::{BrowserSession, BrowserSessionManager};
@@ -291,13 +289,151 @@ async fn test_web_search() {
 
 #[tokio::test]
 async fn test_web_fetch() {
-    let client = WebClient::new().await.unwrap();
-    let page = client.fetch("https://www.rust-lang.org").await.unwrap();
+    let page = super::fetch_page("https://www.rust-lang.org", Default::default())
+        .await
+        .unwrap();
 
     println!("\nContent: {}", page.content);
 
     assert!(!page.content.is_empty());
     assert!(page.content.contains("Rust"));
+}
+
+/// Pages for `fetch_page`: one with its content in `<main>`, one with
+/// none, one that opens an `alert` while loading, one whose `load` never
+/// fires, and one that hangs its renderer right after loading.
+#[cfg(test)]
+async fn spawn_fetch_site() -> std::net::SocketAddr {
+    use axum::response::Html;
+    use axum::{Router, routing::get};
+
+    async fn main_page() -> Html<&'static str> {
+        Html(
+            "<html><body><nav>Menu</nav>\
+             <main><h1>Guide</h1><p>See <a href=\"/next\">next</a>.</p></main>\
+             <footer>Footer</footer></body></html>",
+        )
+    }
+    async fn plain() -> Html<&'static str> {
+        Html("<html><body><p>Only a body</p></body></html>")
+    }
+    async fn alert() -> Html<&'static str> {
+        Html(
+            "<html><body><main><p>After the alert</p></main>\
+             <script>alert('Hallo')</script></body></html>",
+        )
+    }
+    async fn never_loads() -> Html<&'static str> {
+        Html(
+            "<html><body><main><p>Partly there</p></main>\
+             <iframe src=\"/never\"></iframe></body></html>",
+        )
+    }
+    async fn never() -> Html<&'static str> {
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        Html("")
+    }
+    async fn hangs() -> Html<&'static str> {
+        Html(
+            "<html><body><main><p>Spinning</p></main><script>\
+             window.addEventListener('load', () => setTimeout(() => { while (true) {} }, 0));\
+             </script></body></html>",
+        )
+    }
+
+    let app = Router::new()
+        .route("/main", get(main_page))
+        .route("/plain", get(plain))
+        .route("/alert", get(alert))
+        .route("/never-loads", get(never_loads))
+        .route("/never", get(never))
+        .route("/hangs", get(hangs));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+/// The page's `<main>` is fetched as Markdown, with site-relative links made
+/// absolute; a page without one is fetched from its body.
+#[tokio::test]
+async fn fetch_takes_the_main_content_else_the_body() {
+    let addr = spawn_fetch_site().await;
+
+    let page = super::fetch_page(&format!("http://{addr}/main"), short_timeouts())
+        .await
+        .unwrap();
+    assert_eq!(page.url, format!("http://{addr}/main"));
+    assert_eq!(
+        page.content,
+        format!("# Guide\n\nSee [next](http://{addr}/next).")
+    );
+
+    let page = super::fetch_page(&format!("http://{addr}/plain"), short_timeouts())
+        .await
+        .unwrap();
+    assert_eq!(page.content, "Only a body");
+}
+
+/// An `alert` while loading is answered, so the fetch gets the page instead
+/// of waiting on the dialog.
+#[tokio::test]
+async fn fetch_answers_a_dialog_and_returns_the_page() {
+    use std::time::{Duration, Instant};
+
+    let addr = spawn_fetch_site().await;
+    let start = Instant::now();
+    let page = super::fetch_page(&format!("http://{addr}/alert"), short_timeouts())
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(page.content, "After the alert");
+}
+
+/// A page whose `load` never fires fails the fetch within the navigation
+/// limit, with an error that says so.
+#[tokio::test]
+async fn fetch_of_a_page_that_never_loads_times_out() {
+    use std::time::{Duration, Instant};
+
+    let addr = spawn_fetch_site().await;
+    let start = Instant::now();
+    let err = super::fetch_page(&format!("http://{addr}/never-loads"), short_timeouts())
+        .await
+        .expect_err("load never fires");
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(
+        err.downcast_ref::<super::BrowserTimeout>().is_some(),
+        "{err:#}"
+    );
+    assert_eq!(err.to_string(), "navigation timed out after 2s");
+}
+
+/// A renderer stuck in a script loop fails the fetch within the command
+/// limit instead of hanging it.
+#[tokio::test]
+async fn fetch_of_a_hung_page_times_out() {
+    use std::time::{Duration, Instant};
+
+    let addr = spawn_fetch_site().await;
+    let start = Instant::now();
+    let err = super::fetch_page(&format!("http://{addr}/hangs"), short_timeouts())
+        .await
+        .expect_err("the renderer is stuck");
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(err.to_string(), "reading the page HTML timed out after 1s");
 }
 
 /// A page with an `alert` button and a `confirm` button that writes the user's

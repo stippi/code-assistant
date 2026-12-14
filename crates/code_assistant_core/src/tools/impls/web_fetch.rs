@@ -4,7 +4,7 @@ use crate::tools::core::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use web::{WebClient, WebPage};
+use web::{BrowserTimeouts, WebPage};
 
 // Input type for the web_fetch tool
 #[derive(Deserialize, Serialize)]
@@ -112,23 +112,14 @@ impl Tool for WebFetchTool {
         _context: &mut ToolContext<'a>,
         input: &mut Self::Input,
     ) -> Result<Self::Output> {
-        // Create new client for each request
-        let client = match WebClient::new().await {
-            Ok(client) => client,
-            Err(e) => {
-                return Ok(WebFetchOutput {
-                    page: WebPage::default(),
-                    error: Some(format!("Failed to create web client: {e}")),
-                });
-            }
-        };
-
-        // Fetch the page
-        match client.fetch(&input.url).await {
+        // A throwaway headless browser per call, not one of the agent's
+        // browsers: no shared cookies, nothing in the browser panel, and no
+        // dependency on the browser tool group being on.
+        match web::fetch_page(&input.url, BrowserTimeouts::default()).await {
             Ok(page) => Ok(WebFetchOutput { page, error: None }),
             Err(e) => Ok(WebFetchOutput {
                 page: WebPage::default(),
-                error: Some(e.to_string()),
+                error: Some(format!("{e:#}")),
             }),
         }
     }

@@ -1,7 +1,7 @@
 //! Interactive browser sessions for agent tools.
 //!
-//! [`crate::WebClient`] covers the one-shot case: fetch a page, extract it,
-//! discard it. Browser *agency* needs the opposite — pages the agent drives
+//! [`crate::fetch_page`] covers the one-shot case: open a browser, fetch a
+//! page, extract it, close it. Browser *agency* needs pages the agent drives
 //! over many tool calls: navigate, look (screenshot / read), click, type, wait.
 //!
 //! This mirrors the `pty_session` crate:
