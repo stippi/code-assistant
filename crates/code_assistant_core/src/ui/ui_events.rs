@@ -216,7 +216,6 @@ pub enum UiEvent {
         /// Execution duration in seconds, set from ContentBlock timestamps on completion.
         duration_seconds: Option<f64>,
         /// Image data from tools that produce visual output (e.g. view_images).
-        #[allow(dead_code)]
         images: Vec<ImageData>,
     },
     /// End a tool invocation

@@ -21,7 +21,6 @@ pub struct SearchFilesInput {
 // Output type
 #[derive(Serialize, Deserialize)]
 pub struct SearchFilesOutput {
-    #[allow(dead_code)]
     pub project: String,
     pub regex: String,
     pub results: Vec<SearchResult>,

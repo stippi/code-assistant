@@ -150,7 +150,6 @@ pub struct AgentLockGuard {
 
 impl AgentLockGuard {
     /// Path of the underlying lock file (useful for diagnostics).
-    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }

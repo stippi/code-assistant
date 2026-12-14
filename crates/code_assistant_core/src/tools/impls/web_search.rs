@@ -21,7 +21,6 @@ fn default_page_number() -> u32 {
 // Output type with search results
 #[derive(Serialize, Deserialize)]
 pub struct WebSearchOutput {
-    #[allow(dead_code)]
     pub query: String,
     pub results: Vec<WebSearchResult>,
     pub error: Option<String>,

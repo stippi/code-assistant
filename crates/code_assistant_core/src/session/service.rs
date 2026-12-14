@@ -2278,8 +2278,9 @@ async fn start_turn_if_idle_impl(
     use crate::session::{TurnDispatch, TurnHandle};
 
     // The idle check and the usage baseline for the outcome's token delta
-    // come from the same lock scope; the actor serializes commands, so no
-    // other dispatch can slip in before the send below.
+    // come from the same lock scope; commands that start a turn in this
+    // session all run in its lane, one after the other, so no other dispatch
+    // can slip in before the send below.
     let baseline_usage = {
         let mut manager = ctx.manager.lock().await;
         manager.ensure_session_loaded(&session_id)?;
@@ -2489,7 +2490,6 @@ async fn resume_session_impl(ctx: &ServiceCtx, session_id: &str) -> Result<()> {
     start_agent_impl(ctx, session_id, RunOptions::default()).await
 }
 
-/// Start the agent loop for a session against its current message history.
 /// The model config an agent run will use: the session's own, referring to
 /// the model by key (sessions from before model keys name it by display
 /// name) — unless it records a model the configuration no longer offers,
@@ -2512,6 +2512,7 @@ fn runnable_model_config(
     SessionModelConfig::new(default_model_name.to_string()).with_effort(session_config.effort)
 }
 
+/// Start the agent loop for a session against its current message history.
 async fn start_agent_impl(ctx: &ServiceCtx, session_id: &str, options: RunOptions) -> Result<()> {
     let mut manager = ctx.manager.lock().await;
     let cancellation = options.cancellation();

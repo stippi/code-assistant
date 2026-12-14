@@ -20,7 +20,6 @@ pub struct ReplaceInFileInput {
 // Output type
 #[derive(Serialize, Deserialize)]
 pub struct ReplaceInFileOutput {
-    #[allow(dead_code)]
     pub project: String,
     pub path: PathBuf,
     pub error: Option<FileUpdaterError>,
