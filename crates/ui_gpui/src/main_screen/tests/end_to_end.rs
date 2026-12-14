@@ -144,3 +144,63 @@ fn a_tool_waits_for_the_users_permission(cx: &mut TestAppContext) {
             .is_empty()
     );
 }
+
+#[gpui_kit::test]
+fn deleting_the_viewed_session_keeps_the_prompts_of_the_others(cx: &mut TestAppContext) {
+    use code_assistant_core::session::permissions::ToolPermissionRequestData;
+    use code_assistant_core::session::questions::UserQuestionRequest;
+    use code_assistant_core::ui::UiEvent;
+
+    let permission = |id: &str| ToolPermissionRequestData {
+        request_id: id.to_string(),
+        tool_id: None,
+        tool_name: "delete_files".to_string(),
+        summary: String::new(),
+        metadata: serde_json::Value::Null,
+        options: Vec::new(),
+    };
+    let mut test = MainScreenTest::with_core(cx, replying(&[]));
+    let viewed = test.open_new_session();
+    // Asked in a session that is not viewed.
+    let other = "elsewhere";
+    for session_id in [other, viewed.as_str()] {
+        test.receive(
+            session_id,
+            UiEvent::RequestToolPermission {
+                request: permission(&format!("permission-{session_id}")),
+            },
+        );
+        test.receive(
+            session_id,
+            UiEvent::RequestUserQuestions {
+                request: UserQuestionRequest::new(None, Vec::new()),
+            },
+        );
+    }
+
+    *test.gpui.pending_new_context_target.lock().unwrap() = Some((
+        other.to_string(),
+        code_assistant_core::session::new_context::NewContextTargetRequest {
+            request_id: "target".to_string(),
+            options: Vec::new(),
+        },
+    ));
+
+    test.gpui.cmd_delete_session(viewed.clone());
+    test.wait_until("the deleted session is left", |test| {
+        test.gpui.get_current_session_id().is_none()
+    });
+
+    let permissions = |test: &MainScreenTest, session_id: &str| -> Vec<String> {
+        test.gpui
+            .get_pending_permission_requests(session_id)
+            .into_iter()
+            .map(|request| request.request_id)
+            .collect()
+    };
+    assert_eq!(permissions(&test, other), ["permission-elsewhere"]);
+    assert!(test.gpui.get_pending_user_question(other).is_some());
+    assert!(test.gpui.get_pending_new_context_target(other).is_some());
+    assert!(permissions(&test, &viewed).is_empty());
+    assert!(test.gpui.get_pending_user_question(&viewed).is_none());
+}

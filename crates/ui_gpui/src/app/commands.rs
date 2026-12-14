@@ -241,6 +241,7 @@ impl Gpui {
                 Ok(()) => {
                     // Drop the deleted session's view state
                     gpui.ui_state.lock().unwrap().remove_session(&session_id);
+                    gpui.forget_session_prompts(&session_id);
                     if gpui.is_current_session(&session_id) {
                         gpui.clear_current_session_state();
                     }

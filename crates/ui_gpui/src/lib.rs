@@ -467,6 +467,11 @@ impl Gpui {
     /// **Note:** This does NOT update the `MessagesView` entity because that
     /// requires a context (`AsyncApp` or `Context<T>`) which differs between
     /// call sites. Callers must separately reset the messages view.
+    ///
+    /// Open prompts (permissions, questions, the target question) are kept:
+    /// they are tracked per session and stay open in the core whichever
+    /// session is viewed. [`Gpui::forget_session_prompts`] drops those of a
+    /// deleted session.
     fn clear_current_session_state(&self) {
         *self.current_session_id.lock().unwrap() = None;
         self.message_queue.lock().unwrap().clear();
@@ -480,13 +485,30 @@ impl Gpui {
         *self.current_permission_tier.lock().unwrap() = None;
         self.current_mcp_servers.lock().unwrap().clear();
         self.current_builtin_tools.lock().unwrap().clear();
-        self.pending_permission_requests.lock().unwrap().clear();
-        self.pending_user_questions.lock().unwrap().clear();
-        *self.pending_new_context_target.lock().unwrap() = None;
         *self.current_worktree_data.lock().unwrap() = None;
         self.set_current_review_listing(None);
         *self.current_session_last_usage.lock().unwrap() = None;
         *self.current_session_total_usage.lock().unwrap() = None;
+    }
+
+    /// Drop the open prompts of `session_id`, a session that no longer
+    /// exists; those of other sessions stay.
+    fn forget_session_prompts(&self, session_id: &str) {
+        self.pending_permission_requests
+            .lock()
+            .unwrap()
+            .retain(|(asking, _)| asking != session_id);
+        self.pending_user_questions
+            .lock()
+            .unwrap()
+            .retain(|(asking, _)| asking != session_id);
+        let mut target = self.pending_new_context_target.lock().unwrap();
+        if target
+            .as_ref()
+            .is_some_and(|(asking, _)| asking == session_id)
+        {
+            *target = None;
+        }
     }
 
     pub fn new(stores: stores::Stores) -> Self {
