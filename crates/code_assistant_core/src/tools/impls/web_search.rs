@@ -4,7 +4,7 @@ use crate::tools::core::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use web::{WebClient, WebSearchResult};
+use web::{SearchClient, WebSearchResult};
 
 // Input type for the web_search tool
 #[derive(Deserialize, Serialize)]
@@ -130,14 +130,13 @@ impl Tool for WebSearchTool {
         _context: &mut ToolContext<'a>,
         input: &mut Self::Input,
     ) -> Result<Self::Output> {
-        // Create new client for each request
-        let client = match WebClient::new().await {
+        let client = match SearchClient::new() {
             Ok(client) => client,
             Err(e) => {
                 return Ok(WebSearchOutput {
                     query: input.query.clone(),
                     results: vec![],
-                    error: Some(format!("Failed to create web client: {e}")),
+                    error: Some(format!("Failed to create the search client: {e}")),
                 });
             }
         };
