@@ -1,7 +1,6 @@
 //! Web search through DuckDuckGo's HTML result page: one plain HTTP request,
 //! parsed with `scraper`. No browser is involved.
 
-use crate::client::PageMetadata;
 use anyhow::Result;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Client;
@@ -118,7 +117,6 @@ fn parse_search_results(status: u16, html: &str) -> Result<Vec<WebSearchResult>>
             url,
             title,
             snippet,
-            metadata: PageMetadata::default(),
         });
     }
     Ok(results)
@@ -129,7 +127,6 @@ pub struct WebSearchResult {
     pub url: String,
     pub title: String,
     pub snippet: String,
-    pub metadata: PageMetadata,
 }
 
 #[cfg(test)]

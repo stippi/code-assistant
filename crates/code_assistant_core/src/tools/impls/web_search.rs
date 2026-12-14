@@ -170,7 +170,6 @@ mod tests {
                 url: "https://example.com".to_string(),
                 title: "Example Website".to_string(),
                 snippet: "This is an example website for testing.".to_string(),
-                metadata: web::PageMetadata::default(),
             }],
             error: None,
         };
@@ -199,6 +198,25 @@ mod tests {
         let rendered = output.render(&mut tracker);
 
         assert!(rendered.contains("Search failed: Connection failed"));
+    }
+
+    /// Outputs stored by earlier versions carry a `metadata` object per
+    /// result; they still load.
+    #[test]
+    fn stored_output_with_metadata_still_loads() {
+        let output: WebSearchOutput = serde_json::from_value(json!({
+            "query": "test query",
+            "results": [{
+                "url": "https://example.com",
+                "title": "Example",
+                "snippet": "Snippet",
+                "metadata": {"date": null, "domain_score": 50, "page_type": "Other"}
+            }],
+            "error": null
+        }))
+        .unwrap();
+
+        assert_eq!(output.results[0].title, "Example");
     }
 
     #[test]

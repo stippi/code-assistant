@@ -1,7 +1,6 @@
 mod ax_tree;
 mod browser;
 mod browser_session;
-mod client;
 mod fetch;
 mod page_log;
 mod perplexity;
@@ -19,7 +18,6 @@ pub use browser_session::{
     ViewGuard,
 };
 pub use chromiumoxide::layout::Point;
-pub use client::PageMetadata;
 pub use fetch::{WebPage, fetch_page};
 pub use perplexity::{PerplexityCitation, PerplexityClient, PerplexityMessage, PerplexityResponse};
 pub use profile_lock::ProfileInUse;

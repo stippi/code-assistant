@@ -136,7 +136,6 @@ mod tests {
             page: WebPage {
                 url: "https://example.com".to_string(),
                 content: "This is the page content.".to_string(),
-                metadata: web::PageMetadata::default(),
             },
             error: None,
         };
@@ -162,5 +161,22 @@ mod tests {
         let rendered = output.render(&mut tracker);
 
         assert!(rendered.contains("Failed to fetch page: Connection failed"));
+    }
+
+    /// Outputs stored by earlier versions carry a `metadata` object; they
+    /// still load.
+    #[test]
+    fn stored_output_with_metadata_still_loads() {
+        let output: WebFetchOutput = serde_json::from_value(json!({
+            "page": {
+                "url": "https://example.com",
+                "content": "Stored content",
+                "metadata": {"date": null, "domain_score": 50, "page_type": "Other"}
+            },
+            "error": null
+        }))
+        .unwrap();
+
+        assert_eq!(output.page.content, "Stored content");
     }
 }

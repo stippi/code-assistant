@@ -7,7 +7,6 @@
 
 use crate::browser::BrowserLaunchConfig;
 use crate::browser_session::BrowserSession;
-use crate::client::PageMetadata;
 use crate::tab::BrowserTimeouts;
 use anyhow::Result;
 use htmd::{Element, HtmlToMarkdown};
@@ -22,7 +21,6 @@ const CONTENT_SELECTOR: &str = "main, article, #content, .content";
 pub struct WebPage {
     pub url: String,
     pub content: String,
-    pub metadata: PageMetadata,
 }
 
 /// Load `url` in a fresh ephemeral, headless browser and return its main
@@ -39,7 +37,6 @@ pub async fn fetch_page(url: &str, timeouts: BrowserTimeouts) -> Result<WebPage>
     Ok(WebPage {
         url: url.to_string(),
         content: html_to_markdown(&html?, &url),
-        metadata: PageMetadata::default(),
     })
 }
 
