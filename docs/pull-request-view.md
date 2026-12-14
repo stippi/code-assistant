@@ -19,9 +19,11 @@ code_assistant_core         pull_requests/: repo resolution for a session,
   (Layer 3)                 read cache (TTL, coalescing, stale-while-
                             revalidate, disk snapshots), invalidation after
                             writes, app-scoped UiEvent; SessionService methods
-ui_gpui (Layer 4)           diff/: shared diff model + row rendering (Review
-                            and PR Files tab), right_panel/pull_request/: the
-                            panel, tabs, composer, pickers
+ui_gpui (Layer 4)           diff/: diff model + row rendering;
+                            right_panel/code_view/: the changed-files list
+                            shared by the PR Code tab and the Review tab;
+                            right_panel/pull_request/: the panel, tabs,
+                            composer, pickers
 ```
 
 ### `github` crate
@@ -283,7 +285,8 @@ own PR opens. Detail tabs: **Summary**, **Timeline**, **Code** (T3's Guide
 tab, an agent-written review tour, is out of scope).
 
 A folder of several checkouts offers a choice of repository
-(`repo_picker.rs`), one repository none at all. The first time, the choice
+(`pull_request/repo_picker.rs` over the picker `right_panel/repo_picker.rs`
+it shares with the Review tab), one repository none at all. The first time, the choice
 fills the view: a search field over the checkouts (Enter takes the first),
 each row with name, owner, a host other than github.com, and the branch
 unless it is the base branch. Afterwards a button above the list's search
