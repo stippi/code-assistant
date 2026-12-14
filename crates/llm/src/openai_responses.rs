@@ -497,25 +497,20 @@ struct InputTokensDetails {
 }
 
 impl ResponsesUsage {
-    /// Convert to the provider-independent `Usage`.
-    ///
-    /// OpenAI reports `input_tokens` inclusive of cached (and cache-write)
-    /// tokens, while the internal `Usage` follows Anthropic semantics where
-    /// `input_tokens` counts only uncached input.
+    /// Convert to the provider-independent `Usage`; OpenAI reports
+    /// `input_tokens` inclusive of cached (and cache-write) tokens.
     fn to_usage(&self) -> Usage {
         let (cache_read, cache_write) = self
             .input_tokens_details
             .as_ref()
             .map(|d| (d.cached_tokens, d.cache_write_tokens))
             .unwrap_or((0, 0));
-        Usage {
-            input_tokens: self
-                .input_tokens
-                .saturating_sub(cache_read.saturating_add(cache_write)),
-            output_tokens: self.output_tokens,
-            cache_creation_input_tokens: cache_write,
-            cache_read_input_tokens: cache_read,
-        }
+        Usage::with_cache_in_input(
+            self.input_tokens,
+            self.output_tokens,
+            cache_read,
+            cache_write,
+        )
     }
 }
 
