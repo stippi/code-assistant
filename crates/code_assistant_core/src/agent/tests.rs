@@ -2991,6 +2991,82 @@ async fn a_disabled_builtin_tool_group_is_not_offered() -> Result<()> {
     Ok(())
 }
 
+/// The tool names offered in the first request of a run with `components`.
+async fn offered_tools(mut components: AgentComponents, llm: MockLLMProvider) -> Vec<String> {
+    components.llm_provider = Box::new(llm.clone());
+    let mut agent = Agent::new(components, SessionConfig::default());
+    agent.disable_naming_reminders();
+    agent
+        .start_with_task("Test task".to_string())
+        .await
+        .unwrap();
+    llm.get_requests()[0]
+        .tools
+        .as_ref()
+        .expect("native tools are offered")
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn tools_whose_service_is_missing_are_not_offered() -> Result<()> {
+    let components = || {
+        AgentComponents::new(
+            Box::new(MockLLMProvider::new(Vec::new())),
+            Arc::new(MockProjectManager::new()),
+            Arc::new(create_command_executor_mock()),
+            Arc::new(MockUI::default()),
+            Box::new(NoOpStatePersistence),
+            crate::tools::test_registry(),
+        )
+    };
+    let reply = || MockLLMProvider::new(vec![Ok(create_test_response_text("Done."))]);
+    let session_tools = [
+        "schedule_wakeup",
+        "cancel_wakeup",
+        "monitor",
+        "stop_monitor",
+    ];
+
+    let offered = offered_tools(components(), reply()).await;
+    assert!(offered.iter().any(|name| name == "read_files"));
+    for name in session_tools {
+        assert!(
+            !offered.iter().any(|offered| offered == name),
+            "{name} has no service and must not be offered: {offered:?}"
+        );
+    }
+
+    struct NullSink;
+    #[async_trait::async_trait]
+    impl crate::session::wakeup::WakeupSink for NullSink {
+        async fn fire(&self, _session_id: &str, _wakeup_id: u64, _message: &str) {}
+    }
+    let mut with_services = components();
+    with_services.wakeups = Some(crate::session::wakeup::SessionWakeups {
+        handle: crate::session::wakeup::spawn_wakeup_scheduler(NullSink, None),
+        session_id: "test-session".to_string(),
+        used_ids: 0,
+    });
+    with_services.monitors = Some(crate::session::monitor::SessionMonitors {
+        handle: crate::session::monitor::MonitorHandle::new(
+            crate::mocks::RecordingMonitorSink::default(),
+            None,
+        ),
+        session_id: "test-session".to_string(),
+        used_ids: 0,
+    });
+    let offered = offered_tools(with_services, reply()).await;
+    for name in session_tools {
+        assert!(
+            offered.iter().any(|offered| offered == name),
+            "{name} has its service and is offered: {offered:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn name_session_is_withdrawn_once_the_user_named_the_session() -> Result<()> {
     let mock_llm = MockLLMProvider::new(vec![

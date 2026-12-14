@@ -159,6 +159,18 @@ impl Agent {
         excluded_tool_capabilities.extend(
             crate::tools::builtin_selection::session_excluded_capabilities(&session_config),
         );
+        // Groups whose session service this agent lacks (a frontend that
+        // cannot start a turn on its own wires no wakeups or monitors): their
+        // tools could only fail, so they are not offered either.
+        for (group, present) in [
+            ("wakeups", wakeups.is_some()),
+            ("monitors", monitors.is_some()),
+        ] {
+            let capability = crate::tools::builtin_selection::group_capability(group);
+            if !present && !excluded_tool_capabilities.contains(&capability) {
+                excluded_tool_capabilities.push(capability);
+            }
+        }
 
         let ui_adapter = Arc::new(AgentUiAdapter::new(ui.clone()));
         // Cloned out before the handle moves into the services provider, so the

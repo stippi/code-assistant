@@ -49,3 +49,9 @@ All other tools (files, plan, skills, …) are always on.
 are off for its session to `excluded_tool_capabilities`, so they are neither
 offered nor callable — sub-agents inherit this through the session config.
 The tools stay registered so earlier calls of them still render.
+
+A group whose session service the agent lacks is excluded the same way,
+whatever the session's switches say: without a wakeup scheduler
+(`AgentComponents::wakeups`) the `wakeups` group, without a monitor handle
+(`AgentComponents::monitors`) the `monitors` group (`Agent::new`). The ACP
+frontend wires neither, since it cannot start a turn outside a client prompt.
