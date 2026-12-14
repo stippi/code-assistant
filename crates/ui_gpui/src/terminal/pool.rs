@@ -52,8 +52,6 @@ pub fn take_cached_styled_output(tool_id: &str) -> Option<Vec<StyledLine>> {
 /// Metadata associated with a terminal in the pool.
 pub struct TerminalEntry {
     pub terminal: Entity<Terminal>,
-    #[allow(dead_code)]
-    pub command: String,
 }
 
 /// A pool of live PTY terminal entities, keyed by terminal_id.
@@ -85,11 +83,11 @@ impl TerminalPool {
 
     /// Generate a unique terminal ID and insert a terminal into the pool.
     /// Returns the generated terminal_id.
-    pub fn insert(&mut self, terminal: Entity<Terminal>, command: String) -> String {
+    pub fn insert(&mut self, terminal: Entity<Terminal>) -> String {
         let id = format!("gpui-term-{}", self.next_id);
         self.next_id += 1;
         self.terminals
-            .insert(id.clone(), TerminalEntry { terminal, command });
+            .insert(id.clone(), TerminalEntry { terminal });
         id
     }
 
@@ -113,17 +111,8 @@ impl TerminalPool {
     }
 
     /// Look up a terminal by its terminal_id.
-    #[allow(dead_code)]
     pub fn get(&self, terminal_id: &str) -> Option<&TerminalEntry> {
         self.terminals.get(terminal_id)
-    }
-
-    /// Look up a terminal entity by (session_id, tool_id).
-    #[allow(dead_code)]
-    pub fn get_by_tool(&self, session_id: &str, tool_id: &str) -> Option<&TerminalEntry> {
-        self.tool_index
-            .get(&(session_id.to_string(), tool_id.to_string()))
-            .and_then(|terminal_id| self.terminals.get(terminal_id))
     }
 
     /// Look up just the terminal entity by tool_id (searches all sessions).
@@ -150,22 +139,6 @@ impl TerminalPool {
             .collect();
         self.tool_index.retain(|_, tid| tid != terminal_id);
         removed_tool_ids
-    }
-
-    /// Remove all terminals for a given session.
-    #[allow(dead_code)]
-    pub fn remove_session(&mut self, session_id: &str) {
-        let terminal_ids: Vec<String> = self
-            .tool_index
-            .iter()
-            .filter(|((sid, _), _)| sid == session_id)
-            .map(|(_, tid)| tid.clone())
-            .collect();
-
-        for tid in &terminal_ids {
-            self.terminals.remove(tid);
-        }
-        self.tool_index.retain(|(sid, _), _| sid != session_id);
     }
 }
 
@@ -206,7 +179,7 @@ pub fn ensure_display_terminal(
     });
     let evict = {
         let mut pool = TerminalPool::global().lock().ok()?;
-        let terminal_id = pool.insert(created.clone(), String::new());
+        let terminal_id = pool.insert(created.clone());
         pool.register_tool_mapping(
             session_id.to_string(),
             tool_id.to_string(),

@@ -88,7 +88,6 @@ pub struct MainScreen {
     project_sidebar: Entity<SessionSidebar>,
     messages_view: Entity<MessagesView>,
     plan_banner: Entity<plan_banner::PlanBanner>,
-    recent_keystrokes: Vec<gpui_kit::Keystroke>,
     focus_handle: FocusHandle,
     // Project sidebar state
     sidebar_collapsed: bool,
@@ -259,7 +258,6 @@ impl MainScreen {
             session_title,
             _session_title_subscription: session_title_subscription,
             plan_banner,
-            recent_keystrokes: vec![],
             focus_handle: cx.focus_handle(),
             sidebar_collapsed: false, // Project sidebar is visible by default
             current_session_id: None,
@@ -708,19 +706,6 @@ impl MainScreen {
         });
     }
 
-    #[allow(dead_code)]
-    fn on_reset_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut gpui_kit::Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.recent_keystrokes.clear();
-        self.input_area
-            .update(cx, |input_area, cx| input_area.clear(window, cx));
-        cx.notify();
-    }
-
     /// Handle InputArea events
     fn on_input_area_event(
         &mut self,
@@ -935,14 +920,6 @@ impl MainScreen {
                     gpui.cmd_create_worktree(session_id.clone(), branch_name);
                 }
             }
-            InputAreaEvent::WorktreeRefreshRequested => {
-                if let Some(session_id) = &self.current_session_id {
-                    let gpui = cx
-                        .try_global::<Gpui>()
-                        .expect("Failed to obtain Gpui global");
-                    gpui.cmd_list_branches_and_worktrees(session_id.clone());
-                }
-            }
         }
     }
 
@@ -981,8 +958,8 @@ impl MainScreen {
             }
             // The gpui borrow is now dropped, so we can mutably borrow cx.
             // Always reset the view to be safe (clear_current_session_state
-            // already set current_session_id to None, so the view check
-            // in the SessionDeleted response handler will be a no-op).
+            // already set current_session_id to None, so the current-session
+            // check after `cmd_delete_session` succeeds will be a no-op).
             self.messages_view.update(cx, |view, cx| {
                 view.set_current_session_id(None);
                 view.forget_session_scroll(session_id.as_str());
@@ -1627,7 +1604,7 @@ impl MainScreen {
         // restores the editing banner when the draft is in edit mode and clears
         // it otherwise — so switching to a different session never leaves a stale
         // banner behind. The truncated transcript itself is produced directly by
-        // the (edit-aware) `LoadSession` request.
+        // the (edit-aware) session load (`Gpui::cmd_load_session`).
         self.input_area.update(cx, |input_area, cx| {
             input_area.set_content_for_edit(input_value, attachments, editing, window, cx);
         });

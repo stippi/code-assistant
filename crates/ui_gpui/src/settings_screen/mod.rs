@@ -75,13 +75,6 @@ impl SettingsScreen {
         }
     }
 
-    /// Switch to a specific section (e.g. auto-open Providers on first launch).
-    #[allow(dead_code)]
-    pub fn set_active_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        self.active_section = section;
-        cx.notify();
-    }
-
     fn on_back_clicked(
         &mut self,
         _: &ClickEvent,

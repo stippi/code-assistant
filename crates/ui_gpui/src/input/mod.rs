@@ -94,8 +94,6 @@ pub enum InputAreaEvent {
     },
     /// User wants to create a new worktree
     WorktreeCreateRequested,
-    /// Worktree selector opened — request fresh data from backend
-    WorktreeRefreshRequested,
     /// The draft's line comments changed (added, edited, removed, sent or
     /// loaded with a draft).
     CommentsChanged {
@@ -385,13 +383,6 @@ impl InputArea {
         self.current_permission_tier
     }
 
-    /// Ensure the model list stays up to date
-    #[allow(dead_code)]
-    pub fn refresh_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.model_selector
-            .update(cx, |selector, cx| selector.refresh_models(window, cx));
-    }
-
     /// Clear the input content
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Clear text input
@@ -416,7 +407,6 @@ impl InputArea {
     }
 
     /// Get current content (text and attachments)
-    #[allow(dead_code)]
     pub fn get_content(&self, cx: &gpui_kit::App) -> (String, Vec<DraftAttachment>) {
         let text = self.text_input.read(cx).value().to_string();
         (text, self.attachments.clone())
@@ -1006,9 +996,7 @@ impl InputArea {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(event, WorktreeSelectorEvent::RefreshRequested) {
-            self.selectors_menu_open = false;
-        }
+        self.selectors_menu_open = false;
         match event {
             WorktreeSelectorEvent::SwitchedToLocal => {
                 cx.emit(InputAreaEvent::WorktreeSwitchedToLocal);
@@ -1024,9 +1012,6 @@ impl InputArea {
             }
             WorktreeSelectorEvent::CreateNewWorktreeRequested => {
                 cx.emit(InputAreaEvent::WorktreeCreateRequested);
-            }
-            WorktreeSelectorEvent::RefreshRequested => {
-                cx.emit(InputAreaEvent::WorktreeRefreshRequested);
             }
         }
     }

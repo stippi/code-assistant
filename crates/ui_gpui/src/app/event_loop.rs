@@ -19,7 +19,7 @@ impl Gpui {
     /// Apply queued [`UiEvent`]s on the foreground thread until the queue
     /// closes.
     pub(crate) fn spawn_event_loop(&self, cx: &mut gpui_kit::App) -> gpui_kit::Task<()> {
-        let rx = self.event_receiver.lock().unwrap().clone();
+        let rx = self.event_receiver.clone();
         let gpui = self.clone();
         debug!("Starting UI event processing task");
         cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
@@ -877,7 +877,7 @@ impl Gpui {
 
                 // Schedule auto-dismiss after 3 seconds via a background thread
                 // that sends ClearTransientStatus back through the event channel.
-                let sender = self.event_sender.lock().unwrap().clone();
+                let sender = self.event_sender.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));
                     let _ = sender.try_send(UiEvent::ClearTransientStatus);

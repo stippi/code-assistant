@@ -121,15 +121,16 @@ pub struct RepoReviewData {
     pub scan_state: code_assistant_core::session::ReviewScanState,
 }
 
-// Our main UI struct that implements the UserInterface trait
+// The GPUI frontend's shared state, installed as a GPUI global. It talks to
+// the core through `SessionService` and receives `UiEvent`s from the event
+// stream.
 #[derive(Clone)]
 pub struct Gpui {
     message_queue: Arc<Mutex<Vec<Entity<MessageContainer>>>>,
     plan_state: Arc<Mutex<Option<PlanState>>>,
-    event_sender: Arc<Mutex<async_channel::Sender<UiEvent>>>,
-    event_receiver: Arc<Mutex<async_channel::Receiver<UiEvent>>>,
+    event_sender: async_channel::Sender<UiEvent>,
+    event_receiver: async_channel::Receiver<UiEvent>,
     event_task: Arc<Mutex<Option<gpui_kit::Task<()>>>>,
-    current_request_id: Arc<Mutex<u64>>,
     // UI→core command facade (installed by the wiring before run_app)
     session_service: Arc<Mutex<Option<SessionService>>>,
     // Executor handle for dispatching command futures (set in run_app)
@@ -217,8 +218,8 @@ pub struct Gpui {
     // Current worktree state (branches + worktrees listing from backend)
     current_worktree_data: Arc<Mutex<Option<WorktreeData>>>,
 
-    // Review panel state (changed-files listing + selected-file diff) mirrored
-    // from the backend for the ReviewView to read during render. The u64 is a
+    // Review panel state (the changed-files listing) mirrored from the
+    // backend for the Review tab to read during render. The u64 is a
     // generation counter bumped on every write so the view can detect changes
     // with a plain integer compare instead of deep-cloning per frame.
     current_review_listing: Arc<Mutex<(u64, Option<ReviewData>)>>,
@@ -515,7 +516,6 @@ impl Gpui {
         let message_queue = Arc::new(Mutex::new(Vec::new()));
         let plan_state = Arc::new(Mutex::new(None));
         let event_task = Arc::new(Mutex::new(None::<gpui_kit::Task<()>>));
-        let current_request_id = Arc::new(Mutex::new(0));
 
         // Initialize tool block renderer registry
         {
@@ -539,9 +539,7 @@ impl Gpui {
         }
 
         // Create a channel to send and receive UiEvents
-        let (tx, rx) = async_channel::unbounded::<UiEvent>();
-        let event_sender = Arc::new(Mutex::new(tx));
-        let event_receiver = Arc::new(Mutex::new(rx));
+        let (event_sender, event_receiver) = async_channel::unbounded::<UiEvent>();
 
         Self {
             message_queue,
@@ -549,7 +547,6 @@ impl Gpui {
             event_sender,
             event_receiver,
             event_task,
-            current_request_id,
             session_service: Arc::new(Mutex::new(None)),
             background_executor: Arc::new(Mutex::new(None)),
 
@@ -638,7 +635,7 @@ impl Gpui {
 
         cx.set_global(self.clone());
         // Register UI event sender as global for chat components
-        cx.set_global(UiEventSender(self.event_sender.lock().unwrap().clone()));
+        cx.set_global(UiEventSender(self.event_sender.clone()));
 
         let task = self.spawn_event_loop(cx);
         *self.event_task.lock().unwrap() = Some(task);
@@ -856,7 +853,7 @@ impl Gpui {
 
     // Helper to add an event to the queue
     fn push_event(&self, event: UiEvent) {
-        let sender = self.event_sender.lock().unwrap().clone();
+        let sender = self.event_sender.clone();
         // Non-blocking send
         if let Err(err) = sender.try_send(event) {
             warn!("Failed to send event via channel: {}", err);
@@ -921,7 +918,7 @@ impl Gpui {
     ///
     /// Used by the filesystem watcher to inject events into the UI loop.
     pub fn event_sender(&self) -> async_channel::Sender<UiEvent> {
-        self.event_sender.lock().unwrap().clone()
+        self.event_sender.clone()
     }
 
     /// Current config generation counter. Incremented each time providers.json

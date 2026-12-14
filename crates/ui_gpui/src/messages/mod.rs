@@ -73,7 +73,6 @@ pub struct MessagesView {
     message_queue: Arc<Mutex<Vec<Entity<MessageContainer>>>>,
     current_pending_message: Arc<Mutex<Option<String>>>,
     /// Current project (used to detect cross-project tool calls)
-    #[allow(dead_code)]
     current_project: Arc<Mutex<String>>,
     current_session_id: Arc<Mutex<Option<String>>>,
     /// Current session activity state (shared with Gpui).
@@ -873,12 +872,6 @@ impl MessagesView {
             frame_profile::set_scrolling(false);
         });
         self.profile_sweep_task = Some(task);
-    }
-
-    /// Get the list state (for scrollbar integration)
-    #[allow(dead_code)]
-    pub fn list_state(&self) -> &ListState {
-        &self.list_state
     }
 
     /// Whether the list follows its tail, and whether it is scrolling there
