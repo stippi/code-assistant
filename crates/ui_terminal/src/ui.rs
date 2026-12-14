@@ -31,11 +31,6 @@ impl TerminalUI {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn get_app_state(&self) -> Arc<Mutex<AppState>> {
-        self.app_state.clone()
-    }
-
     pub fn set_redraw_sender(&self, tx: watch::Sender<()>) {
         let redraw_tx = self.redraw_tx.clone();
         let rt = tokio::runtime::Handle::current();
