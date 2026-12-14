@@ -1344,6 +1344,7 @@ impl ToolTestFixture {
             permission_handler: self.permission_handler.as_deref(),
             permissions: Some(&self.permissions),
             extensions: Some(&mut self.services),
+            cancellation: None,
         }
     }
 

@@ -131,6 +131,7 @@ fn test_context() -> ToolContext<'static> {
         permission_handler: None,
         permissions: None,
         extensions: None,
+        cancellation: None,
     }
 }
 

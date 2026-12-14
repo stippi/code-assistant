@@ -158,6 +158,7 @@ async fn sub_agent_tool_retains_structured_failure_output() {
         permission_handler: None,
         permissions: None,
         extensions: Some(&mut services),
+        cancellation: None,
     };
     let mut input = SpawnAgentInput {
         instructions: "inspect".into(),

@@ -1,4 +1,5 @@
 mod dispatch_tests;
+mod stop_tests;
 mod tool_loading_tests;
 mod tool_offer_tests;
 
