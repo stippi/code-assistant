@@ -385,28 +385,17 @@ pub fn apply_suggestion(
     suggestion: &ProviderSuggestion,
     user_fields: &Map<String, Value>,
 ) -> anyhow::Result<()> {
-    let providers_path = llm::provider_config::ConfigurationSystem::providers_config_path();
-    let mut providers: Map<String, Value> = if providers_path.exists() {
-        let content = std::fs::read_to_string(&providers_path)?;
-        serde_json::from_str(&content).unwrap_or_default()
-    } else {
-        Map::new()
-    };
     let mut selection = ModelSelection::load_or_import()?;
     let mut default_model = DefaultModelConfig::load();
     let had_default = default_model.model.is_some();
 
-    suggestion.apply_to(
-        user_fields,
-        &mut providers,
-        &mut selection,
-        &mut default_model,
-    );
-
-    if let Some(parent) = providers_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&providers_path, serde_json::to_string_pretty(&providers)?)?;
+    llm::provider_config::ConfigurationSystem::save_providers_config(None, |raw| {
+        let providers = raw
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("providers.json does not hold an object"))?;
+        suggestion.apply_to(user_fields, providers, &mut selection, &mut default_model);
+        Ok(())
+    })?;
     selection.save()?;
     if !had_default && default_model.model.is_some() {
         default_model.save()?;
