@@ -22,13 +22,17 @@ This is a Rust-based AI coding agent harness with multiple operational modes.
 ```
 Layer 0 (generic):    llm  command_executor  pty_session  fs_explorer  sandbox  web  git  github  terminal  terminal_output  audio
                       process_env       — the login environment every child process starts with
+                      terminal_view     — GPUI element that paints a `terminal` grid
+                      app_update        — self-update manifest, download, swap
 Layer 1 (generic):    tools_core        — tool trait, registry, render, spec, permissions
                       mcp_client        — wraps MCP server tools as registry tools
+                      agent_orchestration — goal/wait domain for `/goal` (types, controller policy, stores)
 Layer 2 (generic):    agent_core        — agent loop, hook traits, dialect trait, AgentUi trait
 Layer 3 (domain):     code_assistant_core — sessions, SessionService, event stream, UiEvent,
                                            tool impls, dialects (xml/caret), plugins, sub-agents
 Layer 4 (frontends):  ui_gpui  ui_terminal  ui_acp  mcp_server
 Layer 5 (binary):     code_assistant    — CLI, config, feature-gated frontend wiring
+Dev tool:             terminal_test_app — standalone GPUI app for trying terminal cards
 ```
 
 ### Key Entry Points
@@ -168,6 +172,26 @@ Layer 5 (binary):     code_assistant    — CLI, config, feature-gated frontend 
   `SessionManager::set_monitor_handle`; `UiEvent::UpdateActiveMonitors`);
   see `docs/background-monitors.md`
 
+### Goals (`/goal`)
+- A user sets a durable goal for a session with `/goal <completion criteria>`
+  (`/goal status | pause | resume | cancel`); there is no model-facing goal
+  tool, a goal reaches the model only as the framed goal-turn message
+- Layer-1 `agent_orchestration`: goal and wait types, the controller policy,
+  the attempt ledger, the `GoalEvaluator` seam (`LlmGoalEvaluator`), JSON
+  stores, and the `/goal` command language (`goal_commands`); shared with pal
+- `code_assistant_core::goal_commands` binds the command to a session
+  (`GoalCommand::parse`, `run_goal_command_now`); GPUI, terminal and ACP
+  frontends run it on `/goal`
+- `code_assistant_core::goals`: `goals.json` / `waits.json` in the data
+  directory; `GoalController` drives each `Running` goal one bounded turn at
+  a time through `SessionService::start_turn_if_idle` and folds the verdict
+  back into the store; the binary's GPUI wiring (`app/gpui.rs`) and the
+  terminal frontend start it with `spawn_goal_controller` (every 30 s) when
+  a client for the configured model can be built; ACP runs `/goal` but
+  starts no controller
+- Continuation lives only while the app is open: no crash recovery or
+  adoption of in-flight claims; see ROADMAP.md
+
 ### Pull Requests
 - Layer-0 `github` crate: HTTP client for api.github.com (token from
   `GH_TOKEN` / `gh auth token`), typed model, every PR read and write;
@@ -287,8 +311,12 @@ Layer 5 (binary):     code_assistant    — CLI, config, feature-gated frontend 
 Two directions across one seam (`code_assistant_core::session`):
 
 1. **UI → core: `SessionService`** (`session/service.rs`) — every frontend
-   command is a typed async method. Internally an actor: a single worker on
-   the backend tokio runtime executes commands in order. `load_session`
+   command is a typed async method. Internally a worker on the backend
+   tokio runtime dispatches commands into lanes: commands that change one
+   session run in that session's lane, others in a global lane, each lane in
+   arrival order; read-only queries run as independent tasks, and stop
+   requests and permission replies take a separate control mailbox so they
+   never wait behind queued work. `load_session`
    returns an owned `SessionSnapshot`; `connect_events()` renders it as the
    canonical event sequence.
 
