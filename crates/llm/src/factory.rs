@@ -215,6 +215,24 @@ pub enum LLMProviderType {
     Vertex,
 }
 
+impl LLMProviderType {
+    /// Whether the client replays a recorded session instead of sending
+    /// requests (`--playback`).
+    fn supports_playback(&self) -> bool {
+        matches!(self, Self::Anthropic | Self::OpenAIResponses)
+    }
+
+    /// Whether the client records its requests and responses (`--record`).
+    /// For AI Core it depends on the deployment's API type, checked when the
+    /// client is created.
+    fn supports_recording(&self) -> bool {
+        matches!(
+            self,
+            Self::Anthropic | Self::OpenAIResponses | Self::Vertex | Self::AiCore
+        )
+    }
+}
+
 /// Configuration for creating an LLM client
 #[derive(Debug, Clone)]
 pub struct LLMClientConfig {
@@ -263,17 +281,6 @@ pub async fn create_llm_client_from_configs(
     fast_playback: bool,
     record_path_override: Option<PathBuf>,
 ) -> Result<Box<dyn LLMProvider>> {
-    // Build optional playback state once
-    let playback_state = if let Some(path) = &playback_path {
-        let state = PlaybackState::from_file(path, fast_playback)?;
-        if state.session_count() == 0 {
-            return Err(anyhow::anyhow!("Recording file contains no sessions"));
-        }
-        Some(state)
-    } else {
-        None
-    };
-
     // Parse provider type
     let provider_type = match provider_config.provider.as_str() {
         "ai-core" => LLMProviderType::AiCore,
@@ -307,6 +314,32 @@ pub async fn create_llm_client_from_configs(
             .and_then(|v| v.as_str())
             .map(PathBuf::from)
     });
+
+    // A client that cannot replay would send real requests, and one that
+    // cannot record would drop the recording without a word.
+    let provider_name = &provider_config.provider;
+    if playback_path.is_some() && !provider_type.supports_playback() {
+        anyhow::bail!(
+            "Provider '{provider_name}' does not support playback of recorded sessions \
+             (supported: anthropic, openai-responses)"
+        );
+    }
+    if record_path.is_some() && !provider_type.supports_recording() {
+        anyhow::bail!(
+            "Provider '{provider_name}' does not support recording sessions \
+             (supported: anthropic, openai-responses, vertex, ai-core except Chat Completions deployments)"
+        );
+    }
+
+    let playback_state = if let Some(path) = &playback_path {
+        let state = PlaybackState::from_file(path, fast_playback)?;
+        if state.session_count() == 0 {
+            return Err(anyhow::anyhow!("Recording file contains no sessions"));
+        }
+        Some(state)
+    } else {
+        None
+    };
 
     // From here on the model's `config` is the complete request overlay the
     // client merges into every request.
@@ -495,6 +528,13 @@ async fn create_ai_core_client(
     })?;
 
     let deployment = parse_aicore_deployment(&model_config.id, deployment_value)?;
+    if record_path.is_some() && deployment.api_type == AiCoreApiType::OpenAI {
+        anyhow::bail!(
+            "AI Core deployments of the OpenAI Chat Completions API do not support recording \
+             sessions (model '{}')",
+            model_config.id
+        );
+    }
 
     let token_manager = TokenManager::new(
         client_id.to_string(),
@@ -525,16 +565,7 @@ async fn create_ai_core_client(
             Ok(Box::new(client))
         }
         AiCoreApiType::OpenAI => {
-            let client = if let Some(path) = record_path {
-                AiCoreOpenAIClient::new_with_recorder(
-                    token_manager,
-                    api_url,
-                    model_config.id.clone(),
-                    path,
-                )
-            } else {
-                AiCoreOpenAIClient::new(token_manager, api_url, model_config.id.clone())
-            };
+            let client = AiCoreOpenAIClient::new(token_manager, api_url, model_config.id.clone());
             let client = apply_custom_config(client, model_config);
             Ok(Box::new(client))
         }
@@ -810,6 +841,133 @@ mod tests {
                 "temperature": 1.0
             })
         );
+    }
+
+    fn provider(provider: &str, config: Value) -> ProviderConfig {
+        ProviderConfig {
+            label: "Test".to_string(),
+            provider: provider.to_string(),
+            config,
+        }
+    }
+
+    /// Create a client for `provider` with the given playback and record
+    /// paths and return the error message, if any.
+    async fn create_error(
+        provider: &ProviderConfig,
+        api: LlmApiClientKind,
+        playback: Option<PathBuf>,
+        record: Option<PathBuf>,
+    ) -> Option<String> {
+        let model = ModelConfig::new("test", "test-model");
+        let capabilities = ModelCapabilities::resolve(api, "test-model", None);
+        create_llm_client_from_configs(
+            &model,
+            provider,
+            &capabilities,
+            None,
+            playback,
+            true,
+            record,
+        )
+        .await
+        .err()
+        .map(|e| format!("{e:#}"))
+    }
+
+    fn recording_file(dir: &tempfile::TempDir) -> PathBuf {
+        let path = dir.path().join("recording.json");
+        std::fs::write(
+            &path,
+            r#"[{"request": {}, "timestamp": "2026-01-01T00:00:00Z", "chunks": []}]"#,
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn playback_with_a_client_that_cannot_replay_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let openai = provider("openai", json!({"api_key": "test"}));
+        let error = create_error(
+            &openai,
+            LlmApiClientKind::OpenAi,
+            Some(recording_file(&dir)),
+            None,
+        )
+        .await
+        .expect("playback must not fall through to real requests");
+        assert!(error.contains("playback"), "{error}");
+        assert!(error.contains("openai"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn recording_with_a_client_that_cannot_record_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let openai = provider("openai", json!({"api_key": "test"}));
+        let error = create_error(
+            &openai,
+            LlmApiClientKind::OpenAi,
+            None,
+            Some(dir.path().join("out.json")),
+        )
+        .await
+        .expect("a requested recording must not be dropped");
+        assert!(error.contains("record"), "{error}");
+        assert!(error.contains("openai"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn recording_with_ai_core_chat_completions_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Unreachable token endpoint: the check must come before any request.
+        let ai_core = provider(
+            "ai-core",
+            json!({
+                "client_id": "id", "client_secret": "secret",
+                "token_url": "http://127.0.0.1:9/token",
+                "api_base_url": "http://127.0.0.1:9/v2",
+                "models": {"test-model": {"deployment": "d1", "api_type": "openai"}}
+            }),
+        );
+        let error = create_error(
+            &ai_core,
+            LlmApiClientKind::OpenAi,
+            None,
+            Some(dir.path().join("out.json")),
+        )
+        .await
+        .expect("a requested recording must not be dropped");
+        assert!(error.contains("record"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn playback_and_recording_work_with_the_clients_that_support_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let anthropic = provider("anthropic", json!({"api_key": "test"}));
+        let responses = provider("openai-responses", json!({"api_key": "test"}));
+        let vertex = provider("vertex", json!({"api_key": "test"}));
+        for (provider, api) in [
+            (&anthropic, LlmApiClientKind::Anthropic),
+            (&responses, LlmApiClientKind::OpenAiResponses),
+        ] {
+            let error = create_error(
+                provider,
+                api,
+                Some(recording_file(&dir)),
+                Some(dir.path().join("out.json")),
+            )
+            .await;
+            assert_eq!(error, None, "{}", provider.provider);
+        }
+        let error = create_error(
+            &vertex,
+            LlmApiClientKind::Vertex,
+            None,
+            Some(dir.path().join("out.json")),
+        )
+        .await;
+        assert_eq!(error, None);
     }
 
     #[test]
