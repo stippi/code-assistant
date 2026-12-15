@@ -975,7 +975,8 @@ impl Gpui {
             }
             UiEvent::RequestNewContextTarget { .. }
             | UiEvent::NewContextTargetResolved { .. }
-            | UiEvent::HandoffPrepared { .. } => cx.refresh(),
+            | UiEvent::HandoffPrepared { .. }
+            | UiEvent::DraftReturned { .. } => cx.refresh(),
             UiEvent::SessionHandedOff { .. } => {}
             UiEvent::UpdateWorktreeData {
                 worktrees,

@@ -387,6 +387,14 @@ pub enum UiEvent {
     /// frontend puts `/new <prompt>` into the session's composer if it is
     /// empty.
     HandoffPrepared { prompt: String },
+    /// A message the session did not act on goes back to its composer: a
+    /// `/new` or `/handoff` that waited for a run that was stopped or
+    /// failed. A frontend puts it in front of whatever the user has typed
+    /// since, so nothing is lost.
+    DraftReturned {
+        text: String,
+        attachments: Vec<DraftAttachment>,
+    },
 
     /// Schedule a debounced save of the per-session UI state file.
     /// Sent after any mutation to the UI state (tool collapse toggle, plan

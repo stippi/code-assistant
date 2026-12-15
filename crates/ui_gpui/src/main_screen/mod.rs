@@ -1287,6 +1287,29 @@ impl MainScreen {
         &self.input_area
     }
 
+    /// Put a message the session gave back (see [`Gpui::return_draft`]) into
+    /// the composer, in front of what the user has typed since.
+    fn offer_returned_draft(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.current_session_id.clone() else {
+            return;
+        };
+        let Some((returned, mut attachments)) = cx
+            .try_global::<Gpui>()
+            .and_then(|gpui| gpui.take_returned_draft(&session_id))
+        else {
+            return;
+        };
+        let (typed, typed_attachments) = self.input_area.read(cx).get_content(cx);
+        let editing = self.input_area.read(cx).editing();
+        let text = crate::app::drafts::join_drafts(&returned, &typed);
+        attachments.extend(typed_attachments);
+        self.input_area.update(cx, |input_area, cx| {
+            input_area.set_content(text.clone(), attachments.clone(), window, cx);
+        });
+        // `set_content` emits no change event, so the draft is saved here.
+        self.save_draft_for_session(&session_id, &text, &attachments, editing, cx);
+    }
+
     /// Put a handoff prepared while the session was idle into the composer,
     /// unless the user has started writing something else.
     fn offer_prepared_handoff(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
@@ -1785,6 +1808,7 @@ impl Render for MainScreen {
             title.set_session(current_session_id.clone(), session_name, cx)
         });
 
+        self.offer_returned_draft(window, cx);
         self.offer_prepared_handoff(window, cx);
 
         // Check for pending edit (message editing)

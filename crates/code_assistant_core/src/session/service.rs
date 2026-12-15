@@ -789,11 +789,12 @@ impl SessionService {
         message: String,
         attachments: Vec<DraftAttachment>,
     ) -> Result<()> {
-        // Not queued: they are only accepted by an idle session.
+        // Not part of the running turn: they wait for it to end.
         if let Some(command) = NewContextCommand::parse(&message) {
             return self
-                .start_new_context(session_id, message, command, attachments, None)
-                .await;
+                .queue_new_context(session_id, message, command, attachments)
+                .await
+                .map(|_| ());
         }
         self.call_session(session_id.clone(), move |ctx| async move {
             send_or_queue_user_message_impl(&ctx, &session_id, &message, &attachments).await
@@ -873,10 +874,11 @@ impl SessionService {
         attachments: Vec<DraftAttachment>,
     ) -> Result<Option<String>> {
         ensure_not_a_transcript(&session_id)?;
-        ensure!(
-            NewContextCommand::parse(&message).is_none(),
-            "/new and /handoff can't be queued; wait for the agent to finish or stop it"
-        );
+        if let Some(command) = NewContextCommand::parse(&message) {
+            return self
+                .queue_new_context(session_id, message, command, attachments)
+                .await;
+        }
         self.call_session(session_id.clone(), move |ctx| async move {
             let content_blocks =
                 user_message_blocks(&ctx, &session_id, &message, &attachments).await?;

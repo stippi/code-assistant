@@ -4,7 +4,7 @@
 //! to.
 
 use super::*;
-use crate::session::new_context::NewContextTarget;
+use crate::session::new_context::{EndedRun, NewContextTarget, WaitingCommand};
 
 impl SessionService {
     /// Start the run for a message that is a [`NewContextCommand`]. When the
@@ -68,6 +68,97 @@ impl SessionService {
             Ok(())
         })
         .await
+    }
+
+    /// `/new` or `/handoff` sent while the agent may be running: it waits
+    /// for the run to end (see [`WaitingCommand`]), then starts, or goes
+    /// back to the composer if the run was stopped or failed. An idle
+    /// session starts it at once. Returns the pending-message summary.
+    pub(super) async fn queue_new_context(
+        &self,
+        session_id: String,
+        message: String,
+        command: NewContextCommand,
+        attachments: Vec<DraftAttachment>,
+    ) -> Result<Option<String>> {
+        let service = self.clone();
+        let (waiting, run_ended) = WaitingCommand::new(message.clone(), attachments.clone());
+        let id = session_id.clone();
+        let summary = self
+            .call_session(session_id.clone(), move |ctx| async move {
+                let session_id = id;
+                let summary = {
+                    let mut manager = ctx.manager.lock().await;
+                    manager.ensure_session_loaded(&session_id)?;
+                    if !manager.queue_command_while_running(&session_id, waiting)? {
+                        return Ok(None);
+                    }
+                    manager.get_pending_message(&session_id)?
+                };
+                ctx.notify_session(
+                    &session_id,
+                    UiEvent::UpdatePendingMessage {
+                        message: summary.clone(),
+                    },
+                );
+                // Spawned here, on the worker's runtime, like the task in
+                // `start_new_context`.
+                tokio::spawn(async move {
+                    // Closed unsettled: taken back, or the session is gone.
+                    if let Ok(ended) = run_ended.await {
+                        service.start_waiting_command(session_id, ended).await;
+                    }
+                });
+                Ok(Some(summary))
+            })
+            .await?;
+        match summary {
+            Some(summary) => Ok(summary),
+            // The run ended before the frontend learned of it.
+            None => {
+                self.start_new_context(session_id, message, command, attachments, None)
+                    .await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The run a [`WaitingCommand`] waited for has ended: start the command,
+    /// or give it back to the composer.
+    async fn start_waiting_command(&self, session_id: String, ended: EndedRun) {
+        let EndedRun {
+            message,
+            attachments,
+            finished,
+        } = ended;
+        if finished && let Some(command) = NewContextCommand::parse(&message) {
+            let started = self
+                .start_new_context(
+                    session_id.clone(),
+                    message.clone(),
+                    command,
+                    attachments.clone(),
+                    None,
+                )
+                .await;
+            let Err(error) = started else {
+                return;
+            };
+            warn!("Failed to start the waiting command in {session_id}: {error:#}");
+            self.events.publish_ui(
+                &session_id,
+                UiEvent::DisplayError {
+                    message: format!("Failed to start {message}: {error:#}"),
+                },
+            );
+        }
+        self.events.publish_ui(
+            &session_id,
+            UiEvent::DraftReturned {
+                text: message,
+                attachments,
+            },
+        );
     }
 
     /// Answer the open target question of `/new` or `/handoff`.
@@ -1045,16 +1136,248 @@ mod tests {
         assert!(path(tmp.path(), &id).is_empty());
     }
 
-    #[tokio::test]
-    async fn commands_are_not_queued() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (service, _) = test_service_with_manager(tmp.path());
-        let id = service.create_session(None, None).await.unwrap();
+    /// A provider whose requests wait until the test lets them through;
+    /// `entered` tells the test a request got there.
+    #[derive(Clone)]
+    struct HeldProvider {
+        inner: MockLLMProvider,
+        gate: Arc<tokio::sync::Mutex<()>>,
+        entered: Arc<tokio::sync::Notify>,
+    }
 
-        let queued = service
-            .queue_user_message(id.clone(), "/handoff".into(), vec![])
+    impl HeldProvider {
+        fn into_factory(self) -> crate::session::service::LlmClientFactory {
+            Arc::new(move |_| Ok(Box::new(self.clone())))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl llm::LLMProvider for HeldProvider {
+        async fn send_message(
+            &mut self,
+            request: llm::LLMRequest,
+            streaming_callback: Option<&llm::StreamingCallback>,
+        ) -> Result<llm::LLMResponse> {
+            self.entered.notify_one();
+            let _open = self.gate.lock().await;
+            self.inner.send_message(request, streaming_callback).await
+        }
+    }
+
+    /// The session's pending-message summaries until a new-context run asks
+    /// for its target, with the request's id.
+    async fn pending_until_target(
+        subscription: &mut Subscription,
+        session_id: &str,
+    ) -> (Vec<Option<String>>, String) {
+        let mut pending = Vec::new();
+        loop {
+            let event = next(subscription, session_id, |event| match event {
+                UiEvent::UpdatePendingMessage { message } => Some(Ok(message)),
+                UiEvent::RequestNewContextTarget { request } => Some(Err(request.request_id)),
+                _ => None,
+            })
             .await;
-        assert!(queued.is_err());
+            match event {
+                Ok(message) => pending.push(message),
+                Err(request_id) => return (pending, request_id),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handoff_sent_during_a_run_starts_when_the_run_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = answering(&["built", "Next: write the tests", "on it"]);
+        let llm = HeldProvider {
+            inner: inner.clone(),
+            gate: Arc::default(),
+            entered: Arc::default(),
+        };
+        let (service, _) = test_service_with_llm(tmp.path(), llm.clone().into_factory());
+        let id = service.create_session(None, None).await.unwrap();
+        let mut subscription = service.subscribe();
+        let held = llm.gate.clone().lock_owned().await;
+        service
+            .send_user_message(id.clone(), "Build X".into(), vec![], None)
+            .await
+            .unwrap();
+        llm.entered.notified().await;
+
+        let pending = service
+            .queue_user_message(id.clone(), "/handoff focus on tests".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(pending.as_deref(), Some("/handoff focus on tests"));
+        // The running turn does not take it in.
+        drop(held);
+        let (shown, request_id) = pending_until_target(&mut subscription, &id).await;
+        assert_eq!(
+            shown,
+            [Some("/handoff focus on tests".to_string()), None],
+            "shown while it waits, cleared when the run ends"
+        );
+        service
+            .respond_new_context_target(id.clone(), request_id, NewContextTarget::SameSession)
+            .await
+            .unwrap();
+        idle(&mut subscription, &id).await;
+
+        let messages = path(tmp.path(), &id);
+        assert_eq!(messages.len(), 5, "{:?}", all_texts(&messages));
+        assert_eq!(texts(&messages[0]), ["Build X"]);
+        assert_eq!(texts(&messages[1]), ["built"]);
+        assert_eq!(texts(&messages[2])[0], "/handoff focus on tests");
+        assert!(messages[3].is_new_context);
+        assert_eq!(texts(&messages[3]), ["Next: write the tests"]);
+        assert_eq!(texts(&messages[4]), ["on it"]);
+        let requests = inner.get_requests();
+        assert_eq!(requests.len(), 3);
+        // The handoff is written from the history including the run's answer.
+        assert_eq!(requests[1].messages.len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_queued_before_a_waiting_handoff_is_answered_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = answering(&["built", "answered", "Next: write the tests", "on it"]);
+        let llm = HeldProvider {
+            inner: inner.clone(),
+            gate: Arc::default(),
+            entered: Arc::default(),
+        };
+        let (service, _) = test_service_with_llm(tmp.path(), llm.clone().into_factory());
+        let id = service.create_session(None, None).await.unwrap();
+        let mut subscription = service.subscribe();
+        let held = llm.gate.clone().lock_owned().await;
+        service
+            .send_user_message(id.clone(), "Build X".into(), vec![], None)
+            .await
+            .unwrap();
+        llm.entered.notified().await;
+        service
+            .queue_user_message(id.clone(), "Also this".into(), vec![])
+            .await
+            .unwrap();
+        service
+            .queue_user_message(id.clone(), "/handoff".into(), vec![])
+            .await
+            .unwrap();
+
+        drop(held);
+        let (shown, request_id) = pending_until_target(&mut subscription, &id).await;
+        // Still shown once the run has taken in the message.
+        assert_eq!(
+            shown,
+            [
+                Some("Also this\n\n/handoff".to_string()),
+                Some("/handoff".to_string()),
+                None
+            ]
+        );
+        service
+            .respond_new_context_target(id.clone(), request_id, NewContextTarget::SameSession)
+            .await
+            .unwrap();
+        idle(&mut subscription, &id).await;
+
+        let messages = path(tmp.path(), &id);
+        let typed: Vec<String> = messages.iter().map(|m| texts(m)[0].clone()).collect();
+        assert_eq!(
+            typed,
+            [
+                "Build X",
+                "built",
+                "Also this",
+                "answered",
+                "/handoff",
+                "Next: write the tests",
+                "on it"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handoff_waiting_for_a_stopped_run_goes_back_to_the_composer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let llm = crate::mocks::PendingLLMProvider::default();
+        let (service, _) = test_service_with_llm(tmp.path(), llm.clone().into_factory());
+        let id = service.create_session(None, None).await.unwrap();
+        let mut subscription = service.subscribe();
+        service
+            .send_user_message(id.clone(), "Build X".into(), vec![], None)
+            .await
+            .unwrap();
+        llm.entered.notified().await;
+        service
+            .queue_user_message(id.clone(), "/handoff".into(), vec![image()])
+            .await
+            .unwrap();
+
+        service.request_stop(id.clone()).await.unwrap();
+        let (text, attachments) = next(&mut subscription, &id, |event| match event {
+            UiEvent::RequestNewContextTarget { .. } => panic!("the handoff started"),
+            UiEvent::DraftReturned { text, attachments } => Some((text, attachments)),
+            _ => None,
+        })
+        .await;
+        assert_eq!(text, "/handoff");
+        assert_eq!(attachments.len(), 1);
+        assert!(!service.is_session_busy(id.clone()).await.unwrap());
+        assert_eq!(service.take_pending_message(id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn one_command_waits_after_the_queued_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, manager) = test_service_with_manager(tmp.path());
+        let id = service.create_session(None, None).await.unwrap();
+        manager
+            .lock()
+            .await
+            .get_session_mut(&id)
+            .unwrap()
+            .set_activity_state(crate::session::instance::SessionActivityState::AgentRunning);
+
+        service
+            .queue_user_message(id.clone(), "Also this".into(), vec![])
+            .await
+            .unwrap();
+        let pending = service
+            .queue_user_message(id.clone(), "/handoff".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(pending.as_deref(), Some("Also this\n\n/handoff"));
+        let second = service
+            .queue_user_message(id.clone(), "/new Other".into(), vec![])
+            .await;
+        assert!(second.is_err(), "only one command waits");
+
+        // Taken back for editing, the command does not start.
+        let taken = service.take_pending_message(id.clone()).await.unwrap();
+        assert_eq!(taken.as_deref(), Some("Also this\n\n/handoff"));
+        assert_eq!(service.take_pending_message(id).await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_queued_in_an_idle_session_starts_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, _) = test_service_with_llm(tmp.path(), answering(&[]).into_factory());
+        let id = service.create_session(None, None).await.unwrap();
+        let mut subscription = service.subscribe();
+
+        let pending = service
+            .queue_user_message(id.clone(), "/new Write the tests".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(pending, None);
+        next(&mut subscription, &id, |event| match event {
+            UiEvent::RequestNewContextTarget { .. } => Some(()),
+            _ => None,
+        })
+        .await;
+        service.request_stop(id.clone()).await.unwrap();
+        idle(&mut subscription, &id).await;
     }
 
     fn image() -> DraftAttachment {

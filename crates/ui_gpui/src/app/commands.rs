@@ -333,7 +333,7 @@ impl Gpui {
         let gpui = self.clone();
         self.dispatch(async move {
             match service
-                .queue_user_message(session_id.clone(), message, attachments)
+                .queue_user_message(session_id.clone(), message.clone(), attachments.clone())
                 .await
             {
                 Ok(pending) => {
@@ -341,7 +341,11 @@ impl Gpui {
                         gpui.push_event(UiEvent::UpdatePendingMessage { message: pending });
                     }
                 }
-                Err(e) => gpui.display_error(format!("Failed to queue message: {e:#}")),
+                Err(e) => {
+                    // The composer was cleared on send: give the message back.
+                    gpui.return_draft(&session_id, message, attachments);
+                    gpui.display_error(format!("Failed to queue message: {e:#}"));
+                }
             }
         });
     }

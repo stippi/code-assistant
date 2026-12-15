@@ -27,8 +27,19 @@ The user can read, edit and send it; no second model request is needed.
   only.
 - Accepting a slash-menu entry inserts `/<command> ` so the argument can be
   typed right after it (like skills).
-- Only accepted while the session is idle; during a run the message is
-  rejected with an error (not queued).
+- Sent during a run, the command waits for the run to end
+  (`SessionService::queue_new_context`, `WaitingCommand`). It cannot join
+  the queued message, which the running agent reads as part of its turn,
+  so it waits in a slot of its own, one command at most. The pending
+  message shows it after any queued text, also once the agent has taken
+  that text in. When the run ends normally, the command starts as if sent
+  to the idle session; a message queued before it is answered first. When
+  the run is stopped or fails, it does not start: `UiEvent::DraftReturned`
+  gives it back to the composer, in front of what the user has typed
+  since. Taking the pending message back for editing takes the command
+  too. An idle preparation running meanwhile offers no prompt.
+- Frontends give any message back to the composer when queueing it fails,
+  since the composer was cleared on send.
 - Attachments sent with the command open the new context together with its
   prompt: in the same session they are part of the boundary node, in a new
   session part of its first message. `/handoff` also keeps them on its
