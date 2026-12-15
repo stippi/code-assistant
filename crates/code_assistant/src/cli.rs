@@ -129,11 +129,13 @@ pub struct Args {
     #[arg(long, default_value = "native")]
     pub tool_syntax: ToolSyntax,
 
-    /// Record API responses to a file (only supported for Anthropic provider currently)
+    /// Record API responses to a file (anthropic, openai-responses, vertex and
+    /// ai-core providers, except ai-core Chat Completions deployments)
     #[arg(long)]
     pub record: Option<PathBuf>,
 
-    /// Play back a recorded session from a file
+    /// Play back a recorded session from a file (anthropic and
+    /// openai-responses providers)
     #[arg(long)]
     pub playback: Option<PathBuf>,
 

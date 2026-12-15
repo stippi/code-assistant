@@ -215,6 +215,19 @@ struct VertexUsageMetadata {
     prompt_tokens_details: Option<serde_json::Value>,
 }
 
+impl VertexUsageMetadata {
+    /// Convert to the provider-independent `Usage`; `promptTokenCount`
+    /// includes `cachedContentTokenCount`.
+    fn to_usage(&self) -> Usage {
+        Usage::with_cache_in_input(
+            self.prompt_token_count,
+            self.candidates_token_count,
+            self.cached_content_token_count.unwrap_or_default(),
+            0,
+        )
+    }
+}
+
 /// The provider's verdict on the prompt. `block_reason` is set when it
 /// refused to answer the prompt at all, for example `SAFETY` or
 /// `PROHIBITED_CONTENT`.
@@ -460,18 +473,10 @@ fn convert_vertex_response(
                     .collect::<Vec<_>>()
             })
             .collect(),
-        usage: if let Some(usage_metadata) = vertex_response.usage_metadata {
-            Usage {
-                input_tokens: usage_metadata.prompt_token_count,
-                output_tokens: usage_metadata.candidates_token_count,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: usage_metadata
-                    .cached_content_token_count
-                    .unwrap_or_default(),
-            }
-        } else {
-            Usage::default()
-        },
+        usage: vertex_response
+            .usage_metadata
+            .map(|usage_metadata| usage_metadata.to_usage())
+            .unwrap_or_default(),
         rate_limit_info: None,
     };
 
@@ -1558,18 +1563,10 @@ impl VertexClient {
 
         Ok(LLMResponse {
             content: state.content_blocks,
-            usage: if let Some(usage_metadata) = state.last_usage {
-                Usage {
-                    input_tokens: usage_metadata.prompt_token_count,
-                    output_tokens: usage_metadata.candidates_token_count,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: usage_metadata
-                        .cached_content_token_count
-                        .unwrap_or_default(),
-                }
-            } else {
-                Usage::default()
-            },
+            usage: state
+                .last_usage
+                .map(|usage_metadata| usage_metadata.to_usage())
+                .unwrap_or_default(),
             rate_limit_info: None,
         })
     }
@@ -2440,6 +2437,41 @@ mod tests {
     fn non_streaming_normal_answer_is_unaffected() -> Result<()> {
         let response = convert(candidate(json!([{"text": "Hello"}]), Some("STOP")))?;
         assert_eq!(text_of(&response), "Hello");
+        Ok(())
+    }
+
+    /// `promptTokenCount` includes `cachedContentTokenCount`; `Usage` counts
+    /// the cached part only once, as cache reads.
+    fn cached_answer() -> serde_json::Value {
+        json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi"}]},
+                "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 5,
+                "cachedContentTokenCount": 80}
+        })
+    }
+
+    fn assert_cached_usage(usage: &Usage) {
+        assert_eq!(
+            usage,
+            &Usage {
+                input_tokens: 20,
+                output_tokens: 5,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 80,
+            }
+        );
+    }
+
+    #[test]
+    fn non_streaming_cached_tokens_are_counted_once() -> Result<()> {
+        assert_cached_usage(&convert(cached_answer())?.usage);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streamed_cached_tokens_are_counted_once() -> Result<()> {
+        assert_cached_usage(&stream_events(&[cached_answer()]).await?.usage);
         Ok(())
     }
 

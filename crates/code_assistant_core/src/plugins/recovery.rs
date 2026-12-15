@@ -140,6 +140,25 @@ mod tests {
     }
 
     #[test]
+    fn failed_openai_responses_are_compacted_or_failed() {
+        // What the Responses clients produce for a `response.failed` event.
+        let too_long = anyhow::Error::from(llm::ApiError::InvalidRequest(
+            "context_length_exceeded: Your input exceeds the context window.".to_string(),
+        ));
+        assert!(matches!(
+            two_retries().classify(&too_long, 0),
+            RecoveryAction::ReduceContext
+        ));
+        let quota = anyhow::Error::from(llm::ApiError::InvalidRequest(
+            "insufficient_quota: You exceeded your quota.".to_string(),
+        ));
+        assert!(matches!(
+            two_retries().classify(&quota, 0),
+            RecoveryAction::Fail
+        ));
+    }
+
+    #[test]
     fn transient_stream_error_retries_with_backoff() {
         let err = anyhow::anyhow!("error reading a body from connection: connection reset");
         match two_retries().classify(&err, 0) {

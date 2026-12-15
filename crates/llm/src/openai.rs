@@ -236,6 +236,19 @@ struct OpenAIUsage {
     prompt_tokens_details: Option<OpenAIPromptTokensDetails>,
 }
 
+impl OpenAIUsage {
+    /// Convert to the provider-independent `Usage`; `prompt_tokens`
+    /// includes the cached tokens.
+    fn to_usage(&self) -> Usage {
+        let cached = self
+            .prompt_tokens_details
+            .as_ref()
+            .map(|details| details.cached_tokens)
+            .unwrap_or(0);
+        Usage::with_cache_in_input(self.prompt_tokens, self.completion_tokens, cached, 0)
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 struct OpenAIFunctionDelta {
     #[serde(default)]
@@ -1117,22 +1130,7 @@ impl OpenAIClient {
 
         Ok(LLMResponse {
             content: content_blocks,
-            usage: usage
-                .map(|u| Usage {
-                    input_tokens: u.prompt_tokens,
-                    output_tokens: u.completion_tokens,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: u
-                        .prompt_tokens_details
-                        .map(|details| details.cached_tokens)
-                        .unwrap_or(0),
-                })
-                .unwrap_or(Usage {
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 0,
-                }),
+            usage: usage.map(|u| u.to_usage()).unwrap_or_default(),
             rate_limit_info: None,
         })
     }
@@ -1181,16 +1179,7 @@ fn convert_response(response: OpenAIResponse) -> Result<LLMResponse> {
 
     Ok(LLMResponse {
         content: blocks,
-        usage: Usage {
-            input_tokens: response.usage.prompt_tokens,
-            output_tokens: response.usage.completion_tokens,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: response
-                .usage
-                .prompt_tokens_details
-                .map(|details| details.cached_tokens)
-                .unwrap_or(0),
-        },
+        usage: response.usage.to_usage(),
         rate_limit_info: None,
     })
 }
@@ -1411,6 +1400,48 @@ mod tests {
         // empty answer as before.
         let response = convert(json!({"role": "assistant", "content": ""}), "length")?;
         assert!(response.content.is_empty());
+        Ok(())
+    }
+
+    /// `prompt_tokens` includes `prompt_tokens_details.cached_tokens`;
+    /// `Usage` counts the cached part only once, as cache reads.
+    fn cached_usage() -> serde_json::Value {
+        json!({"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
+            "prompt_tokens_details": {"cached_tokens": 80}})
+    }
+
+    fn assert_cached_usage(usage: &Usage) {
+        assert_eq!(
+            usage,
+            &Usage {
+                input_tokens: 20,
+                output_tokens: 5,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 80,
+            }
+        );
+    }
+
+    #[test]
+    fn non_streaming_cached_tokens_are_counted_once() -> Result<()> {
+        let body = json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"},
+                "finish_reason": "stop"}],
+            "usage": cached_usage()
+        });
+        assert_cached_usage(&convert_response(serde_json::from_value(body)?)?.usage);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streamed_cached_tokens_are_counted_once() -> Result<()> {
+        let response = stream_events(&[
+            chunk(json!({"role": "assistant", "content": "Hi"}), None),
+            chunk(json!({}), Some("stop")),
+            json!({"object": "chat.completion.chunk", "choices": [], "usage": cached_usage()}),
+        ])
+        .await?;
+        assert_cached_usage(&response.usage);
         Ok(())
     }
 

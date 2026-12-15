@@ -58,6 +58,25 @@ impl Usage {
             cache_read_input_tokens: 0,
         }
     }
+
+    /// Usage from a provider whose input count includes the tokens read from
+    /// and written to the prompt cache (OpenAI, Gemini). `input_tokens`
+    /// counts only uncached input, so every token is counted once.
+    pub fn with_cache_in_input(
+        total_input_tokens: u32,
+        output_tokens: u32,
+        cache_read_input_tokens: u32,
+        cache_creation_input_tokens: u32,
+    ) -> Self {
+        Usage {
+            input_tokens: total_input_tokens.saturating_sub(
+                cache_read_input_tokens.saturating_add(cache_creation_input_tokens),
+            ),
+            output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

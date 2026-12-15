@@ -497,25 +497,20 @@ struct InputTokensDetails {
 }
 
 impl ResponsesUsage {
-    /// Convert to the provider-independent `Usage`.
-    ///
-    /// OpenAI reports `input_tokens` inclusive of cached (and cache-write)
-    /// tokens, while the internal `Usage` follows Anthropic semantics where
-    /// `input_tokens` counts only uncached input.
+    /// Convert to the provider-independent `Usage`; OpenAI reports
+    /// `input_tokens` inclusive of cached (and cache-write) tokens.
     fn to_usage(&self) -> Usage {
         let (cache_read, cache_write) = self
             .input_tokens_details
             .as_ref()
             .map(|d| (d.cached_tokens, d.cache_write_tokens))
             .unwrap_or((0, 0));
-        Usage {
-            input_tokens: self
-                .input_tokens
-                .saturating_sub(cache_read.saturating_add(cache_write)),
-            output_tokens: self.output_tokens,
-            cache_creation_input_tokens: cache_write,
-            cache_read_input_tokens: cache_read,
-        }
+        Usage::with_cache_in_input(
+            self.input_tokens,
+            self.output_tokens,
+            cache_read,
+            cache_write,
+        )
     }
 }
 
@@ -656,6 +651,45 @@ fn stream_error_to_api_error(payload: Option<StreamErrorPayload>) -> anyhow::Err
         rate_limits: Some(ResponsesRateLimitInfo {
             retry_after: Some(STREAM_ERROR_BASE_RETRY_DELAY),
         }),
+    }
+    .into()
+}
+
+/// Convert the `response` object of a `response.failed` event into an error
+/// naming the provider's code and message.
+///
+/// Rate limits and server errors are transient and flow into the client's
+/// retry pipeline. Every other code (`context_length_exceeded`,
+/// `insufficient_quota`, `invalid_prompt`, …) fails the same way again, so it
+/// becomes `ApiError::InvalidRequest`, which is not retried; the agent loop
+/// recognises `context_length_exceeded` in the message and compacts.
+fn failed_response_error(response: Option<&serde_json::Value>) -> anyhow::Error {
+    let error = response.and_then(|r| r.get("error"));
+    let field = |name: &str| {
+        error
+            .and_then(|e| e.get(name))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    };
+    let code = field("code");
+    let message = match field("message") {
+        "" => "the response failed",
+        message => message,
+    };
+    let error_msg = if code.is_empty() {
+        message.to_string()
+    } else {
+        format!("{code}: {message}")
+    };
+
+    let api_error = match code {
+        "rate_limit_exceeded" => ApiError::RateLimit(error_msg),
+        "server_error" => ApiError::ServiceError(error_msg),
+        _ => ApiError::InvalidRequest(error_msg),
+    };
+    ApiErrorContext {
+        error: api_error,
+        rate_limits: Some(ResponsesRateLimitInfo::default()),
     }
     .into()
 }
@@ -1372,6 +1406,10 @@ impl<'a> StreamProcessor<'a> {
                     if self.refusal.is_none() {
                         self.refusal = event.refusal;
                     }
+                }
+                "response.failed" => {
+                    warn!("Response failed: {data}");
+                    return Err(failed_response_error(event.response.as_ref()));
                 }
                 "response.incomplete" => {
                     self.incomplete_reason = IncompleteDetails::reason_in(event.response.as_ref());
@@ -2563,6 +2601,73 @@ mod tests {
         .await
         .expect_err("a filtered response is an error");
         assert!(error.is::<ProviderRefusal>(), "{error:#}");
+    }
+
+    fn failed_event(code: &str, message: &str) -> serde_json::Value {
+        serde_json::json!({"type": "response.failed",
+            "response": {"id": "resp_1", "status": "failed", "output": [],
+                "error": {"code": code, "message": message}}})
+    }
+
+    fn failed_stream_api_error(error: &anyhow::Error) -> &ApiError {
+        &error
+            .downcast_ref::<ApiErrorContext<ResponsesRateLimitInfo>>()
+            .unwrap_or_else(|| panic!("expected a typed API error, got {error:#}"))
+            .error
+    }
+
+    #[tokio::test]
+    async fn test_failed_response_over_context_length_is_a_prompt_too_long_error() {
+        let error = stream_events(&[failed_event(
+            "context_length_exceeded",
+            "Your input exceeds the context window of this model.",
+        )])
+        .await
+        .expect_err("a failed response is an error");
+        // Not retried by the client; the agent loop compacts on this text.
+        assert!(
+            matches!(failed_stream_api_error(&error), ApiError::InvalidRequest(_)),
+            "{error:#}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("context_length_exceeded"), "{message}");
+        assert!(message.contains("exceeds the context window"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_failed_response_names_the_cause() {
+        let error = stream_events(&[failed_event(
+            "insufficient_quota",
+            "You exceeded your quota.",
+        )])
+        .await
+        .expect_err("a failed response is an error");
+        assert!(
+            matches!(failed_stream_api_error(&error), ApiError::InvalidRequest(_)),
+            "{error:#}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("insufficient_quota"), "{message}");
+        assert!(message.contains("You exceeded your quota."), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_failed_response_for_transient_causes_is_retryable() {
+        let error = stream_events(&[failed_event("rate_limit_exceeded", "Slow down.")])
+            .await
+            .expect_err("a failed response is an error");
+        assert!(
+            matches!(failed_stream_api_error(&error), ApiError::RateLimit(_)),
+            "{error:#}"
+        );
+
+        let error = stream_events(&[failed_event("server_error", "boom")])
+            .await
+            .expect_err("a failed response is an error");
+        assert!(
+            matches!(failed_stream_api_error(&error), ApiError::ServiceError(_)),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]

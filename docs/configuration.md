@@ -232,12 +232,18 @@ over HTTP (streamable transport):
 </details>
 
 <details>
-<summary>Session recording &amp; playback (Anthropic)</summary>
+<summary>Session recording &amp; playback</summary>
 
 ```bash
 code-assistant --record session.json --model "Claude Sonnet 4.5" --task "Optimize database queries"
-code-assistant --playback session.json --fast-playback
+code-assistant --playback session.json --fast-playback --model "Claude Sonnet 4.5"
 ```
+
+Recording works with the `anthropic`, `openai-responses` and `vertex`
+providers and with `ai-core` deployments other than the OpenAI Chat
+Completions API; playback only with `anthropic` and `openai-responses`.
+With any other provider creating the client fails with an error, instead of
+sending real requests or dropping the recording.
 
 </details>
 
