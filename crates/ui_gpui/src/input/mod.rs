@@ -436,6 +436,13 @@ impl InputArea {
         !self.text_input.read(cx).value().trim().is_empty() || !self.attachments.is_empty()
     }
 
+    /// Whether the composer's content may be sent now: there is something to
+    /// send, the session takes input, and no other instance runs it. The send
+    /// button and Enter both follow this.
+    fn can_send(&self, cx: &gpui_kit::App) -> bool {
+        self.has_sendable_content(cx) && !self.externally_locked && !self.is_read_only()
+    }
+
     /// Update agent state for button rendering
     pub fn set_agent_state(
         &mut self,
@@ -504,8 +511,9 @@ impl InputArea {
                 return;
             }
 
-            // Don't submit empty messages
-            if !self.has_sendable_content(cx) {
+            // Submit only what the send button would send; otherwise keep
+            // the text as it is
+            if !self.can_send(cx) {
                 // Stop propagation so InputState::enter() doesn't insert a newline
                 cx.stop_propagation();
                 return;
@@ -1032,7 +1040,7 @@ impl InputArea {
     fn on_submit_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let content = self.text_input.read(cx).value().to_string();
 
-        if self.has_sendable_content(cx) && !self.is_read_only() {
+        if self.can_send(cx) {
             // Capture editing before clearing
             let editing = self.editing;
 
@@ -1064,7 +1072,7 @@ impl InputArea {
     ) -> impl IntoElement {
         let text_input_handle = self.text_input.read(cx).focus_handle(cx);
         let is_focused = text_input_handle.is_focused(window);
-        let has_sendable_content = self.has_sendable_content(cx);
+        let send_enabled = self.can_send(cx);
         let read_only = self.is_read_only();
         let cancel_enabled = self.cancel_enabled && !read_only;
         let slash_menu = self.render_slash_menu(cx);
@@ -1284,11 +1292,6 @@ impl InputArea {
                             .gap_2()
                             .children({
                                 let mut buttons = Vec::new();
-
-                                // Send button - enabled when there is text or an attachment
-                                // (e.g. review comments) and not externally locked
-                                let send_enabled =
-                                    has_sendable_content && !self.externally_locked && !read_only;
 
                                 let mut send_button = div()
                                     .id("send-btn")
@@ -1586,6 +1589,24 @@ mod tests {
         enter(&area, cx);
         assert_eq!(*submitted.borrow(), [""]);
         assert!(!sendable(&area, cx), "the composer is cleared");
+    }
+
+    #[gpui_kit::test]
+    fn enter_keeps_the_text_while_another_instance_runs_the_session(cx: &mut TestAppContext) {
+        let (area, cx) = input_area(cx);
+        let submitted = submissions(&area, cx);
+        area.update_in(cx, |area, _, _| area.set_agent_state(false, false, true));
+        type_text(&area, cx, "keep me");
+        assert!(!area.read_with(cx, |area, cx| area.can_send(cx)));
+
+        enter(&area, cx);
+        assert!(submitted.borrow().is_empty(), "nothing is submitted");
+        assert_eq!(text(&area, cx), "keep me");
+
+        area.update_in(cx, |area, _, _| area.set_agent_state(false, false, false));
+        assert!(area.read_with(cx, |area, cx| area.can_send(cx)));
+        enter(&area, cx);
+        assert_eq!(*submitted.borrow(), ["keep me"]);
     }
 
     #[gpui_kit::test]
