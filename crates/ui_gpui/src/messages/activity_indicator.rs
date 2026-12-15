@@ -44,10 +44,12 @@ pub fn render_pending_message(
                     )
                     .into_any_element(),
                     div()
+                        .flex_1()
                         .font_weight(gpui_kit::FontWeight(600.0))
                         .text_color(cx.theme().warning)
                         .child("Pending")
                         .into_any_element(),
+                    render_send_now_button(cx),
                 ]),
         )
         .child(
@@ -66,6 +68,39 @@ pub fn render_pending_message(
     // Wrap the card in a padding container so its border + shadow sit inset
     // from the max-width boundary without overflowing via margin.
     div().w_full().p_3().child(pending_card).into_any_element()
+}
+
+/// "Send now": stop the agent, abandoning a tool that does not stop, and
+/// answer the pending message right away instead of after the run.
+fn render_send_now_button(cx: &mut Context<MessagesView>) -> gpui_kit::AnyElement {
+    div()
+        .id("send-pending-now")
+        .flex_none()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().warning.opacity(0.5))
+        .text_xs()
+        .text_color(cx.theme().warning)
+        .cursor_pointer()
+        .hover(|style| style.bg(cx.theme().warning.opacity(0.12)))
+        .child("Send now")
+        .tooltip(|window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(
+                "Stop the agent and send this message right away",
+            )
+            .build(window, cx)
+        })
+        .on_click(|_event, _window, cx| {
+            cx.stop_propagation();
+            if let Some(gpui) = cx.try_global::<crate::Gpui>().cloned()
+                && let Some(session_id) = gpui.get_current_session_id()
+            {
+                gpui.cmd_send_queued_message_now(session_id);
+            }
+        })
+        .into_any_element()
 }
 
 /// Render the inline activity indicator: a braille spinner, labelled while
