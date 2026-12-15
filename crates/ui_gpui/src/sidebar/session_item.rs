@@ -154,6 +154,19 @@ impl SessionListItem {
         }
     }
 
+    pub(super) fn session_id(&self) -> &str {
+        &self.metadata.id
+    }
+
+    /// The title as the row shows it.
+    pub(super) fn title(&self) -> String {
+        if self.metadata.name.is_empty() {
+            "Unnamed chat".to_string()
+        } else {
+            self.metadata.name.clone()
+        }
+    }
+
     pub(super) fn status(&self) -> SessionStatus {
         SessionStatus::resolve(
             &self.activity_state,
@@ -310,11 +323,7 @@ impl Render for SessionListItem {
         _window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let name = if self.metadata.name.is_empty() {
-            "Unnamed chat".to_string()
-        } else {
-            self.metadata.name.clone()
-        };
+        let name = self.title();
         let status = self.status();
         let settled = self.lifecycle.is_settled();
         let unread = self.is_unread();

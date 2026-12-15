@@ -1,7 +1,8 @@
 //! The session sidebar: two views of the same sessions.
 //!
-//! The inbox holds every session that is not settled, across projects,
-//! newest first. Its order is static — activity does not move rows; what a
+//! The inbox holds every session that is not settled, across projects. A
+//! session enters it at the top; after that only the user moves it, by
+//! dragging (see [`session_order`]). Activity does not move rows; what a
 //! session needs from the user shows as emphasis (see [`SessionListItem`]).
 //! The projects view holds every session, settled or not, in its project's
 //! folder; folders keep a stable order the user rearranges by dragging. The
@@ -12,6 +13,7 @@ mod project_order;
 mod project_picker;
 mod projects_view;
 mod session_item;
+mod session_order;
 
 pub use session_item::{SessionListItem, SessionListItemEvent};
 
@@ -72,6 +74,8 @@ pub struct SessionSidebar {
     items: HashMap<String, Entity<SessionListItem>>,
     /// Unsettled sessions in display order.
     inbox: Vec<Entity<SessionListItem>>,
+    /// Stored inbox order: session ids, as the user arranged them.
+    inbox_order: Vec<String>,
     /// Project folders in display order, "No project" last.
     folders: Vec<ProjectFolder>,
     view: SidebarView,
@@ -114,6 +118,7 @@ impl SessionSidebar {
             lifecycles: HashMap::new(),
             items: HashMap::new(),
             inbox: Vec::new(),
+            inbox_order: settings.inbox_order,
             folders: Vec::new(),
             view: settings.view,
             project_order: settings.project_order,
@@ -221,9 +226,9 @@ impl SessionSidebar {
     /// Recompute the inbox, the project folders and the picker's projects
     /// from the stored sessions and lifecycles. Touches no row entity.
     fn relayout(&mut self, cx: &mut Context<Self>) {
-        // Inbox: static order, newest first; an un-settled session surfaces
-        // at the top.
-        let mut inbox: Vec<(SystemTime, &ChatMetadata)> = self
+        // Inbox: a session enters at the top (an un-settled one too); then
+        // only the user moves it.
+        let inbox: Vec<(String, SystemTime)> = self
             .sessions
             .iter()
             .filter_map(|session| {
@@ -234,13 +239,18 @@ impl SessionSidebar {
                 let anchor = lifecycle
                     .map(|l| l.inbox_anchor(session.created_at))
                     .unwrap_or(session.created_at);
-                Some((anchor, session))
+                Some((session.id.clone(), anchor))
             })
             .collect();
-        inbox.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
-        self.inbox = inbox
-            .into_iter()
-            .map(|(_, session)| self.items[&session.id].clone())
+        // Before the first listing nothing is known; the stored order waits.
+        if self.sessions_loaded && session_order::sync(&mut self.inbox_order, &inbox) {
+            let order = self.inbox_order.clone();
+            crate::update_ui_settings(cx, |settings| settings.sidebar.inbox_order = order);
+        }
+        self.inbox = self
+            .inbox_order
+            .iter()
+            .filter_map(|id| self.items.get(id).cloned())
             .collect();
 
         self.relayout_folders(cx);
@@ -540,7 +550,8 @@ impl SessionSidebar {
             return self
                 .inbox
                 .iter()
-                .map(|item| item.clone().into_any_element())
+                .enumerate()
+                .map(|(index, item)| self.render_inbox_row(index, item, cx))
                 .collect();
         }
         if self.sessions.is_empty() {
@@ -572,6 +583,119 @@ impl SessionSidebar {
                 )
                 .into_any_element(),
         ]
+    }
+}
+
+/// The payload of an inbox session being dragged.
+#[derive(Clone)]
+struct DraggedSession {
+    id: String,
+    title: SharedString,
+    /// Its place in the inbox: whether a drop target lies above or below.
+    index: usize,
+}
+
+/// What follows the pointer while a session is dragged.
+struct DraggedSessionView {
+    title: SharedString,
+}
+
+impl Render for DraggedSessionView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(240.))
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().drag_border)
+            .text_xs()
+            .truncate()
+            .text_color(cx.theme().foreground)
+            .child(self.title.clone())
+    }
+}
+
+/// Thickness of the line marking where a dragged session lands.
+const SESSION_DROP_LINE: Pixels = px(2.);
+
+impl SessionSidebar {
+    /// Move inbox session `dragged` to where `target` is.
+    pub(crate) fn move_inbox_session(
+        &mut self,
+        dragged: &str,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if session_order::move_session(&mut self.inbox_order, dragged, target) {
+            let order = self.inbox_order.clone();
+            crate::update_ui_settings(cx, |settings| settings.sidebar.inbox_order = order);
+            self.relayout(cx);
+        }
+    }
+
+    /// The inbox's sessions, in order.
+    #[cfg(test)]
+    pub(crate) fn inbox_ids(&self, cx: &App) -> Vec<String> {
+        self.inbox
+            .iter()
+            .map(|item| item.read(cx).session_id().to_string())
+            .collect()
+    }
+
+    /// One inbox row, which the user drags to move it. Dragging another
+    /// row over it draws a line where that one will land: above when it
+    /// comes from below, below when it comes from above.
+    fn render_inbox_row(
+        &self,
+        index: usize,
+        item: &Entity<SessionListItem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, title) = {
+            let item = item.read(cx);
+            (item.session_id().to_string(), item.title())
+        };
+        let target = id.clone();
+        div()
+            .id(SharedString::from(format!("inbox-row-{id}")))
+            .debug_selector(move || format!("inbox-row-{index}"))
+            .w_full()
+            // Room for the drop line, kept so it does not shift the list;
+            // the margins take it back, so rows sit as close as before.
+            .border_y(SESSION_DROP_LINE)
+            .border_color(cx.theme().transparent)
+            .my(-SESSION_DROP_LINE)
+            .on_drag(
+                DraggedSession {
+                    id,
+                    title: title.into(),
+                    index,
+                },
+                |dragged, _, _, cx| {
+                    cx.new(|_| DraggedSessionView {
+                        title: dragged.title.clone(),
+                    })
+                },
+            )
+            .drag_over::<DraggedSession>(move |style, dragged, _, cx| {
+                let line = cx.theme().drag_border;
+                match dragged.index.cmp(&index) {
+                    std::cmp::Ordering::Greater => {
+                        style.border_color(line).border_b_0().pb(SESSION_DROP_LINE)
+                    }
+                    std::cmp::Ordering::Less => {
+                        style.border_color(line).border_t_0().pt(SESSION_DROP_LINE)
+                    }
+                    std::cmp::Ordering::Equal => style,
+                }
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedSession, _, cx| {
+                this.move_inbox_session(&dragged.id, &target, cx)
+            }))
+            .child(item.clone())
+            .into_any_element()
     }
 }
 

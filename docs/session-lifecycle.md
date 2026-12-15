@@ -143,9 +143,14 @@ are my sessions for project X" and is where settled sessions are found.
     project · feature/y
 ```
 
-**Inbox.** Every unsettled session, newest first by creation time,
-re-anchored only when a session is un-settled. Activity changes emphasis,
-not position. When nothing is left, a link leads to the projects view.
+**Inbox.** Every unsettled session. A session enters at the top, newest
+first by creation time; one the user un-settles enters at the top again.
+After that only the user moves a session, by dragging its row onto
+another; a line above or below the target shows where it lands. The order
+persists in `ui-settings.json` (`sidebar.inbox_order`,
+`sidebar/session_order.rs`); a session that leaves the inbox leaves the
+stored order. Activity changes emphasis, not position. When nothing is
+left, a link leads to the projects view.
 
 **Projects.** A folder per project, holding all its sessions, settled ones
 receding, most recently updated first; five show before "Show more".
@@ -187,7 +192,7 @@ before the date.
 
 ## Deferred
 
-- Snooze, pinning and manual reordering of sessions.
+- Snooze and pinning of sessions.
 - Per-session opt-out from automatic settlement (un-settle covers the
   common case).
 - Only GitHub pull requests; GitLab and others show the branch alone.
