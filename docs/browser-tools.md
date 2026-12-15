@@ -52,7 +52,18 @@ Together the definitions are about 12.8k characters (~3.3k tokens).
 - **Timeouts.** Each verb is bounded (15 s, navigation 30 s;
   `web::BrowserTimeouts`); chromiumoxide's own timeout does not hold on a
   stuck renderer. A navigation whose `load` never fires is shown as far as it
-  got, with a note.
+  got, with a note. Calls to the browser itself are bounded too: listing
+  tabs and closing a tab within 15 s, opening a tab within 30 s. Waiting
+  for the browser handle counts against the limit, so a stuck call cannot
+  block the calls behind it.
+- **Stuck browsers.** A heartbeat asks every browser for its version every
+  10 s. A browser that misses two in a row, or whose connection is gone
+  (it crashed or exited), counts as unresponsive. When listing the tabs at
+  the start of a call times out, the browser is asked right away instead of
+  waiting for the next heartbeat. The next browser call closes an
+  unresponsive browser and forgets it: a call that opens a browser starts a
+  new one, any other call reports that the browser was closed. Its tabs are
+  gone, but a persistent profile keeps what it saved on disk.
 - **Tabs.** Pages the site opens (`target=_blank`, `window.open`) are adopted
   as tabs without becoming active; Chrome's initial blank tab is ignored.
   Closing the last tab closes the browser.

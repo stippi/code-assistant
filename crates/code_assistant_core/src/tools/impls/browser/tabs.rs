@@ -54,14 +54,16 @@ pub(crate) async fn tabs_context(
     input: &TabsContextInput,
 ) -> BrowserOutput {
     let profile = input.target.profile();
-    let Some(session) = manager.get_by_label(profile) else {
+    let Some(session) = super::live_session(manager, profile).await else {
         return BrowserOutput {
             profile: profile.to_string(),
             text: format!("No browser is open for profile '{profile}'."),
             ..Default::default()
         };
     };
-    let _ = session.sync_tabs().await;
+    if let Err(output) = super::sync_or_discard(manager, profile, &session).await {
+        return output;
+    }
     let lines: Vec<String> = session
         .tabs()
         .await
@@ -352,6 +354,56 @@ mod tests {
                 tab_id: Some(tab_id.into()),
             },
         }
+    }
+
+    /// A browser that died behind the agent's back is replaced on the next
+    /// call instead of being used, and the call that opens one starts fresh.
+    #[tokio::test]
+    async fn a_dead_browser_is_replaced_instead_of_reused() -> Result<()> {
+        let mut fixture = ToolTestFixture::new().with_browser_sessions();
+        let mut context = fixture.context();
+        let mut create = TabsCreateInput {
+            foreground: false,
+            target: Target::default(),
+        };
+        BrowserTabsCreateTool
+            .execute(&mut context, &mut create)
+            .await?;
+        let dead = fixture
+            .browser_sessions()
+            .unwrap()
+            .get_by_label("default")
+            .unwrap();
+        dead.close().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while dead.is_responsive() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+
+        let mut context = fixture.context();
+        let mut list = TabsContextInput {
+            target: Target::default(),
+        };
+        let listed = render(
+            BrowserTabsContextTool
+                .execute(&mut context, &mut list)
+                .await?,
+        );
+        assert!(listed.contains("No browser"), "{listed}");
+
+        let opened = render(
+            BrowserTabsCreateTool
+                .execute(&mut context, &mut create)
+                .await?,
+        );
+        assert_eq!(opened, "Opened tab t1 (active)");
+        let manager = fixture.browser_sessions().unwrap();
+        let fresh = manager.get_by_label("default").unwrap();
+        assert_ne!(fresh.instance(), dead.instance());
+        manager.close_all().await;
+        Ok(())
     }
 
     #[tokio::test]
