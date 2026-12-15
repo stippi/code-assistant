@@ -388,7 +388,6 @@ enum ResponseOutputItem {
         phase: Option<MessagePhase>,
     },
     Reasoning {
-        #[allow(dead_code)]
         id: String,
         #[serde(default)]
         summary: Vec<ReasoningSummary>,

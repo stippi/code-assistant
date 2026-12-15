@@ -15,7 +15,6 @@ pub struct PerplexityAskInput {
 // Output type
 #[derive(Serialize, Deserialize)]
 pub struct PerplexityAskOutput {
-    #[allow(dead_code)]
     pub query: String,
     pub answer: String,
     pub citations: Vec<PerplexityCitation>,

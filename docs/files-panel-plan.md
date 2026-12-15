@@ -94,7 +94,14 @@ Where the code lives: `fs_explorer::browse` and `fs_explorer::watch`;
 line_selection, comment_editor}.rs`, `review_view/comments.rs`,
 `input/comments.rs` and the transcript chip in `blocks/render.rs`.
 
-## Where we are today
+## Starting point (before this plan)
+
+What the code looked like when this plan was written; kept for the
+reasoning below. Since then the right panel has gained the Files and Pull
+request views, the Review tab moved onto the shared
+`right_panel/code_view/` list (`review_view/` is a module folder now), and
+the Files view is the file viewer the last point says is missing.
+
 
 - **Right panel.** `RightPanelView` (`ui_gpui/src/main_screen/right_panel/mod.rs`)
   switches between `Review` and, with `browser-panel`, `Browser`, via

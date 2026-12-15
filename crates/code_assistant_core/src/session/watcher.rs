@@ -115,9 +115,9 @@ impl SessionWatcher {
         })
     }
 
-    /// Start a separate watcher for the config directory (providers.json,
-    /// models.json, tools.json, mcp-servers.json, skills.json) and the skills
-    /// subtree (SKILL.md files).
+    /// Start a separate watcher for the config directory (the files
+    /// [`is_watched_config_change`] lists) and the skills subtree (SKILL.md
+    /// files).
     fn start_config_watcher(
         event_tx: async_channel::Sender<UiEvent>,
         rt: &tokio::runtime::Handle,

@@ -533,7 +533,6 @@ impl SessionInstance {
     /// both part of the prompt, cache-read tokens were replayed from the cache
     /// into the prompt, and the output tokens become part of the prompt on the
     /// next request.
-    #[allow(dead_code)]
     pub fn get_current_context_size(&self) -> u32 {
         // Find the most recent assistant message with usage data
         for message in self.session.get_active_messages().iter().rev() {
@@ -551,7 +550,6 @@ impl SessionInstance {
     }
 
     /// Calculate total usage across the entire session
-    #[allow(dead_code)]
     pub fn calculate_total_usage(&self) -> llm::Usage {
         let mut total = llm::Usage::zero();
 

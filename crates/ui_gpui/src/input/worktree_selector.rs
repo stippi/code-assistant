@@ -19,10 +19,6 @@ pub enum WorktreeSelectorEvent {
     /// User requested creating a new worktree.
     /// The UI should then show a branch picker or dialog.
     CreateNewWorktreeRequested,
-
-    /// User clicked the selector, triggering a refresh of branches/worktrees.
-    #[allow(dead_code)]
-    RefreshRequested,
 }
 
 /// An item in the worktree dropdown.
@@ -168,21 +164,6 @@ impl WorktreeSelector {
     pub fn set_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dropdown_state.update(cx, |state, cx| {
             state.set_selected_value(&WorktreeValue::Local, window, cx);
-        });
-    }
-
-    /// Set the current selection to a specific worktree.
-    #[allow(dead_code)]
-    pub fn set_worktree(
-        &mut self,
-        path: PathBuf,
-        branch: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let value = WorktreeValue::Worktree { path, branch };
-        self.dropdown_state.update(cx, |state, cx| {
-            state.set_selected_value(&value, window, cx);
         });
     }
 

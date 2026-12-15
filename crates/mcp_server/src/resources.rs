@@ -51,15 +51,4 @@ impl ResourceManager {
     pub fn unsubscribe(&mut self, uri: &str) {
         self.subscriptions.remove(uri);
     }
-
-    /// Checks if a resource is subscribed
-    pub fn is_subscribed(&self, uri: &str) -> bool {
-        self.subscriptions.contains(uri)
-    }
-
-    /// Updates the file tree
-    #[allow(dead_code)]
-    pub fn update_file_tree(&mut self, tree: FileTreeEntry) {
-        self.file_tree = Some(tree);
-    }
 }

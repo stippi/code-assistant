@@ -365,6 +365,8 @@ struct VertexPartialArg {
     value: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Function calls and their results carry no id in the Vertex API: results
+/// answer the calls of the preceding model turn by name and in order.
 #[derive(Debug, Serialize, Deserialize)]
 struct VertexFunctionResponse {
     name: String,
@@ -381,21 +383,18 @@ struct VertexFunctionResponsePart {
     inline_data: VertexInlineData,
 }
 
-/// Rate limit information extracted from response headers
+/// Rate limit information from response headers. No Vertex AI rate-limit
+/// headers are parsed yet, so it is always empty and retries use a fixed
+/// delay.
 #[derive(Debug)]
 struct VertexRateLimitInfo {
-    // TODO: Add actual rate limit fields once we know what headers Vertex AI uses
     requests_remaining: Option<u32>,
-    #[allow(dead_code)]
-    requests_reset: Option<Duration>,
 }
 
 impl RateLimitHandler for VertexRateLimitInfo {
     fn from_response(_response: &Response) -> Self {
-        // TODO: Parse actual rate limit headers once we know what Vertex AI provides
         Self {
             requests_remaining: None,
-            requests_reset: None,
         }
     }
 
@@ -1663,64 +1662,6 @@ impl LLMProvider for VertexClient {
         Ok(response)
     }
 }
-
-/*
-Communicating tool call results back to LLM (including parallel function calls):
-Note, there is no ID associated with each function call/result, only the order.
-
-```json
-{
-    "role": "user",
-    "parts": {
-        "text": "What is difference in temperature in New Delhi and San Francisco?"
-    }
-},
-{
-    "role": "model",
-    "parts": [
-        {
-            "functionCall": {
-                "name": "get_current_weather",
-                "args": {
-                    "location": "New Delhi"
-                }
-            }
-        },
-        {
-            "functionCall": {
-                "name": "get_current_weather",
-                "args": {
-                    "location": "San Francisco"
-                }
-            }
-        }
-    ]
-},
-{
-    "role": "user",
-    "parts": [
-        {
-            "functionResponse": {
-                "name": "get_current_weather",
-                "response": {
-                    "temperature": 30.5,
-                    "unit": "C"
-                }
-            }
-        },
-        {
-            "functionResponse": {
-                "name": "get_current_weather",
-                "response": {
-                    "temperature": 20,
-                    "unit": "C"
-                }
-            }
-        }
-    ]
-}
-```
-*/
 
 #[cfg(test)]
 mod tests {

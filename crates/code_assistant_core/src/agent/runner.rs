@@ -439,7 +439,6 @@ impl Agent {
         &self.app_state().plan
     }
 
-    #[allow(dead_code)]
     pub fn init_project_context(&mut self) -> Result<()> {
         {
             let state = self.app_state_mut();
