@@ -103,8 +103,12 @@ line_selection, comment_editor}.rs`, `review_view/comments.rs`,
   header at all.
 - **Review view** (`review_view.rs`) stacks changed files per repo with their
   hunks in a virtualized `list()`. Diff bodies are `DiffRows` elements
-  (`diff/rows.rs`), which support whole-line selection through
-  `RowSelection` (`base_line`, `highlight`, `on_start`/`on_drag`/`on_end`).
+  (`diff/rows.rs`), which support text selection through `RowSelection`
+  (`base_line`, `highlight`, `on_start`/`on_drag`/`on_end`). The element
+  reports a `TextPos` (flat line plus the character under the pointer, or
+  no character over the line numbers) and paints the `Span` it is handed: a
+  drag over the text selects characters, a click or a drag over the line
+  numbers selects whole lines.
   The view keeps one `DiffSelection { file, anchor, head }` and a Copy button.
   Selection indices are flat indices into the file's hunk lines, not file
   line numbers.
@@ -239,6 +243,9 @@ pub enum DraftAttachment {
     let x = y.unwrap();
     ...
 </code>
+<selected>
+y.unwrap()
+</selected>
 this should not unwrap; return the error
 </comment>
 ...
@@ -248,6 +255,9 @@ this should not unwrap; return the error
 - Each comment carries its line range **and** the selected lines
   themselves, so the agent sees the code it is about without a file read and
   can find the place again after line numbers shifted.
+- When the selection took only some words of those lines, `<selected>`
+  holds just those words (`LineComment::quote`), so the agent knows which
+  part the comment is about. A selection of whole lines leaves it out.
 - A fixed tag lets the GPUI transcript recognize the block and render it as
   the collapsed chip instead of raw text (the same block is what the model
   sees, so stored sessions need no extra field).

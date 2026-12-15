@@ -105,14 +105,102 @@ impl HScroll {
     }
 }
 
-/// Makes a [`DiffRows`] participate in whole-line text selection. The element
-/// maps a pointer position to a flat line index (`base_line` plus the line
-/// of the cell under the pointer) and reports it through the callbacks; the
-/// owner keeps the actual selection and hands back the flat lines
-/// (`highlight`) to paint as selected. Selection is line-granular, which
-/// suits grabbing code to paste elsewhere and keeps painting trivial over a
-/// wrapped, virtualized list.
+/// A flat line index, for the "+" over the line numbers.
 pub(crate) type LineCallback = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// A place in the rows' text: a flat line (`base_line` plus the line of the
+/// cell), and the byte offset in that line's text, or `None` for the whole
+/// line (a press on the line numbers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextPos {
+    pub line: usize,
+    pub column: Option<usize>,
+}
+
+impl TextPos {
+    /// The whole line `line`.
+    pub fn line(line: usize) -> Self {
+        Self { line, column: None }
+    }
+}
+
+/// Makes a [`DiffRows`] participate in text selection. The element maps a
+/// pointer position to a [`TextPos`] and reports it through the callbacks;
+/// the owner keeps the actual selection and hands back the [`Span`] to paint
+/// as selected.
+pub(crate) type PosCallback = Rc<dyn Fn(TextPos, &mut Window, &mut App)>;
+
+/// What a selection covers, in flat lines: whole lines, or characters from
+/// a byte offset in the first line to one in the last.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub lines: Range<usize>,
+    /// Where the characters start (in the first line) and end (in the
+    /// last); `None` for whole lines.
+    pub columns: Option<(usize, usize)>,
+}
+
+impl Span {
+    /// The whole lines `lines`.
+    #[cfg(test)]
+    pub fn lines(lines: Range<usize>) -> Self {
+        Self {
+            lines,
+            columns: None,
+        }
+    }
+
+    /// What a selection from `anchor` to `head` (either may come first)
+    /// covers: characters when both ends lie on text and differ, else
+    /// whole lines (a click, or an end on the line numbers).
+    pub fn between(anchor: TextPos, head: TextPos) -> Self {
+        let lines = anchor.line.min(head.line)..anchor.line.max(head.line) + 1;
+        let columns = anchor.column.zip(head.column).and_then(|(a, h)| {
+            let (a, h) = ((anchor.line, a), (head.line, h));
+            let (start, end) = (a.min(h), a.max(h));
+            (start != end).then_some((start.1, end.1))
+        });
+        Self { lines, columns }
+    }
+
+    /// The selected text, given the texts of the span's lines in order.
+    pub fn text<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> String {
+        self.lines
+            .clone()
+            .zip(texts)
+            .map(|(line, text)| self.slice(line, text))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// What of `line` (whose text is `len` bytes long) is selected: `None`
+    /// when nothing, else the bytes and whether the selection goes on past
+    /// the line's end.
+    pub fn on_line(&self, line: usize, len: usize) -> Option<(Range<usize>, bool)> {
+        if !self.lines.contains(&line) {
+            return None;
+        }
+        let last = line + 1 == self.lines.end;
+        let Some((start, end)) = self.columns else {
+            return Some((0..len, true));
+        };
+        let start = if line == self.lines.start {
+            start.min(len)
+        } else {
+            0
+        };
+        let end = if last { end.min(len) } else { len };
+        Some((start..end.max(start), !last))
+    }
+
+    /// `text`'s selected part, for a line `line` of the span.
+    pub fn slice<'a>(&self, line: usize, text: &'a str) -> &'a str {
+        match self.on_line(line, text.len()) {
+            Some((range, _)) => text.get(range).unwrap_or(text),
+            None => "",
+        }
+    }
+}
 
 /// Reports that a selection drag has ended.
 pub(crate) type EndCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -146,8 +234,8 @@ fn plus_bounds(column_left: Pixels, row_top: Pixels, line_height: Pixels) -> Bou
 pub(crate) struct RowSelection {
     /// What a cell's `line` counts from.
     pub base_line: usize,
-    /// Flat lines to paint as selected.
-    pub highlight: Range<usize>,
+    /// What to paint as selected, in flat lines.
+    pub highlight: Span,
     /// Highlight color (usually the theme's selection background).
     pub color: Hsla,
     /// Flat lines carrying a comment, marked by a bar at the left edge.
@@ -160,9 +248,9 @@ pub(crate) struct RowSelection {
     /// Pointer pressed on a row: the flat line under it.
     /// Offers the "+" over the line numbers.
     pub gutter_add: Option<GutterAdd>,
-    pub on_start: LineCallback,
+    pub on_start: PosCallback,
     /// Pointer dragged over a row while the button is held.
-    pub on_drag: LineCallback,
+    pub on_drag: PosCallback,
     /// Button released (anywhere) — ends the drag.
     pub on_end: EndCallback,
 }
@@ -220,7 +308,7 @@ impl DiffRows {
         self
     }
 
-    /// Enable whole-line selection on these rows.
+    /// Enable text selection on these rows.
     pub(crate) fn selectable(mut self, selection: RowSelection) -> Self {
         self.selection = Some(selection);
         self
@@ -468,9 +556,28 @@ fn paint_rows(
             }
             // Selection sits above the add/delete tint but below the glyphs,
             // so the selected text stays readable.
+            let code = Bounds::new(
+                point(frame.left + geometry.gutter_width, y),
+                size((frame.width - geometry.gutter_width).max(px(0.)), height),
+            );
+            let text_origin: Point<Pixels> =
+                point(code.origin.x + geometry.content_left - scroll, y);
             if let Some(sel) = selection {
-                if sel.highlight.contains(&line) {
-                    window.paint_quad(fill(band(frame.width), sel.color));
+                match sel.highlight.on_line(line, row.text.len()) {
+                    Some(_) if sel.highlight.columns.is_none() => {
+                        window.paint_quad(fill(band(frame.width), sel.color));
+                    }
+                    Some((bytes, past_end)) => paint_characters(
+                        cell_layout.lines.first(),
+                        bytes,
+                        past_end,
+                        text_origin,
+                        code,
+                        line_height,
+                        sel.color,
+                        window,
+                    ),
+                    None => {}
                 }
                 if sel.marked.iter().any(|range| range.contains(&line)) {
                     window.paint_quad(fill(band(px(3.)), sel.mark_color));
@@ -486,12 +593,7 @@ fn paint_rows(
                     cx,
                 );
             }
-            let code = Bounds::new(
-                point(frame.left + geometry.gutter_width, y),
-                size((frame.width - geometry.gutter_width).max(px(0.)), height),
-            );
-            let mut origin: Point<Pixels> =
-                point(code.origin.x + geometry.content_left - scroll, y);
+            let mut origin = text_origin;
             window.with_content_mask(Some(ContentMask { bounds: code }), |window| {
                 for line in &cell_layout.lines {
                     _ = line.paint_background(
@@ -509,6 +611,50 @@ fn paint_rows(
         }
         y += height;
     }
+}
+
+/// Paint the selected `bytes` of a row's `line` (its text starting at
+/// `origin`) inside `code`; with `past_end` the selection goes on to the next
+/// line, so it reaches the right edge.
+#[allow(clippy::too_many_arguments)]
+fn paint_characters(
+    line: Option<&WrappedLine>,
+    bytes: Range<usize>,
+    past_end: bool,
+    origin: Point<Pixels>,
+    code: Bounds<Pixels>,
+    line_height: Pixels,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let at = |index: usize| {
+        line.and_then(|line| line.position_for_index(index, line_height))
+            .unwrap_or_default()
+    };
+    let (start, end) = (at(bytes.start), at(bytes.end));
+    let right = code.right();
+    let mut paint = |left: Pixels, right: Pixels, top: Pixels| {
+        if right > left {
+            let bounds = Bounds::new(point(left, origin.y + top), size(right - left, line_height));
+            window.with_content_mask(Some(ContentMask { bounds: code }), |window| {
+                window.paint_quad(fill(bounds, color));
+            });
+        }
+    };
+    let end_x = |x: Pixels| if past_end { right } else { origin.x + x };
+    if start.y == end.y {
+        paint(origin.x + start.x, end_x(end.x), start.y);
+        return;
+    }
+    // Wrapped: the rest of the first visual line, whole lines between, the
+    // start of the last.
+    paint(origin.x + start.x, right, start.y);
+    let mut top = start.y + line_height;
+    while top < end.y {
+        paint(origin.x, right, top);
+        top += line_height;
+    }
+    paint(origin.x, end_x(end.x), end.y);
 }
 
 fn paint_plus(bounds: Bounds<Pixels>, add: &GutterAdd, window: &mut Window) {
@@ -659,7 +805,7 @@ impl Element for DiffRows {
             }
             tops.push(y);
             if let Some(anchor) = &sel.anchor
-                && let Some(last) = sel.highlight.end.checked_sub(1)
+                && let Some(last) = sel.highlight.lines.end.checked_sub(1)
                 && let Some(row) = self.rows.iter().position(|cells| {
                     cells
                         .iter()
@@ -683,17 +829,46 @@ impl Element for DiffRows {
                 sel.on_end.clone(),
             );
             drop(borrow);
-            // The flat line under a pointer position.
+            // The place in the text under a pointer position: its character
+            // over text, the whole line over the line numbers.
             let rows = self.rows.clone();
             let columns = shape.columns;
             let line_tops = tops.clone();
+            // The shaped text, read when the pointer moves.
+            let texts = cell.clone();
+            let geometry = shape.geometry;
+            let scroll = self.scroll.clone();
             let line_at = Rc::new(move |position: Point<Pixels>| {
                 let row = row_at(&line_tops, row_count, position.y);
                 let column = (((position.x - bounds.origin.x) / column_width).floor() as usize)
                     .min(columns - 1);
-                rows.get(row)
-                    .and_then(|cells| line_of(cells, column))
-                    .map(|line| base + line)
+                let cells = rows.get(row)?;
+                let line = base + line_of(cells, column)?;
+                let left = bounds.origin.x + column_width * column as f32;
+                let over_text = cells.get(column).is_some_and(Option::is_some)
+                    && position.x >= left + geometry.gutter_width;
+                if !over_text {
+                    return Some(TextPos::line(line));
+                }
+                let offset = scroll.as_ref().map_or(px(0.), HScroll::offset);
+                let origin = point(
+                    left + geometry.gutter_width + geometry.content_left - offset,
+                    line_tops[row],
+                );
+                let texts = texts.borrow();
+                let text = texts
+                    .as_ref()
+                    .and_then(|layout| layout.rows.get(row))
+                    .and_then(|row| row.cells.get(column)?.as_ref())
+                    .and_then(|cell| cell.lines.first());
+                let index = text.map_or(0, |text| {
+                    text.closest_index_for_position(position - origin, line_height)
+                        .unwrap_or_else(|closest| closest)
+                });
+                Some(TextPos {
+                    line,
+                    column: Some(index),
+                })
             });
 
             // The line number under a pointer position, if it has a row: its
@@ -750,8 +925,8 @@ impl Element for DiffRows {
                     && plus.contains(&e.position)
                 {
                     (add.on_press)(line, window, cx);
-                } else if let Some(line) = line_down(e.position) {
-                    on_start(line, window, cx);
+                } else if let Some(pos) = line_down(e.position) {
+                    on_start(pos, window, cx);
                 }
             });
 
@@ -762,9 +937,9 @@ impl Element for DiffRows {
                 }
                 if e.pressed_button == Some(MouseButton::Left)
                     && bounds.contains(&e.position)
-                    && let Some(line) = line_at(e.position)
+                    && let Some(pos) = line_at(e.position)
                 {
-                    on_drag(line, window, cx);
+                    on_drag(pos, window, cx);
                 }
                 if let Some(add) = move_add.as_ref().filter(|add| add.show) {
                     let under = is_over(e.position, window)
@@ -970,5 +1145,81 @@ mod tests {
             .sum();
         assert!(wrapped > 1);
         assert_eq!(layout.rows[0].height, layout.line_height * wrapped as f32);
+    }
+
+    /// Rows `texts`, selectable; every reported place lands in `seen`.
+    struct Pick {
+        texts: Vec<&'static str>,
+        seen: Rc<RefCell<Vec<TextPos>>>,
+        cell: Rc<RefCell<Option<LayoutCell>>>,
+    }
+
+    impl Render for Pick {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let record = |seen: &Rc<RefCell<Vec<TextPos>>>| -> PosCallback {
+                let seen = seen.clone();
+                Rc::new(move |pos, _, _| seen.borrow_mut().push(pos))
+            };
+            let element = DiffRows::new(rows(&self.texts), GEOMETRY).selectable(RowSelection {
+                base_line: 0,
+                highlight: Span::default(),
+                color: red(),
+                marked: Vec::new(),
+                mark_color: red(),
+                anchor: None,
+                gutter_add: None,
+                on_start: record(&self.seen),
+                on_drag: record(&self.seen),
+                on_end: Rc::new(|_, _| {}),
+            });
+            *self.cell.borrow_mut() = Some(element.layout_cell());
+            div().size_full().child(element)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_over_the_text_reports_characters_and_the_numbers_whole_lines(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton};
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let cell = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view(|_, _| Pick {
+            texts: vec!["let value = 1;", "second"],
+            seen: seen.clone(),
+            cell: cell.clone(),
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        // Where character `index` of row `row` sits, from the rows' own layout.
+        let at = |row: usize, index: usize| {
+            let cell = cell.borrow();
+            let layout = cell.as_ref().unwrap().borrow();
+            let layout = layout.as_ref().expect("measured");
+            let line_height = layout.line_height;
+            let line = &layout.rows[row].cells[0].as_ref().unwrap().lines[0];
+            let x = line.position_for_index(index, line_height).unwrap().x;
+            point(
+                GEOMETRY.gutter_width + GEOMETRY.content_left + x + px(1.),
+                line_height * (row as f32 + 0.5),
+            )
+        };
+        let (from, to) = (at(0, 4), at(1, 3));
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        let gutter = point(px(10.), from.y);
+        cx.simulate_mouse_down(gutter, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(gutter, MouseButton::Left, Modifiers::none());
+
+        let pos = |line, column| TextPos {
+            line,
+            column: Some(column),
+        };
+        assert_eq!(
+            *seen.borrow(),
+            vec![pos(0, 4), pos(1, 3), TextPos::line(0)],
+            "a press and drag over the text, then a press on the numbers"
+        );
     }
 }

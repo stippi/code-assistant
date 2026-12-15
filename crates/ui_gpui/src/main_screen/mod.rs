@@ -4,6 +4,7 @@ mod mcp_login_prompt;
 pub mod project_dialog;
 mod question_prompt;
 pub mod right_panel;
+pub(crate) mod selection_guard;
 pub mod session_title;
 mod status_popover;
 mod update_control;
@@ -144,6 +145,8 @@ pub struct MainScreen {
     /// Drag anchor: pointer x and sidebar width captured at mouse-down.
     resize_start_x: f32,
     resize_start_width: f32,
+    /// Which side of the right panel a text selection drag started on.
+    selection_drag: selection_guard::DragOrigin,
     /// Cached context token limit for the current model (model_name, limit).
     /// Reloaded when the model changes.
     context_limit_cache: Option<(String, u32)>,
@@ -292,6 +295,7 @@ impl MainScreen {
             sidebar_sessions_synced: false,
             resize_start_x: 0.0,
             resize_start_width: 0.0,
+            selection_drag: Default::default(),
             context_limit_cache: None,
             _input_area_subscription: input_area_subscription,
             _right_panel_subscription: right_panel_subscription,
@@ -2014,6 +2018,9 @@ impl Render for MainScreen {
                 window.remove_window();
             })
             .on_action(cx.listener(Self::on_cancel_agent))
+            .capture_action(|_: &gpui_kit::base::input::Copy, window, cx| {
+                selection_guard::copy_tidied(window, cx)
+            })
             .bg(cx.theme().background)
             .track_focus(&self.focus_handle(cx))
             .relative()
@@ -2323,6 +2330,7 @@ impl Render for MainScreen {
                         let content_width = self.right_sidebar_width;
                         let sidebar_width = animated_width(content_width, right_sidebar_scale);
                         let resizing = self.right_sidebar_resizing;
+                        let selection_drag = self.selection_drag.clone();
                         let handle_mouse_down =
                             cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _window, cx| {
                                 this.right_sidebar_resizing = true;
@@ -2366,7 +2374,9 @@ impl Render for MainScreen {
                                                 gpui_kit::MouseButton::Left,
                                                 handle_mouse_down,
                                             ),
-                                    ),
+                                    )
+                                    // Selection drags stay on their side.
+                                    .child(selection_guard::fence(selection_drag, px(6.))),
                             )
                         }
                     }),

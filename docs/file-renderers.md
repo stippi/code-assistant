@@ -33,10 +33,20 @@ switches between them and **Text**, which every text file has. Images
   Cmd/Ctrl-Shift-M comments on the selection too, also one without a pill
   (select all, or a pill dismissed by scrolling). Copy copies the Markdown
   source of a selection across styles and the plain text of one within a
-  style (`SelectionFormat::SourceAcrossStyles`).
+  style (`SelectionFormat::SourceAcrossStyles`). A selection of some cells
+  of a table copies just those cells (`shared/copied_tables.rs`): the text
+  view writes the whole table with the other cells empty, and the copy
+  drops the empty rows and columns. Cmd/Ctrl-C does the same everywhere in
+  the window (`main_screen/selection_guard.rs`).
+- **The selection stays in the panel.** The window has one text selection
+  that runs through all selectable text, so a drag from the chat could go on
+  selecting this file. A layer over the right panel holds back the pointer
+  moves of a selection drag that started on the other side
+  (`selection_guard::fence`).
 - **Comments are line comments.** `TextViewState::selected_source_range`
   maps the selection back to the Markdown source; the comment covers the
-  whole source lines it touches and carries them as its excerpt. It is an
+  whole source lines it touches and carries them as its excerpt, and the
+  selected words themselves as its quote. It is an
   ordinary comment on the file: the text editor marks the same lines, it is
   re-anchored like any other, and the model gets path and line numbers. A
   selection on lines that already have a comment opens that comment.

@@ -11,6 +11,7 @@ use gpui_kit::component::text::{SelectionFormat, TextView, TextViewState};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClipboardItem, Context, Entity, FocusHandle, Pixels, SharedString, Task, px};
 
+use crate::diff::rows::{Span, TextPos};
 use crate::diff::syntax::language_for_path;
 use crate::shared::collapse_animation::CollapseAnimator;
 use crate::tool_cards::diff_prepare::{DiffInput, PreparedDiff, SYNC_DIFF_MAX_BYTES};
@@ -135,21 +136,14 @@ impl MarkdownSync {
     }
 }
 
-/// A whole-line text selection within a diff card's body. `anchor` and `head`
-/// are indices into the card's flattened section lines (the concatenation of
-/// every section's diff lines, in render order), either end may be the
-/// smaller. Copying (Cmd/Ctrl-C or the header button) reads from this.
+/// A text selection within a diff card's body. `anchor` and `head` are
+/// places in the card's flattened section lines (the concatenation of every
+/// section's diff lines, in render order); either end may come first.
+/// Copying (Cmd/Ctrl-C or the header button) reads from this.
 #[derive(Clone, Copy)]
 struct DiffSelection {
-    anchor: usize,
-    head: usize,
-}
-
-impl DiffSelection {
-    /// Inclusive `(low, high)` line range.
-    fn range(&self) -> (usize, usize) {
-        (self.anchor.min(self.head), self.anchor.max(self.head))
-    }
+    anchor: TextPos,
+    head: TextPos,
 }
 
 /// A diff card's [`PreparedDiff`] and what it was computed from.
@@ -194,7 +188,7 @@ pub struct BlockView {
     /// Timer that renders an inline tool block again whose description
     /// changes with time (`ToolBlockRenderer::refresh_after`).
     refresh_task: Option<Task<()>>,
-    /// Current whole-line selection within this block's diff card body, if
+    /// Current text selection within this block's diff card body, if
     /// any. Drag-selecting rows sets it; the header's Copy button and
     /// Cmd/Ctrl-C read from it. Only meaningful for file-editing tool blocks.
     diff_selection: Option<DiffSelection>,
@@ -317,10 +311,10 @@ impl BlockView {
         self.focus_handle.clone()
     }
 
-    /// The current inclusive flat-line selection range in this block's diff
-    /// card, if any.
-    pub(crate) fn diff_selection_range(&self) -> Option<(usize, usize)> {
-        self.diff_selection.map(|s| s.range())
+    /// What is selected in this block's diff card, in flat lines, if
+    /// anything.
+    pub(crate) fn diff_selection_span(&self) -> Option<Span> {
+        self.diff_selection.map(|s| Span::between(s.anchor, s.head))
     }
 
     /// Mutable access to the block. `render` has dropped its handle by the
@@ -478,30 +472,30 @@ impl BlockView {
     }
 
     // ------------------------------------------------------------------
-    // Diff-card whole-line selection
+    // Diff-card text selection
     // ------------------------------------------------------------------
 
-    /// Begin a new selection at flat line `line`, replacing any previous one
-    /// and marking a drag as in progress.
-    pub(crate) fn begin_diff_selection(&mut self, line: usize, cx: &mut Context<Self>) {
+    /// Begin a new selection at `pos`, replacing any previous one and
+    /// marking a drag as in progress.
+    pub(crate) fn begin_diff_selection(&mut self, pos: TextPos, cx: &mut Context<Self>) {
         self.diff_selection = Some(DiffSelection {
-            anchor: line,
-            head: line,
+            anchor: pos,
+            head: pos,
         });
         self.diff_dragging = true;
         cx.notify();
     }
 
-    /// Extend the in-progress selection to flat line `line`, but only while a
-    /// drag is active.
-    pub(crate) fn extend_diff_selection(&mut self, line: usize, cx: &mut Context<Self>) {
+    /// Extend the in-progress selection to `pos`, but only while a drag is
+    /// active.
+    pub(crate) fn extend_diff_selection(&mut self, pos: TextPos, cx: &mut Context<Self>) {
         if !self.diff_dragging {
             return;
         }
         if let Some(sel) = &mut self.diff_selection
-            && sel.head != line
+            && sel.head != pos
         {
-            sel.head = line;
+            sel.head = pos;
             cx.notify();
         }
     }
@@ -523,23 +517,14 @@ impl BlockView {
         )
     }
 
-    /// The selected lines joined by newlines, or `None` when there is nothing
-    /// to copy (no selection, or the diff is no longer prepared).
+    /// The selected text (whole lines joined by newlines, or the selected
+    /// characters), or `None` when there is nothing to copy (no selection,
+    /// or the diff is no longer prepared).
     fn diff_selected_text(&self) -> Option<String> {
-        let sel = self.diff_selection.as_ref()?;
+        let span = self.diff_selection_span()?;
         let lines = self.diff_lines_flat()?;
-        if lines.is_empty() {
-            return None;
-        }
-        let (lo, hi) = sel.range();
-        let hi = hi.min(lines.len() - 1);
-        (lo <= hi).then(|| {
-            lines[lo..=hi]
-                .iter()
-                .map(|s| s.as_ref())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+        let texts = lines.get(span.lines.start..span.lines.end.min(lines.len()))?;
+        (!texts.is_empty()).then(|| span.text(texts.iter().map(|s| s.as_ref())))
     }
 
     /// Copy the selected diff lines to the clipboard, joined by newlines.
@@ -1220,24 +1205,36 @@ mod tests {
             assert!(view.diff_selected_text().is_none());
 
             // Drag-select both rows: the deletion and the insertion.
-            view.begin_diff_selection(0, cx);
-            view.extend_diff_selection(1, cx);
+            view.begin_diff_selection(TextPos::line(0), cx);
+            view.extend_diff_selection(TextPos::line(1), cx);
             assert_eq!(
                 view.diff_selected_text().as_deref(),
                 Some("fn a() {}\nfn b() {}")
             );
 
             // A reversed drag selects the same lines.
-            view.begin_diff_selection(1, cx);
-            view.extend_diff_selection(0, cx);
+            view.begin_diff_selection(TextPos::line(1), cx);
+            view.extend_diff_selection(TextPos::line(0), cx);
             assert_eq!(
                 view.diff_selected_text().as_deref(),
                 Some("fn a() {}\nfn b() {}")
             );
 
+            // A drag over the text takes characters only.
+            let at = |line, column| TextPos {
+                line,
+                column: Some(column),
+            };
+            view.begin_diff_selection(at(0, 3), cx);
+            view.extend_diff_selection(at(1, 4), cx);
+            assert_eq!(view.diff_selected_text().as_deref(), Some("a() {}\nfn b"));
+            view.end_diff_selection();
+            view.begin_diff_selection(TextPos::line(1), cx);
+            view.extend_diff_selection(TextPos::line(0), cx);
+
             // Extending only takes effect while a drag is active.
             view.end_diff_selection();
-            view.extend_diff_selection(0, cx);
+            view.extend_diff_selection(TextPos::line(0), cx);
             assert_eq!(
                 view.diff_selected_text().as_deref(),
                 Some("fn a() {}\nfn b() {}")

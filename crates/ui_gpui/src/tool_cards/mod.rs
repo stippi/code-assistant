@@ -79,7 +79,7 @@ pub struct CardRenderContext {
     pub diff_focus_handle: gpui_kit::FocusHandle,
     /// Current inclusive flat-line selection range in this card's diff, if
     /// any. The rows paint it as selected and the header shows a Copy button.
-    pub diff_selection: Option<(usize, usize)>,
+    pub(crate) diff_selection: Option<crate::diff::rows::Span>,
 }
 
 // ---------------------------------------------------------------------------

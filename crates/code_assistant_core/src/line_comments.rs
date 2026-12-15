@@ -4,7 +4,8 @@
 //! The composer collects them as one [`DraftAttachment::LineComments`]
 //! (crate::persistence::DraftAttachment). On send they become a single text
 //! block wrapped in `<line-comments>`, carrying each comment's file, line
-//! range, the selected lines themselves and the comment. The excerpt lets the
+//! range, the selected lines themselves, the words selected in them (when
+//! only some were) and the comment. The excerpt lets the
 //! model see the code without reading the file and find the place again once
 //! line numbers have shifted. [`parse`] reads such a block back, so a
 //! frontend can render it compactly in the transcript.
@@ -18,6 +19,8 @@ pub const MAX_EXCERPT_LINES: usize = 40;
 
 const OPEN_TAG: &str = "<line-comments>";
 const CLOSE_TAG: &str = "</line-comments>";
+const SELECTED_OPEN: &str = "<selected>\n";
+const SELECTED_CLOSE: &str = "\n</selected>";
 
 /// One comment on lines `start_line..=end_line` (1-based) of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +50,10 @@ pub struct LineComment {
     pub on_file: bool,
     /// The selected lines as shown when the comment was made.
     pub excerpt: String,
+    /// The words selected in those lines, when the selection took only part
+    /// of them; empty when it took the whole lines.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quote: String,
     pub text: String,
 }
 
@@ -91,8 +98,21 @@ impl LineComment {
             on_message: false,
             on_file: false,
             excerpt: excerpt.into(),
+            quote: String::new(),
             text: String::new(),
         }
+    }
+
+    /// The same comment on `quote`, the words selected in its lines
+    /// (nothing when it equals the lines themselves).
+    pub fn with_quote(mut self, quote: impl Into<String>) -> Self {
+        let quote = quote.into();
+        self.quote = if quote.trim() == self.excerpt.trim() {
+            String::new()
+        } else {
+            quote
+        };
+        self
     }
 
     /// Whether this comment's lines meet `start..=end`.
@@ -112,6 +132,7 @@ impl LineComment {
             on_message: true,
             on_file: false,
             excerpt: quote.into(),
+            quote: String::new(),
             text: String::new(),
         }
     }
@@ -128,6 +149,7 @@ impl LineComment {
             on_message: false,
             on_file: true,
             excerpt: String::new(),
+            quote: String::new(),
             text: String::new(),
         }
     }
@@ -178,8 +200,13 @@ pub fn render(comments: &[LineComment]) -> String {
             continue;
         }
         let side = if c.old_side { " side=\"old\"" } else { "" };
+        let quote = if c.quote.trim().is_empty() {
+            String::new()
+        } else {
+            format!("<selected>\n{}\n</selected>\n", cap_excerpt(&c.quote))
+        };
         out.push_str(&format!(
-            "<comment path=\"{}\" lines=\"{}\"{side}>\n<code>\n{}\n</code>\n{}\n</comment>\n",
+            "<comment path=\"{}\" lines=\"{}\"{side}>\n<code>\n{}\n</code>\n{quote}{}\n</comment>\n",
             c.file.display(),
             c.lines_label(),
             cap_excerpt(&c.excerpt),
@@ -239,6 +266,8 @@ pub struct ParsedComment {
     pub lines: String,
     /// The commented lines, or the quoted passage of a message.
     pub code: String,
+    /// The words selected in the lines, when only some were.
+    pub quote: String,
     pub text: String,
     pub on_message: bool,
     /// On the whole file: `lines` and `code` are empty.
@@ -267,6 +296,7 @@ pub fn parse(block: &str) -> Option<Vec<ParsedComment>> {
                 path: attribute(head, "path")?,
                 lines: String::new(),
                 code: String::new(),
+                quote: String::new(),
                 text: inner.trim().to_owned(),
                 on_message: false,
                 on_file: true,
@@ -278,6 +308,15 @@ pub fn parse(block: &str) -> Option<Vec<ParsedComment>> {
         let (open, close) = (format!("<{tag}>\n"), format!("\n</{tag}>"));
         let code_start = inner.find(&open)? + open.len();
         let code_end = inner.find(&close)?;
+        let after_code = &inner[code_end + close.len()..];
+        let (quote, text) = match after_code
+            .trim_start()
+            .strip_prefix(SELECTED_OPEN)
+            .and_then(|rest| rest.split_once(SELECTED_CLOSE))
+        {
+            Some((quote, text)) if !on_message => (quote.to_owned(), text),
+            _ => (String::new(), after_code),
+        };
         comments.push(ParsedComment {
             path: if on_message {
                 String::new()
@@ -290,7 +329,8 @@ pub fn parse(block: &str) -> Option<Vec<ParsedComment>> {
                 attribute(head, "lines")?
             },
             code: inner[code_start..code_end].to_owned(),
-            text: inner[code_end + close.len()..].trim().to_owned(),
+            quote,
+            text: text.trim().to_owned(),
             on_message,
             on_file: false,
         });
@@ -319,8 +359,27 @@ mod tests {
             on_message: false,
             on_file: false,
             excerpt: excerpt.to_owned(),
+            quote: String::new(),
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn selected_words_are_sent_and_parsed_back() {
+        let c = comment("a.rs", (3, 4), "let total = a + b;\nreturn total;", "why?")
+            .with_quote("a + b");
+        let block = render(&[c]);
+        assert!(block.contains(
+            "<code>\nlet total = a + b;\nreturn total;\n</code>\n<selected>\na + b\n</selected>\nwhy?\n</comment>"
+        ));
+        let parsed = parse(&block).unwrap();
+        assert_eq!(parsed[0].quote, "a + b");
+        assert_eq!(parsed[0].text, "why?");
+
+        // Selecting the whole lines quotes nothing extra.
+        let whole = comment("a.rs", (1, 1), "x", "y").with_quote("x");
+        assert!(whole.quote.is_empty());
+        assert!(!render(&[whole]).contains("<selected>"));
     }
 
     #[test]
