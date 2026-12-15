@@ -377,9 +377,20 @@ impl ConfigurationSystem {
         Ok(capabilities)
     }
 
-    /// The context window of an offered model, if known.
+    /// The context the agent works with for an offered model; compaction
+    /// starts at a share of it. A limit the user set wins (0 turns
+    /// compaction off). Otherwise it is the model's context window, capped
+    /// at the model's [`crate::capabilities::context_budget`], or the
+    /// budget alone when the window is unknown.
     pub fn context_limit(&self, model_ref: &str) -> Option<u32> {
-        self.model_capabilities(model_ref).ok()?.context_window
+        let (model, _) = self.get_model_with_provider(model_ref).ok()?;
+        if let Some(limit) = model.context_token_limit {
+            return Some(limit);
+        }
+        let budget =
+            crate::capabilities::context_budget(model.behaves_like.as_deref().unwrap_or(&model.id));
+        let window = self.model_capabilities(model_ref).ok()?.context_window;
+        Some(window.map_or(budget, |window| window.min(budget)))
     }
 
     /// Resolve the API/client family used by a configured model.
@@ -779,6 +790,8 @@ mod tests {
         let providers = [
             ("anthropic".to_string(), provider("anthropic", "Anthropic")),
             ("hai".to_string(), provider("anthropic", "HAI Proxy")),
+            ("openai".to_string(), provider("openai-responses", "OpenAI")),
+            ("local".to_string(), provider("ollama", "Local")),
         ]
         .into_iter()
         .collect();
@@ -848,6 +861,58 @@ mod tests {
         );
         // Minimal is not an Opus level: the closest one becomes the default.
         assert_eq!(capabilities.reasoning.unwrap().default, Effort::Low);
+    }
+
+    #[test]
+    fn the_context_limit_caps_large_windows_at_the_model_budget() {
+        let config = config(vec![
+            ModelConfig::new("anthropic", "claude-opus-5"),
+            ModelConfig::new("anthropic", "claude-fable-5"),
+            ModelConfig::new("anthropic", "claude-sonnet-5"),
+            ModelConfig {
+                behaves_like: Some("claude-opus-5".into()),
+                ..ModelConfig::new("anthropic", "proxied-opus")
+            },
+            ModelConfig::new("openai", "gpt-5.6-luna"),
+            ModelConfig::new("openai", "gpt-oss-120b"),
+        ]);
+        let limit = |key: &str| config.context_limit(key);
+        // Windows of a million tokens are capped at the budget.
+        assert_eq!(limit("anthropic/claude-opus-5"), Some(300_000));
+        assert_eq!(limit("anthropic/claude-fable-5"), Some(300_000));
+        assert_eq!(limit("anthropic/claude-sonnet-5"), Some(200_000));
+        assert_eq!(limit("anthropic/proxied-opus"), Some(300_000));
+        assert_eq!(limit("openai/gpt-5.6-luna"), Some(272_000));
+        // A smaller window is used as it is.
+        assert_eq!(limit("openai/gpt-oss-120b"), Some(131_072));
+    }
+
+    #[test]
+    fn a_model_without_a_known_window_gets_the_default_budget() {
+        let config = config(vec![ModelConfig::new("local", "some-local-model")]);
+        assert_eq!(
+            config.context_limit("local/some-local-model"),
+            Some(crate::capabilities::DEFAULT_CONTEXT_BUDGET)
+        );
+    }
+
+    #[test]
+    fn a_context_limit_the_user_set_wins_over_the_budget() {
+        let config = config(vec![
+            ModelConfig {
+                context_token_limit: Some(800_000),
+                ..ModelConfig::new("anthropic", "claude-opus-5")
+            },
+            ModelConfig {
+                context_token_limit: Some(0),
+                ..ModelConfig::new("anthropic", "claude-sonnet-5")
+            },
+        ]);
+        assert_eq!(
+            config.context_limit("anthropic/claude-opus-5"),
+            Some(800_000)
+        );
+        assert_eq!(config.context_limit("anthropic/claude-sonnet-5"), Some(0));
     }
 
     #[test]
