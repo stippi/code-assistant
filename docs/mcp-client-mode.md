@@ -24,14 +24,17 @@ plumbing.
 - `tools_core::ToolRegistry` is composed by the embedder (see pal's
   `runtime::tool_registry` or code-assistant's `register_default_tools`).
   MCP client mode is one more `register_*` call:
-  `register_mcp_tools(&mut registry, &config).await` — connect, list tools,
-  wrap, register.
+  `mcp_client::register_mcp_tools(&mut registry, &config, extra_tags)` —
+  connect, list tools, wrap, register. code-assistant uses the pooled
+  variant (`register_mcp_tools_pooled`, see the implementation notes).
 - Each wrapped tool carries `ToolSpec::capabilities` like any native tool.
   This is the integration point for both constraints below: capability tags
   are how tools enter scopes, and how the permission layer classifies them.
-- Server connections live behind the wrapper (one client per server,
-  reconnect on failure); a dead server degrades to tool errors, never a
-  crashed agent.
+- Server connections live behind the wrapper (one client per server); a
+  dead server degrades to tool errors, never a crashed agent. An HTTP
+  server's session is reopened when a call fails at the transport; a stdio
+  server whose process exited stays failed until it is restarted (*Tools*
+  menu, `SessionService::restart_mcp_server`).
 
 ## Constraint 1: scoping — don't offer everything every turn
 
@@ -43,7 +46,7 @@ registration would flood every turn's tool list.
   registered at all. Default for a newly added server is *nothing* —
   the embedder opts tools in explicitly.
   ```json
-  { "servers": { "jira": { "command": "...", "tools": ["search_issues", "get_issue"] } } }
+  { "servers": { "jira": { "command": "...", "enabled_tools": ["search_issues", "get_issue"] } } }
   ```
 - **Scope grouping via capability tags.** Each server (or tool group in the
   config) maps to a `scope:mcp-<server>` tag; `ToolScope::Custom` already
@@ -82,8 +85,10 @@ registered, there must be a permission layer the embedder can trust:
 
 - No MCP *server* changes (code-assistant already has an MCP server mode;
   this is the client direction).
-- No dynamic tool discovery mid-session in round 1 — the tool set is fixed
-  at session start (prompt caches and local models both prefer that).
+- No dynamic tool discovery during an agent run — a run keeps the tool set
+  it started with (prompt caches and local models both prefer that). The
+  registry is rebuilt from the configuration at the start of each run, see
+  the implementation notes.
 - No attempt to normalize MCP tool schemas beyond what the dialects already
   need; a tool whose schema doesn't survive the dialect conversion is
   skipped with a warning, not massaged.
@@ -145,14 +150,19 @@ shows and preserves.
   code-assistant is interactive, the settings UI makes per-tool disabling
   cheap) and `disabled_tools` denylist (denylist wins).
 - **Capability tags**: every MCP tool carries `mcp`, `scope:mcp-<server>`,
-  and the embedder's tags (code-assistant: `scope:agent`,
-  `scope:agent-diff`). `ToolSpec` was widened to owned-capable fields
+  and the embedder's tags (code-assistant: `MCP_TOOL_CAPABILITIES` in
+  `tools/mcp.rs` — the four scopes `scope:agent`, `scope:agent-diff`,
+  `scope:subagent-default`, `scope:subagent-default-diff`, plus
+  `deferrable`, so their definitions load on demand). `ToolSpec` was widened to owned-capable fields
   (`Cow`) for runtime-discovered tools.
 - **code-assistant binding** (`code_assistant_core::tools::mcp`):
   `<config_dir>/mcp-servers.json` with `${ENV_VAR}` substitution in `env`
-  values; `tools::default_registry_with_mcp()` builds the registry. The
-  wiring layers install `tools::ConfigToolRegistry` as the session
-  manager's `ToolRegistryProvider`, which rebuilds registries (cached per
+  values. The wiring layers install `tools::ConfigToolRegistry` as the
+  session manager's `ToolRegistryProvider`; it builds registries with
+  `tools::registry_with_mcp_statuses(local_mcp_dir, pool, interactive)`
+  (`tools::mcp::register_configured_mcp_tools_in` →
+  `mcp_client::register_mcp_tools_pooled`, connections shared through a
+  pool) and rebuilds them (cached per
   project behind a fingerprint) at the start of every agent run — so config
   changes apply on the next run, not only on restart. A running agent keeps
   the registry it started with. Projects can additionally ship servers in a
@@ -326,7 +336,12 @@ a registry while its configuration is unchanged and something still holds
 it. The prompt may therefore name resources that are gone or miss new
 ones; `list_files` always asks the server, and `read_files` reads any URI.
 
-Still open from this note: additive scope selection (step 1),
-read-only/outward classification and the outward-confirmation
-`ToolInterceptor` (step 3). Until step 3 lands, outward-facing MCP tools
-run without a confirmation gate — configure conservative allowlists.
+Still open from this note: additive scope selection (step 1) and a
+read-only/outward classification of MCP tools in the server config. The
+confirmation gate of step 3 exists in a different shape: the per-session
+permission tiers (see [permission-tiers.md](permission-tiers.md)) decide
+in the agent loop when a call needs approval. code-assistant tags no MCP
+tool `read_only`, so `write-tools`, `all-tools` and `auto` treat every MCP
+call as a write; `outward-tools` asks for tools tagged `outward`, a tag
+embedders add per server through the extra-capabilities hook. Under the
+default tier, `bypass-all`, MCP tools run without asking.

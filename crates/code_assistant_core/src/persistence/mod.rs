@@ -761,7 +761,6 @@ impl ChatSession {
     }
 
     /// Check if the session has any branches.
-    #[allow(dead_code)] // Used by tests
     pub fn has_branches(&self) -> bool {
         // A session has branches if any node has more than one child
         let mut child_counts: HashMap<Option<NodeId>, usize> = HashMap::new();
@@ -1218,7 +1217,6 @@ impl FileSessionPersistence {
         Ok(metadata_list)
     }
 
-    #[allow(dead_code)]
     pub fn get_chat_session_metadata(&self, session_id: &str) -> Result<Option<ChatMetadata>> {
         let metadata_path = self.metadata_file_path()?;
         if !metadata_path.exists() {
@@ -1444,8 +1442,9 @@ fn calculate_session_usage(session: &ChatSession) -> (llm::Usage, llm::Usage, Op
             total_usage.cache_creation_input_tokens += usage.cache_creation_input_tokens;
             total_usage.cache_read_input_tokens += usage.cache_read_input_tokens;
 
-            // For assistant messages, update last usage (most recent wins)
-            if matches!(message.role, llm::MessageRole::Assistant) {
+            // The most recent assistant message that reports usage wins; an
+            // answer whose stream was cut short has none.
+            if matches!(message.role, llm::MessageRole::Assistant) && usage.context_tokens() > 0 {
                 last_usage = usage.clone();
             }
         }

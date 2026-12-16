@@ -1,8 +1,9 @@
-//! Recovery policy: classifies failed LLM requests by provider error text.
+//! Recovery policy: classifies failed LLM requests by the markers the LLM
+//! clients attach and by provider error text.
 
 use agent_core::hooks::{RecoveryAction, RecoveryPolicy};
 use agent_core::types::EmptyResponse;
-use llm::retry::RetriesExhausted;
+use llm::retry::{FailedAfterOutput, RetriesExhausted};
 use llm::{ProviderRefusal, RetryPolicy};
 use std::time::Duration;
 
@@ -42,7 +43,11 @@ impl RecoveryPolicy for DefaultRecovery {
         if error.is::<RetriesExhausted>() {
             return RecoveryAction::Fail;
         }
-        let retryable = error.is::<EmptyResponse>() || is_retryable_streaming_error(error);
+        // The client left a transient failure to us because part of the
+        // answer was already shown; the loop discards it and sends again.
+        let retryable = error.is::<EmptyResponse>()
+            || error.is::<FailedAfterOutput>()
+            || is_retryable_streaming_error(error);
         if retryable && self.policy.allows_retry(completed_retries) {
             return RecoveryAction::RetryStream {
                 delay: self.policy.backoff(RETRY_BASE_DELAY, completed_retries),
@@ -149,6 +154,17 @@ mod tests {
             two_retries().classify(&too_long, 0),
             RecoveryAction::ReduceContext
         ));
+        // An in-stream `error` event (and a WebSocket error frame) names
+        // its type as well.
+        let too_long = anyhow::Error::from(llm::ApiError::InvalidRequest(
+            "invalid_request_error (context_length_exceeded): Your input exceeds the context \
+             window."
+                .to_string(),
+        ));
+        assert!(matches!(
+            two_retries().classify(&too_long, 0),
+            RecoveryAction::ReduceContext
+        ));
         let quota = anyhow::Error::from(llm::ApiError::InvalidRequest(
             "insufficient_quota: You exceeded your quota.".to_string(),
         ));
@@ -245,6 +261,75 @@ mod tests {
             two_retries().classify(&err, 0),
             RecoveryAction::Fail
         ));
+    }
+
+    #[test]
+    fn websocket_breaks_are_retried_unless_the_client_gave_up() {
+        // What the WebSocket Responses client returns when the connection
+        // breaks or goes silent.
+        let broken = || {
+            [
+                "WebSocket connection closed by server (code=1006, reason='')",
+                "WebSocket connection closed: WebSocket read error: IO error",
+                "LLM stream stalled: no data received over the WebSocket for 300s",
+            ]
+            .map(|message| anyhow::Error::from(llm::ApiError::NetworkError(message.to_string())))
+        };
+        // After streamed output the client leaves the retry to the loop,
+        // which discards what was shown.
+        for err in broken() {
+            assert!(
+                matches!(
+                    two_retries().classify(&err, 0),
+                    RecoveryAction::RetryStream { attempt: 1, .. }
+                ),
+                "{err}"
+            );
+        }
+        // Otherwise the client retried it itself and gave up.
+        for err in broken() {
+            let err = err.context(RetriesExhausted { retries: 2 });
+            assert!(
+                matches!(two_retries().classify(&err, 0), RecoveryAction::Fail),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn failures_handed_over_after_streamed_output_are_retried_within_the_policy() {
+        // A client hands over a transient failure (rate limit, server error)
+        // that arrived after part of the answer was shown, instead of
+        // streaming the answer a second time.
+        let handed_over = || {
+            [
+                llm::ApiError::RateLimit("rate_limit_exceeded: Slow down.".to_string()),
+                llm::ApiError::ServiceError("server_error: boom".to_string()),
+                llm::ApiError::NetworkError("WebSocket read error: IO error".to_string()),
+            ]
+            .map(|error| anyhow::Error::from(error).context(FailedAfterOutput))
+        };
+        for err in handed_over() {
+            assert!(
+                matches!(
+                    two_retries().classify(&err, 0),
+                    RecoveryAction::RetryStream { attempt: 1, .. }
+                ),
+                "{err:#}"
+            );
+            assert!(
+                matches!(two_retries().classify(&err, 2), RecoveryAction::Fail),
+                "bounded by the policy: {err:#}"
+            );
+        }
+        // What the client gave up on stays given up.
+        for err in handed_over() {
+            let err = err.context(RetriesExhausted { retries: 2 });
+            assert!(
+                matches!(two_retries().classify(&err, 0), RecoveryAction::Fail),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

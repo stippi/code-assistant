@@ -1,7 +1,8 @@
 use crate::{
-    ApiError, ApiErrorContext, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
+    ApiError, ApiErrorContext, CallbackRef, LLMProvider, RateLimitHandler, StreamingCallback,
+    StreamingChunk,
     recording::{APIRecorder, PlaybackState},
-    streaming::{ChunkStream, HttpChunkStream, PlaybackChunkStream},
+    streaming::{ChunkStream, HttpChunkStream, PlaybackChunkStream, Recorded, SseReader},
     types::*,
     utils,
 };
@@ -137,7 +138,11 @@ impl DefaultMessageConverter {
                                         id, name, input, ..
                                     } => (
                                         "tool_use".to_string(),
-                                        AnthropicBlockContent::ToolUse { id, name, input },
+                                        AnthropicBlockContent::ToolUse {
+                                            id,
+                                            name,
+                                            input: tool_input_object(&input),
+                                        },
                                         true,
                                     ),
                                     ContentBlock::ToolResult {
@@ -484,6 +489,19 @@ struct StopDetails {
 }
 
 impl StopInfo {
+    /// The stop reason for the caller, from Anthropic's `stop_reason`
+    /// (https://platform.claude.com/docs/en/api/handling-stop-reasons).
+    fn stop_reason(&self) -> Option<StopReason> {
+        Some(match self.stop_reason.as_deref()? {
+            "end_turn" | "stop_sequence" => StopReason::Finished,
+            "tool_use" => StopReason::ToolUse,
+            "max_tokens" => StopReason::OutputLimit,
+            "model_context_window_exceeded" => StopReason::ContextWindow,
+            "refusal" => StopReason::Refused,
+            other => StopReason::Other(other.to_string()),
+        })
+    }
+
     /// The refusal to report instead of `content`: the model stopped with
     /// `refusal` and produced nothing usable. A refusal after a partial
     /// answer keeps that answer, as other stop reasons do.
@@ -801,17 +819,23 @@ impl AnthropicClient {
 
         let policy = self.retry_policy;
         let mut attempts = 0;
+        let output = utils::OutputTracker::default();
+        let tracking_callback = streaming_callback.map(|cb| output.track(cb.as_ref()));
+        let callback_ref: Option<CallbackRef<'_>> =
+            tracking_callback.as_ref().map(|cb| cb as CallbackRef<'_>);
 
         loop {
-            match self.try_send_request(request, streaming_callback).await {
+            output.reset();
+            match self.try_send_request(request, callback_ref).await {
                 Ok((response, rate_limits)) => {
                     // Log rate limit status on successful response
                     rate_limits.log_status();
                     return Ok(response);
                 }
                 Err(e) => {
-                    utils::handle_retryable_error::<AnthropicRateLimitInfo>(
+                    utils::retry_unless_streamed::<AnthropicRateLimitInfo>(
                         e,
+                        output.streamed_output(),
                         attempts,
                         &policy,
                         streaming_callback,
@@ -853,6 +877,7 @@ impl AnthropicClient {
             let anthropic_response: AnthropicResponse = serde_json::from_str(&body)
                 .map_err(|e| anyhow::anyhow!("Failed to parse recorded response body: {e}"))?;
             check_refusal(&anthropic_response)?;
+            let stop_reason = stop_info(&anthropic_response).stop_reason();
 
             let content = anthropic_response.content;
             let usage = Usage {
@@ -866,6 +891,7 @@ impl AnthropicClient {
                 content,
                 usage,
                 rate_limit_info: None,
+                stop_reason,
             })
         }
     }
@@ -873,7 +899,7 @@ impl AnthropicClient {
     async fn try_send_request(
         &mut self,
         request: &serde_json::Value,
-        streaming_callback: Option<&StreamingCallback>,
+        streaming_callback: Option<CallbackRef<'_>>,
     ) -> Result<(LLMResponse, AnthropicRateLimitInfo)> {
         let accept_value = if streaming_callback.is_some() {
             "text/event-stream"
@@ -948,6 +974,7 @@ impl AnthropicClient {
             let anthropic_response: AnthropicResponse = serde_json::from_str(&response_text)
                 .map_err(|e| ApiError::Unknown(format!("Failed to parse response: {e}")))?;
             check_refusal(&anthropic_response)?;
+            let stop_reason = stop_info(&anthropic_response).stop_reason();
 
             // Convert AnthropicResponse to LLMResponse
             let llm_response = LLMResponse {
@@ -964,6 +991,7 @@ impl AnthropicClient {
                     tokens_limit: rate_limits.tokens_limit,
                     tokens_remaining: rate_limits.tokens_remaining,
                 }),
+                stop_reason,
             };
 
             Ok((llm_response, rate_limits))
@@ -973,7 +1001,7 @@ impl AnthropicClient {
     async fn process_chunk_stream(
         &self,
         chunk_stream: &mut dyn ChunkStream,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
         rate_limits: AnthropicRateLimitInfo,
     ) -> Result<(LLMResponse, AnthropicRateLimitInfo)> {
         self.process_chunk_stream_with_recorder(chunk_stream, callback, rate_limits, &self.recorder)
@@ -983,7 +1011,7 @@ impl AnthropicClient {
     async fn process_chunk_stream_without_recording(
         &self,
         chunk_stream: &mut dyn ChunkStream,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
         rate_limits: AnthropicRateLimitInfo,
     ) -> Result<(LLMResponse, AnthropicRateLimitInfo)> {
         self.process_chunk_stream_with_recorder(chunk_stream, callback, rate_limits, &None)
@@ -993,347 +1021,308 @@ impl AnthropicClient {
     async fn process_chunk_stream_with_recorder(
         &self,
         chunk_stream: &mut dyn ChunkStream,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
         rate_limits: AnthropicRateLimitInfo,
         recorder: &Option<APIRecorder>,
     ) -> Result<(LLMResponse, AnthropicRateLimitInfo)> {
         debug!("Starting streaming response processing");
         let mut blocks: Vec<ContentBlock> = Vec::new();
         let mut current_content = String::new();
-        let mut line_buffer = String::new();
         let mut message = MessageState::default();
 
-        fn process_chunk(
-            chunk: &[u8],
-            line_buffer: &mut String,
+        fn process_event(
+            data: &str,
             blocks: &mut Vec<ContentBlock>,
             message: &mut MessageState,
             current_content: &mut String,
-            callback: &StreamingCallback,
-            recorder: &Option<APIRecorder>,
+            callback: CallbackRef<'_>,
         ) -> Result<()> {
-            let chunk_str = str::from_utf8(chunk)?;
-
-            for c in chunk_str.chars() {
-                if c == '\n' {
-                    if !line_buffer.is_empty() {
-                        process_sse_line(
-                            line_buffer,
-                            blocks,
-                            message,
-                            current_content,
-                            callback,
-                            recorder,
-                        )?;
-                        line_buffer.clear();
-                    }
-                } else {
-                    line_buffer.push(c);
+            debug!("Received stream event: {}", data);
+            let MessageState { usage, stop } = message;
+            if let Ok(event) = serde_json::from_str::<StreamEvent>(data) {
+                // Handle error events immediately
+                if let StreamEvent::Error { error } = &event {
+                    let error_msg = format!("{}: {}", error.error_type, error.message);
+                    return match error.error_type.as_str() {
+                        "overloaded_error" => Err(ApiErrorContext {
+                            error: ApiError::Overloaded(error_msg),
+                            rate_limits: Some(AnthropicRateLimitInfo::default()),
+                        }
+                        .into()),
+                        "rate_limit_error" => Err(ApiErrorContext {
+                            error: ApiError::RateLimit(error_msg),
+                            rate_limits: Some(AnthropicRateLimitInfo::default()),
+                        }
+                        .into()),
+                        _ => Err(anyhow::anyhow!("Stream error: {error_msg}")),
+                    };
                 }
-            }
-            Ok(())
-        }
 
-        fn process_sse_line(
-            line: &str,
-            blocks: &mut Vec<ContentBlock>,
-            message: &mut MessageState,
-            current_content: &mut String,
-            callback: &StreamingCallback,
-            recorder: &Option<APIRecorder>,
-        ) -> Result<()> {
-            if let Some(data) = line.strip_prefix("data: ") {
-                debug!("Received stream event: {}", data);
-                let MessageState { usage, stop } = message;
-                // Record the raw SSE line if recorder is available
-                if let Some(recorder) = &recorder {
-                    recorder.record_chunk(line)?;
+                // Extract and check index for relevant events
+                match &event {
+                    StreamEvent::ContentBlockStart { common, .. } => {
+                        if common.index != blocks.len() {
+                            return Err(anyhow::anyhow!(
+                                "Start index {} does not match expected block {}",
+                                common.index,
+                                blocks.len()
+                            ));
+                        }
+                    }
+                    StreamEvent::ContentBlockDelta { common, .. }
+                    | StreamEvent::ContentBlockStop { common } => {
+                        // Check if we have any blocks at all
+                        if blocks.is_empty() {
+                            return Err(anyhow::anyhow!("Received Delta/Stop but no blocks exist"));
+                        }
+                        if common.index != blocks.len() - 1 {
+                            return Err(anyhow::anyhow!(
+                                "Delta/Stop index {} does not match current block {}",
+                                common.index,
+                                blocks.len() - 1
+                            ));
+                        }
+                    }
+                    StreamEvent::MessageStart { message } => {
+                        usage.input_tokens = message.usage.input_tokens;
+                        usage.output_tokens = message.usage.output_tokens;
+                        usage.cache_creation_input_tokens =
+                            message.usage.cache_creation_input_tokens;
+                        usage.cache_read_input_tokens = message.usage.cache_read_input_tokens;
+                        return Ok(());
+                    }
+                    StreamEvent::MessageDelta {
+                        usage: delta_usage,
+                        delta,
+                    } => {
+                        if delta.stop_reason.is_some() {
+                            *stop = delta.clone();
+                        }
+                        // Use max() to ensure counts never decrease during streaming
+                        usage.input_tokens = usage.input_tokens.max(delta_usage.input_tokens);
+                        usage.output_tokens = delta_usage.output_tokens;
+                        usage.cache_creation_input_tokens = usage
+                            .cache_creation_input_tokens
+                            .max(delta_usage.cache_creation_input_tokens);
+                        usage.cache_read_input_tokens = usage
+                            .cache_read_input_tokens
+                            .max(delta_usage.cache_read_input_tokens);
+                        return Ok(());
+                    }
+                    _ => return Ok(()), // Early return for events without index
                 }
-                if let Ok(event) = serde_json::from_str::<StreamEvent>(data) {
-                    // Handle error events immediately
-                    if let StreamEvent::Error { error } = &event {
-                        let error_msg = format!("{}: {}", error.error_type, error.message);
-                        return match error.error_type.as_str() {
-                            "overloaded_error" => Err(ApiErrorContext {
-                                error: ApiError::Overloaded(error_msg),
-                                rate_limits: Some(AnthropicRateLimitInfo::default()),
-                            }
-                            .into()),
-                            "rate_limit_error" => Err(ApiErrorContext {
-                                error: ApiError::RateLimit(error_msg),
-                                rate_limits: Some(AnthropicRateLimitInfo::default()),
-                            }
-                            .into()),
-                            _ => Err(anyhow::anyhow!("Stream error: {error_msg}")),
-                        };
-                    }
 
-                    // Extract and check index for relevant events
-                    match &event {
-                        StreamEvent::ContentBlockStart { common, .. } => {
-                            if common.index != blocks.len() {
-                                return Err(anyhow::anyhow!(
-                                    "Start index {} does not match expected block {}",
-                                    common.index,
-                                    blocks.len()
-                                ));
-                            }
-                        }
-                        StreamEvent::ContentBlockDelta { common, .. }
-                        | StreamEvent::ContentBlockStop { common } => {
-                            // Check if we have any blocks at all
-                            if blocks.is_empty() {
-                                return Err(anyhow::anyhow!(
-                                    "Received Delta/Stop but no blocks exist"
-                                ));
-                            }
-                            if common.index != blocks.len() - 1 {
-                                return Err(anyhow::anyhow!(
-                                    "Delta/Stop index {} does not match current block {}",
-                                    common.index,
-                                    blocks.len() - 1
-                                ));
-                            }
-                        }
-                        StreamEvent::MessageStart { message } => {
-                            usage.input_tokens = message.usage.input_tokens;
-                            usage.output_tokens = message.usage.output_tokens;
-                            usage.cache_creation_input_tokens =
-                                message.usage.cache_creation_input_tokens;
-                            usage.cache_read_input_tokens = message.usage.cache_read_input_tokens;
-                            return Ok(());
-                        }
-                        StreamEvent::MessageDelta {
-                            usage: delta_usage,
-                            delta,
-                        } => {
-                            if delta.stop_reason.is_some() {
-                                *stop = delta.clone();
-                            }
-                            // Use max() to ensure counts never decrease during streaming
-                            usage.input_tokens = usage.input_tokens.max(delta_usage.input_tokens);
-                            usage.output_tokens = delta_usage.output_tokens;
-                            usage.cache_creation_input_tokens = usage
-                                .cache_creation_input_tokens
-                                .max(delta_usage.cache_creation_input_tokens);
-                            usage.cache_read_input_tokens = usage
-                                .cache_read_input_tokens
-                                .max(delta_usage.cache_read_input_tokens);
-                            return Ok(());
-                        }
-                        _ => return Ok(()), // Early return for events without index
-                    }
-
-                    match event {
-                        StreamEvent::ContentBlockStart { content_block, .. } => {
-                            let content_block = *content_block;
-                            current_content.clear();
-                            let block = match content_block.block_type.as_str() {
-                                "thinking" => {
-                                    if let Some(thinking) = content_block.thinking {
-                                        current_content.push_str(&thinking);
-                                    }
-                                    ContentBlock::Thinking {
-                                        thinking: current_content.clone(),
-                                        signature: content_block.signature.unwrap_or_default(),
-                                        start_time: Some(SystemTime::now()),
-                                        end_time: None,
-                                    }
+                match event {
+                    StreamEvent::ContentBlockStart { content_block, .. } => {
+                        let content_block = *content_block;
+                        current_content.clear();
+                        let block = match content_block.block_type.as_str() {
+                            "thinking" => {
+                                if let Some(thinking) = content_block.thinking {
+                                    current_content.push_str(&thinking);
                                 }
-                                "redacted_thinking" => {
-                                    if let Some(data) = content_block.data {
-                                        current_content.push_str(&data);
-                                    }
-                                    ContentBlock::RedactedThinking {
-                                        id: String::new(),
-                                        summary: vec![], // Empty for Anthropic
-                                        data: current_content.clone(),
-                                        start_time: Some(SystemTime::now()),
-                                        end_time: None,
-                                    }
-                                }
-                                "text" => {
-                                    if let Some(text) = content_block.text {
-                                        current_content.push_str(&text);
-                                    }
-                                    ContentBlock::Text {
-                                        text: current_content.clone(),
-                                        phase: None,
-                                        start_time: Some(SystemTime::now()),
-                                        end_time: None,
-                                    }
-                                }
-                                "tool_use" => {
-                                    // Handle input as JSON value directly
-                                    let input_json = if let Some(input) = &content_block.input {
-                                        input.clone()
-                                    } else {
-                                        serde_json::Value::Null
-                                    };
-
-                                    let tool_id = content_block.id.unwrap_or_default();
-                                    let tool_name = content_block.name.unwrap_or_default();
-
-                                    debug!(
-                                        "Creating ToolUse block with id={:?}, name={:?}",
-                                        tool_id, tool_name
-                                    );
-
-                                    ContentBlock::ToolUse {
-                                        id: tool_id,
-                                        name: tool_name,
-                                        input: input_json,
-                                        thought_signature: None,
-                                        start_time: Some(SystemTime::now()),
-                                        end_time: None,
-                                    }
-                                }
-                                "server_tool_use" => ContentBlock::ServerToolUse {
-                                    id: content_block.id.unwrap_or_default(),
-                                    name: content_block.name.unwrap_or_default(),
-                                    input: content_block.input.unwrap_or(serde_json::Value::Null),
+                                ContentBlock::Thinking {
+                                    thinking: current_content.clone(),
+                                    signature: content_block.signature.unwrap_or_default(),
                                     start_time: Some(SystemTime::now()),
                                     end_time: None,
-                                },
-                                block_type if is_server_tool_result_type(block_type) => {
-                                    ContentBlock::ServerToolResult {
-                                        tool_use_id: content_block.tool_use_id.unwrap_or_default(),
-                                        result_type: block_type.to_string(),
-                                        content: content_block
-                                            .content
-                                            .unwrap_or(serde_json::Value::Null),
-                                        start_time: Some(SystemTime::now()),
-                                        end_time: None,
-                                    }
                                 }
-                                _ => ContentBlock::Text {
-                                    text: String::new(),
+                            }
+                            "redacted_thinking" => {
+                                if let Some(data) = content_block.data {
+                                    current_content.push_str(&data);
+                                }
+                                ContentBlock::RedactedThinking {
+                                    id: String::new(),
+                                    summary: vec![], // Empty for Anthropic
+                                    data: current_content.clone(),
+                                    start_time: Some(SystemTime::now()),
+                                    end_time: None,
+                                }
+                            }
+                            "text" => {
+                                if let Some(text) = content_block.text {
+                                    current_content.push_str(&text);
+                                }
+                                ContentBlock::Text {
+                                    text: current_content.clone(),
                                     phase: None,
                                     start_time: Some(SystemTime::now()),
                                     end_time: None,
-                                },
-                            };
-                            blocks.push(block);
-                        }
-                        StreamEvent::ContentBlockDelta { delta, .. } => {
-                            match &delta {
-                                ContentDelta::Thinking {
-                                    thinking: delta_text,
-                                } => {
-                                    current_content.push_str(delta_text);
-                                    callback(&StreamingChunk::Thinking(delta_text.clone()))?;
                                 }
-                                ContentDelta::Signature {
-                                    signature: signature_delta,
-                                } => {
-                                    // Update the signature in the last block if it's a thinking block
-                                    if let ContentBlock::Thinking { signature, .. } =
-                                        blocks.last_mut().unwrap()
-                                    {
-                                        *signature = signature_delta.clone();
-                                    }
-                                }
-                                ContentDelta::Text { text: delta_text } => {
-                                    current_content.push_str(delta_text);
-                                    callback(&StreamingChunk::Text(delta_text.clone()))?;
-                                }
-                                ContentDelta::InputJson { partial_json }
-                                    if matches!(
-                                        blocks.last(),
-                                        Some(ContentBlock::ServerToolUse { .. })
-                                    ) =>
-                                {
-                                    // The API runs this tool itself: collect the
-                                    // input, but announce no tool call.
-                                    current_content.push_str(partial_json);
-                                }
-                                ContentDelta::InputJson { partial_json } => {
-                                    let (tool_name, tool_id) =
-                                        blocks.last().map_or((None, None), |block| {
-                                            if let ContentBlock::ToolUse { name, id, .. } = block {
-                                                (Some(name.clone()), Some(id.clone()))
-                                            } else {
-                                                warn!("Last block is not a ToolUse type!");
-                                                (None, None)
-                                            }
-                                        });
+                            }
+                            "tool_use" => {
+                                // Handle input as JSON value directly
+                                let input_json = if let Some(input) = &content_block.input {
+                                    input.clone()
+                                } else {
+                                    serde_json::Value::Null
+                                };
 
-                                    current_content.push_str(partial_json);
-                                    callback(&StreamingChunk::InputJson {
-                                        content: partial_json.clone(),
-                                        tool_name,
-                                        tool_id,
-                                    })?;
-                                }
-                            }
-                        }
-                        StreamEvent::ContentBlockStop { .. } => {
-                            let now = SystemTime::now();
-                            match blocks.last_mut().unwrap() {
-                                ContentBlock::Thinking {
-                                    thinking, end_time, ..
-                                } => {
-                                    *thinking = current_content.clone();
-                                    *end_time = Some(now);
-                                }
-                                ContentBlock::Text { text, end_time, .. } => {
-                                    *text = current_content.clone();
-                                    *end_time = Some(now);
-                                }
+                                let tool_id = content_block.id.unwrap_or_default();
+                                let tool_name = content_block.name.unwrap_or_default();
+
+                                debug!(
+                                    "Creating ToolUse block with id={:?}, name={:?}",
+                                    tool_id, tool_name
+                                );
+
                                 ContentBlock::ToolUse {
-                                    input, end_time, ..
-                                } => {
-                                    if let Ok(json) = serde_json::from_str(current_content) {
-                                        *input = json;
-                                    }
-                                    *end_time = Some(now);
-                                }
-                                ContentBlock::RedactedThinking { end_time, .. } => {
-                                    *end_time = Some(now);
-                                }
-                                ContentBlock::Image { end_time, .. } => {
-                                    *end_time = Some(now);
-                                }
-                                ContentBlock::ServerToolUse {
-                                    input, end_time, ..
-                                } => {
-                                    if !current_content.is_empty()
-                                        && let Ok(json) = serde_json::from_str(current_content)
-                                    {
-                                        *input = json;
-                                    }
-                                    *end_time = Some(now);
-                                }
-                                ContentBlock::ToolResult { end_time, .. }
-                                | ContentBlock::ServerToolResult { end_time, .. } => {
-                                    *end_time = Some(now);
+                                    id: tool_id,
+                                    name: tool_name,
+                                    input: input_json,
+                                    thought_signature: None,
+                                    start_time: Some(SystemTime::now()),
+                                    end_time: None,
                                 }
                             }
-                        }
-                        _ => {}
+                            "server_tool_use" => ContentBlock::ServerToolUse {
+                                id: content_block.id.unwrap_or_default(),
+                                name: content_block.name.unwrap_or_default(),
+                                input: content_block.input.unwrap_or(serde_json::Value::Null),
+                                start_time: Some(SystemTime::now()),
+                                end_time: None,
+                            },
+                            block_type if is_server_tool_result_type(block_type) => {
+                                ContentBlock::ServerToolResult {
+                                    tool_use_id: content_block.tool_use_id.unwrap_or_default(),
+                                    result_type: block_type.to_string(),
+                                    content: content_block
+                                        .content
+                                        .unwrap_or(serde_json::Value::Null),
+                                    start_time: Some(SystemTime::now()),
+                                    end_time: None,
+                                }
+                            }
+                            _ => ContentBlock::Text {
+                                text: String::new(),
+                                phase: None,
+                                start_time: Some(SystemTime::now()),
+                                end_time: None,
+                            },
+                        };
+                        blocks.push(block);
                     }
-                } else {
-                    return Err(anyhow::anyhow!("Failed to parse stream event:\n{line}"));
+                    StreamEvent::ContentBlockDelta { delta, .. } => {
+                        match &delta {
+                            ContentDelta::Thinking {
+                                thinking: delta_text,
+                            } => {
+                                current_content.push_str(delta_text);
+                                callback(&StreamingChunk::Thinking(delta_text.clone()))?;
+                            }
+                            ContentDelta::Signature {
+                                signature: signature_delta,
+                            } => {
+                                // Update the signature in the last block if it's a thinking block
+                                if let ContentBlock::Thinking { signature, .. } =
+                                    blocks.last_mut().unwrap()
+                                {
+                                    *signature = signature_delta.clone();
+                                }
+                            }
+                            ContentDelta::Text { text: delta_text } => {
+                                current_content.push_str(delta_text);
+                                callback(&StreamingChunk::Text(delta_text.clone()))?;
+                            }
+                            ContentDelta::InputJson { partial_json }
+                                if matches!(
+                                    blocks.last(),
+                                    Some(ContentBlock::ServerToolUse { .. })
+                                ) =>
+                            {
+                                // The API runs this tool itself: collect the
+                                // input, but announce no tool call.
+                                current_content.push_str(partial_json);
+                            }
+                            ContentDelta::InputJson { partial_json } => {
+                                let (tool_name, tool_id) =
+                                    blocks.last().map_or((None, None), |block| {
+                                        if let ContentBlock::ToolUse { name, id, .. } = block {
+                                            (Some(name.clone()), Some(id.clone()))
+                                        } else {
+                                            warn!("Last block is not a ToolUse type!");
+                                            (None, None)
+                                        }
+                                    });
+
+                                current_content.push_str(partial_json);
+                                callback(&StreamingChunk::InputJson {
+                                    content: partial_json.clone(),
+                                    tool_name,
+                                    tool_id,
+                                })?;
+                            }
+                        }
+                    }
+                    StreamEvent::ContentBlockStop { .. } => {
+                        let now = SystemTime::now();
+                        match blocks.last_mut().unwrap() {
+                            ContentBlock::Thinking {
+                                thinking, end_time, ..
+                            } => {
+                                *thinking = current_content.clone();
+                                *end_time = Some(now);
+                            }
+                            ContentBlock::Text { text, end_time, .. } => {
+                                *text = current_content.clone();
+                                *end_time = Some(now);
+                            }
+                            ContentBlock::ToolUse {
+                                input, end_time, ..
+                            } => {
+                                if let Ok(json) = serde_json::from_str(current_content) {
+                                    *input = json;
+                                }
+                                *end_time = Some(now);
+                            }
+                            ContentBlock::RedactedThinking { end_time, .. } => {
+                                *end_time = Some(now);
+                            }
+                            ContentBlock::Image { end_time, .. } => {
+                                *end_time = Some(now);
+                            }
+                            ContentBlock::ServerToolUse {
+                                input, end_time, ..
+                            } => {
+                                if !current_content.is_empty()
+                                    && let Ok(json) = serde_json::from_str(current_content)
+                                {
+                                    *input = json;
+                                }
+                                *end_time = Some(now);
+                            }
+                            ContentBlock::ToolResult { end_time, .. }
+                            | ContentBlock::ServerToolResult { end_time, .. } => {
+                                *end_time = Some(now);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
+            } else {
+                return Err(anyhow::anyhow!(
+                    "Failed to parse stream event:\ndata: {data}"
+                ));
             }
             Ok(())
         }
 
-        let mut utf8 = crate::streaming::Utf8Decoder::default();
-        while let Some(chunk) = chunk_stream.next_chunk().await? {
-            match process_chunk(
-                utf8.decode(&chunk)?.as_bytes(),
-                &mut line_buffer,
+        let mut stopped_by_callback = false;
+        let mut reader =
+            SseReader::new(chunk_stream).record(recorder.as_ref(), Recorded::DataLines);
+        while let Some(data) = reader.next_data().await? {
+            match process_event(
+                &data,
                 &mut blocks,
                 &mut message,
                 &mut current_content,
                 callback,
-                recorder,
             ) {
                 Ok(()) => continue,
-                Err(e) if e.to_string().contains("Tool limit reached") => {
+                Err(e) if crate::is_stop_streaming(&e) => {
                     debug!(
-                        "Tool limit reached, stopping streaming early. Collected {} blocks so far",
+                        "Stopping the stream early ({e:#}). Collected {} blocks so far",
                         blocks.len()
                     );
 
@@ -1363,23 +1352,11 @@ impl AnthropicClient {
                         }
                     }
 
-                    line_buffer.clear(); // Make sure we stop processing
+                    stopped_by_callback = true;
                     break; // Exit chunk processing loop early
                 }
                 Err(e) => return Err(e), // Propagate other errors
             }
-        }
-
-        // Process any remaining data in the buffer
-        if !line_buffer.is_empty() {
-            process_sse_line(
-                &line_buffer,
-                &mut blocks,
-                &mut message,
-                &mut current_content,
-                callback,
-                recorder,
-            )?;
         }
 
         // Ensure any incomplete blocks have end times set
@@ -1419,6 +1396,12 @@ impl AnthropicClient {
             recorder.end_recording()?;
         }
 
+        let stop_reason = if stopped_by_callback {
+            Some(StopReason::StoppedByCallback)
+        } else {
+            stop.stop_reason()
+        };
+
         Ok((
             LLMResponse {
                 content: blocks,
@@ -1432,20 +1415,25 @@ impl AnthropicClient {
                     tokens_limit: rate_limits.tokens_limit,
                     tokens_remaining: rate_limits.tokens_remaining,
                 }),
+                stop_reason,
             },
             rate_limits,
         ))
     }
 }
 
+/// Why a non-streaming response stopped.
+fn stop_info(response: &AnthropicResponse) -> StopInfo {
+    StopInfo {
+        stop_reason: response.stop_reason.clone(),
+        stop_details: response.stop_details.clone(),
+    }
+}
+
 /// Fail with the provider's refusal when a non-streaming response was
 /// refused without content.
 fn check_refusal(response: &AnthropicResponse) -> Result<()> {
-    let stop = StopInfo {
-        stop_reason: response.stop_reason.clone(),
-        stop_details: response.stop_details.clone(),
-    };
-    match stop.refusal(&response.content) {
+    match stop_info(response).refusal(&response.content) {
         Some(refusal) => Err(refusal.into()),
         None => Ok(()),
     }
@@ -1690,6 +1678,61 @@ mod tests {
         assert_eq!(response.content.len(), 1);
         assert!(matches!(&response.content[0], ContentBlock::Text { text, .. } if text == "Hello"));
         assert_eq!(response.usage.output_tokens, 3);
+        assert_eq!(response.stop_reason, Some(StopReason::Finished));
+    }
+
+    /// Anthropic's stop reasons, from
+    /// https://platform.claude.com/docs/en/api/handling-stop-reasons.
+    #[test]
+    fn stop_reasons_are_mapped() {
+        let reason = |word: &str| {
+            StopInfo {
+                stop_reason: Some(word.to_string()),
+                stop_details: None,
+            }
+            .stop_reason()
+        };
+        assert_eq!(reason("end_turn"), Some(StopReason::Finished));
+        assert_eq!(reason("stop_sequence"), Some(StopReason::Finished));
+        assert_eq!(reason("tool_use"), Some(StopReason::ToolUse));
+        assert_eq!(reason("max_tokens"), Some(StopReason::OutputLimit));
+        assert_eq!(
+            reason("model_context_window_exceeded"),
+            Some(StopReason::ContextWindow)
+        );
+        assert_eq!(reason("refusal"), Some(StopReason::Refused));
+        assert_eq!(
+            reason("pause_turn"),
+            Some(StopReason::Other("pause_turn".into()))
+        );
+        assert_eq!(StopInfo::default().stop_reason(), None);
+    }
+
+    /// A tool call cut off at the limit keeps the input the block started
+    /// with: its partial JSON does not parse. The stop reason is what tells
+    /// the caller that the call is incomplete.
+    #[tokio::test]
+    async fn streamed_tool_call_cut_off_at_the_limit_is_reported() {
+        let response = stream_events(&[
+            message_start(),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "write_file",
+                    "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"a.txt\", \"content\": \"Hel"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                "usage": {"output_tokens": 3}}),
+            json!({"type": "message_stop"}),
+        ])
+        .await
+        .expect("the answer so far");
+        assert_eq!(response.stop_reason, Some(StopReason::OutputLimit));
+        assert!(
+            matches!(&response.content[..], [ContentBlock::ToolUse { input, .. }] if *input == json!({})),
+            "{:?}",
+            response.content
+        );
     }
 
     #[test]

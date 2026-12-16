@@ -88,27 +88,6 @@ impl MessageHandler {
         self.message_writer.write_message(&message_str).await
     }
 
-    /// Sends a notification
-    async fn send_notification(
-        &mut self,
-        method: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<()> {
-        let notification = if let Some(params) = params {
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": method,
-                "params": params
-            })
-        } else {
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": method
-            })
-        };
-        self.send_message(&notification).await
-    }
-
     /// Handle initialize request
     async fn handle_initialize(&mut self, id: RequestId, params: InitializeParams) -> Result<()> {
         debug!("Initialize params: {:?}", params);
@@ -133,20 +112,6 @@ impl MessageHandler {
                 },
                 instructions: Some("Code Assistant helps you analyze and modify code.".to_string()),
             },
-        )
-        .await
-    }
-
-    /// Notify clients that a specific resource has been updated
-    #[allow(dead_code)]
-    async fn send_resource_updated_notification(&mut self, uri: &str) -> Result<()> {
-        if !self.resources.is_subscribed(uri) {
-            debug!("Resource changed, but is not subscribed: {}", uri);
-            return Ok(());
-        }
-        self.send_notification(
-            "notifications/resources/updated",
-            Some(serde_json::json!({ "uri": uri })),
         )
         .await
     }
@@ -240,13 +205,6 @@ impl MessageHandler {
             },
         )
         .await
-    }
-
-    /// Notify clients that the tools list has changed
-    #[allow(dead_code)]
-    async fn send_tools_changed_notification(&mut self) -> Result<()> {
-        self.send_notification("notifications/tools/list_changed", None)
-            .await
     }
 
     /// Handle tools/call request

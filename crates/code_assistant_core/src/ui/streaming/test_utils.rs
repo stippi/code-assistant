@@ -155,7 +155,6 @@ pub fn chunk_str(s: &str, chunk_size: usize) -> Vec<String> {
 }
 
 /// Helper function to print fragments for debugging
-#[allow(dead_code)]
 pub fn print_fragments(fragments: &[DisplayFragment]) {
     println!("Collected {} fragments:", fragments.len());
     for (i, fragment) in fragments.iter().enumerate() {

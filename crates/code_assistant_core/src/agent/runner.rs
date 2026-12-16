@@ -159,6 +159,18 @@ impl Agent {
         excluded_tool_capabilities.extend(
             crate::tools::builtin_selection::session_excluded_capabilities(&session_config),
         );
+        // Groups whose session service this agent lacks (a frontend that
+        // cannot start a turn on its own wires no wakeups or monitors): their
+        // tools could only fail, so they are not offered either.
+        for (group, present) in [
+            ("wakeups", wakeups.is_some()),
+            ("monitors", monitors.is_some()),
+        ] {
+            let capability = crate::tools::builtin_selection::group_capability(group);
+            if !present && !excluded_tool_capabilities.contains(&capability) {
+                excluded_tool_capabilities.push(capability);
+            }
+        }
 
         let ui_adapter = Arc::new(AgentUiAdapter::new(ui.clone()));
         // Cloned out before the handle moves into the services provider, so the
@@ -274,6 +286,12 @@ impl Agent {
     }
 
     /// The messages on the active path, in order.
+    /// Why the last answer of the last run ended (see
+    /// `AgentRuntime::last_stop_reason`).
+    pub fn last_stop_reason(&self) -> Option<&llm::StopReason> {
+        self.runtime.last_stop_reason()
+    }
+
     pub fn message_history(&self) -> Vec<Message> {
         self.runtime.message_history()
     }
@@ -427,7 +445,6 @@ impl Agent {
         &self.app_state().plan
     }
 
-    #[allow(dead_code)]
     pub fn init_project_context(&mut self) -> Result<()> {
         {
             let state = self.app_state_mut();

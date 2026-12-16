@@ -94,6 +94,37 @@ impl ToolResult for ParseError {
 #[error("The model returned an empty response")]
 pub struct EmptyResponse;
 
+/// The model reached a token limit before it answered: no text and no tool
+/// call, typically because all of its output went into reasoning. The same
+/// request would most likely end the same way, so the loop does not send it
+/// again (unlike [`EmptyResponse`]) and fails with advice for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoAnswerWithinLimit {
+    /// Which limit: `OutputLimit` or `ContextWindow`.
+    pub stop_reason: llm::StopReason,
+}
+
+impl std::fmt::Display for NoAnswerWithinLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.stop_reason {
+            llm::StopReason::ContextWindow => write!(
+                f,
+                "The model's context window filled up before it answered. Continue in a \
+                 fresh context with /handoff or /new."
+            ),
+            _ => write!(
+                f,
+                "The model reached its output limit before it answered: its output went \
+                 into reasoning, and the same request would end the same way. Choose a lower \
+                 effort for this session, or raise the model's output limit with a `config` \
+                 entry for the model in model-selection.json, then try again."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NoAnswerWithinLimit {}
+
 /// Placeholder result used when a tool's output was too large and caused a
 /// "prompt too long" error from the LLM provider.  The original tool execution
 /// is replaced with this so the LLM gets actionable feedback on the next turn.

@@ -4,7 +4,7 @@ use crate::tools::core::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use web::{WebClient, WebSearchResult};
+use web::{SearchClient, WebSearchResult};
 
 // Input type for the web_search tool
 #[derive(Deserialize, Serialize)]
@@ -21,7 +21,6 @@ fn default_page_number() -> u32 {
 // Output type with search results
 #[derive(Serialize, Deserialize)]
 pub struct WebSearchOutput {
-    #[allow(dead_code)]
     pub query: String,
     pub results: Vec<WebSearchResult>,
     pub error: Option<String>,
@@ -130,14 +129,13 @@ impl Tool for WebSearchTool {
         _context: &mut ToolContext<'a>,
         input: &mut Self::Input,
     ) -> Result<Self::Output> {
-        // Create new client for each request
-        let client = match WebClient::new().await {
+        let client = match SearchClient::new() {
             Ok(client) => client,
             Err(e) => {
                 return Ok(WebSearchOutput {
                     query: input.query.clone(),
                     results: vec![],
-                    error: Some(format!("Failed to create web client: {e}")),
+                    error: Some(format!("Failed to create the search client: {e}")),
                 });
             }
         };
@@ -171,7 +169,6 @@ mod tests {
                 url: "https://example.com".to_string(),
                 title: "Example Website".to_string(),
                 snippet: "This is an example website for testing.".to_string(),
-                metadata: web::PageMetadata::default(),
             }],
             error: None,
         };
@@ -200,6 +197,25 @@ mod tests {
         let rendered = output.render(&mut tracker);
 
         assert!(rendered.contains("Search failed: Connection failed"));
+    }
+
+    /// Outputs stored by earlier versions carry a `metadata` object per
+    /// result; they still load.
+    #[test]
+    fn stored_output_with_metadata_still_loads() {
+        let output: WebSearchOutput = serde_json::from_value(json!({
+            "query": "test query",
+            "results": [{
+                "url": "https://example.com",
+                "title": "Example",
+                "snippet": "Snippet",
+                "metadata": {"date": null, "domain_score": 50, "page_type": "Other"}
+            }],
+            "error": null
+        }))
+        .unwrap();
+
+        assert_eq!(output.results[0].title, "Example");
     }
 
     #[test]

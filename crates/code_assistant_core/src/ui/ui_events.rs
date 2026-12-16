@@ -114,6 +114,7 @@ impl UiEvent {
             AgentUiEvent::ShowTransientStatus { message } => {
                 UiEvent::ShowTransientStatus { message }
             }
+            AgentUiEvent::AnswerCutOff { message } => UiEvent::AnswerCutOff { message },
             AgentUiEvent::ActivityChanged { activity } => UiEvent::UpdateSessionActivityState {
                 session_id: session_id?.to_string(),
                 activity_state: match activity {
@@ -216,7 +217,6 @@ pub enum UiEvent {
         /// Execution duration in seconds, set from ContentBlock timestamps on completion.
         duration_seconds: Option<f64>,
         /// Image data from tools that produce visual output (e.g. view_images).
-        #[allow(dead_code)]
         images: Vec<ImageData>,
     },
     /// End a tool invocation
@@ -312,6 +312,9 @@ pub enum UiEvent {
     UpdatePendingMessage { message: Option<String> },
     /// Display an error message to the user
     DisplayError { message: String },
+    /// The turn ended with an answer cut off at a token limit: tell the user
+    /// why it stops where it does. Not an error, the session stays idle.
+    AnswerCutOff { message: String },
     /// Clear the current error display
     ClearError,
     /// Show a brief, auto-dismissing status notification (e.g. "Stream interrupted — retrying")

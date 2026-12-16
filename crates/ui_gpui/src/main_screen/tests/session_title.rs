@@ -58,3 +58,64 @@ fn escape_keeps_the_old_name(cx: &mut TestAppContext) {
     assert_eq!(session.name, "");
     assert!(!session.name_set_by_user);
 }
+
+/// Press at `from`, drag to `to` in a few steps, release.
+fn drag(
+    test: &mut MainScreenTest,
+    from: gpui_kit::Point<gpui_kit::Pixels>,
+    to: gpui_kit::Point<gpui_kit::Pixels>,
+) {
+    let (left, none) = (gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+    test.cx.simulate_mouse_down(from, left, none);
+    for step in 1..=4 {
+        let x = from.x + (to.x - from.x) * (step as f32 / 4.);
+        test.cx
+            .simulate_mouse_move(gpui_kit::point(x, from.y), left, none);
+    }
+    test.cx.simulate_mouse_up(to, left, none);
+    test.settle();
+}
+
+#[gpui_kit::test]
+fn dragging_in_the_field_selects_text_instead_of_moving_the_window(cx: &mut TestAppContext) {
+    let mut test = screen(cx);
+    let session_id = test.open_new_session();
+
+    test.click("session-title");
+    test.cx.simulate_input("A rather long name");
+    // From inside the field's text to its end. Moving the window here would
+    // panic: the test window cannot move.
+    let field = test.cx.debug_bounds("session-title-input").unwrap();
+    let y = field.center().y;
+    drag(
+        &mut test,
+        gpui_kit::point(field.left() + gpui_kit::px(20.), y),
+        gpui_kit::point(field.right() - gpui_kit::px(4.), y),
+    );
+    assert!(test.shows("session-title-input"), "still renaming");
+
+    // The drag selected the end of the name; typing replaces it.
+    test.cx.simulate_input("X");
+    test.cx.simulate_keystrokes("enter");
+    test.wait_until("the name is stored", |test| {
+        stored(test, &session_id).name_set_by_user
+    });
+    let name = stored(&test, &session_id).name;
+    assert!(name.starts_with('A') && name.ends_with('X'), "{name:?}");
+    assert!(name.len() < "A rather long nameX".len(), "{name:?}");
+}
+
+#[gpui_kit::test]
+#[should_panic(expected = "not implemented")]
+fn dragging_empty_title_bar_space_moves_the_window(cx: &mut TestAppContext) {
+    let mut test = screen(cx);
+    test.open_new_session();
+    // The test window cannot move: the attempt panics, which proves it.
+    let title = test.cx.debug_bounds("session-title").unwrap();
+    let empty = gpui_kit::point(title.right() + gpui_kit::px(40.), title.center().y);
+    drag(
+        &mut test,
+        empty,
+        gpui_kit::point(empty.x + gpui_kit::px(30.), empty.y),
+    );
+}
