@@ -1238,15 +1238,33 @@ impl SessionService {
             let (control, req) = Self::mcp_registry_request(&ctx, &session_id).await?;
             let local_mcp_dir = req.project_dir.as_deref().filter(|_| req.include_local_mcp);
             let server = crate::tools::mcp::resolve_mcp_server(&name, local_mcp_dir)?;
-            // Logging in by hand answers a pending question for the server.
-            control.answer_login(&name, true);
-            crate::tools::mcp_auth::login_shared(&name, &server).await?;
+            control.login(&name, &server).await?;
             let registry = control.restart(&name, req).await;
             ctx.manager
                 .lock()
                 .await
                 .adopt_tool_registry(&session_id, registry);
             Ok(())
+        })
+        .await
+    }
+
+    /// Log an HTTP MCP server of the global configuration (by name) in
+    /// through the browser, from the MCP settings. Takes the path of
+    /// [`login_mcp_server`](Self::login_mcp_server) — answers a waiting
+    /// question for the server, joins a login already running — but restarts
+    /// nothing: no session asked, so the registries pick the server's tools
+    /// up on their next run. Resolves once the login finished.
+    pub async fn login_global_mcp_server(&self, name: String) -> Result<()> {
+        self.call_io(move |ctx| async move {
+            let control = ctx
+                .manager
+                .lock()
+                .await
+                .mcp_server_control()
+                .ok_or_else(|| anyhow!("MCP servers cannot be managed here"))?;
+            let server = crate::tools::mcp::resolve_mcp_server(&name, None)?;
+            control.login(&name, &server).await
         })
         .await
     }

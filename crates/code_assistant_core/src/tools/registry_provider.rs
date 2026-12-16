@@ -297,6 +297,18 @@ impl McpServerControl for ConfigToolRegistry {
         self.servers.statuses()
     }
 
+    async fn login(&self, name: &str, server: &McpServerConfig) -> Result<()> {
+        self.answer_login(name, true);
+        let key = ServerKey::new(name, server);
+        let result = crate::tools::mcp_auth::login_shared(name, server).await;
+        match &result {
+            Ok(()) => self.servers.login_completed(&key),
+            Err(_) if server.transport.is_http() => self.servers.login_failed(&key),
+            Err(_) => {}
+        }
+        result
+    }
+
     /// Restarts the server `req`'s session means by `name` (see
     /// [`Self::resolve`]); a server of the same name from another
     /// configuration keeps its connection.
@@ -1060,6 +1072,52 @@ mod tests {
                 succeed.store(true, Ordering::SeqCst);
                 let _restarted = provider.restart("remote", session).await;
                 settled().await;
+                assert_eq!(provider.statuses().remove("remote"), None);
+            },
+        )
+        .await;
+        server.abort();
+    }
+
+    /// A login asked for by the user (the settings' *Authenticate*, the
+    /// *Tools* menu's *Log in*) answers a question waiting for the server and
+    /// joins the login already running for it, then shows the server as no
+    /// longer needing one.
+    #[tokio::test]
+    async fn a_login_joins_the_running_one_and_answers_the_question() {
+        let (url, server) = spawn_auth_required_server().await;
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            format!(r#"{{ "servers": {{ "remote": {{ "url": "{url}" }} }} }}"#),
+        )
+        .unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let provider = ConfigToolRegistry::new_interactive();
+                let _registry = provider.current().await;
+                assert_eq!(
+                    provider.statuses().remove("remote"),
+                    Some(McpServerHealth::NeedsLogin)
+                );
+                let remote = crate::tools::mcp::resolve_mcp_server("remote", None).unwrap();
+
+                let requests = provider.login_requests.clone().unwrap();
+                let question = tokio::spawn(async move { requests.confirm("remote").await });
+                while provider.login_requests().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                let running = crate::tools::mcp_auth::pretend_login_running("remote", &remote);
+
+                let login = tokio::spawn({
+                    let provider = provider.clone();
+                    let remote = remote.clone();
+                    async move { provider.login("remote", &remote).await }
+                });
+                assert!(question.await.unwrap(), "the question was answered");
+                running.send(Ok(())).unwrap();
+                login.await.unwrap().expect("the joined login succeeded");
                 assert_eq!(provider.statuses().remove("remote"), None);
             },
         )

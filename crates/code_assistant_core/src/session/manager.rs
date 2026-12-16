@@ -128,6 +128,19 @@ pub trait McpServerControl: Send + Sync {
 
     /// Answer the request to log `name` in again: `ok` opens the browser.
     fn answer_login(&self, _name: &str, _ok: bool) {}
+
+    /// Log server `name`, configured as `server`, in through the browser, as
+    /// the user asked: answers a waiting request to log it in again and joins
+    /// a login already running for it. Resolves once the login finished;
+    /// registries built without the server's tools are rebuilt on their next
+    /// run.
+    async fn login(
+        &self,
+        name: &str,
+        _server: &crate::tools::mcp::McpServerConfig,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("MCP server '{name}' cannot be logged in here")
+    }
 }
 
 /// Result of checking whether a session may switch to another model.
