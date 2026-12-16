@@ -35,8 +35,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// After the interrupt at a timeout or stop, how long the process may take
-/// to exit (and print its last words) before it is killed.
-const INTERRUPT_GRACE: Duration = Duration::from_millis(500);
+/// to exit (and print its last words) before its process group is killed.
+/// With [`KILL_DRAIN`] and the [`POLL_INTERVAL`] it may take to notice a
+/// stop without a signal, this stays well below the 3 seconds after which
+/// the agent loop abandons a stopped tool.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
+
+/// After the kill, how long to wait for the exit and the last output.
+const KILL_DRAIN: Duration = Duration::from_millis(500);
 
 /// Synthetic terminal id reported via `on_terminal_attached`. Frontends key
 /// terminal cards by tool_id (carried by the callback itself), so the id
@@ -134,9 +140,10 @@ pub(crate) async fn run_to_end(
         }
     }
 
-    // Dropping the session (also when this future is dropped) kills a
-    // process group that still runs.
     let session = PtySession::spawn(config)?;
+    // Until the command exits by itself, dropping this future (the agent
+    // loop abandoned the call) kills the whole process group.
+    let mut guard = KillOnDrop(Some(&session));
     let terminal = callback.filter(|_| options.tty);
     if let Some(callback) = terminal {
         let _ = callback.on_terminal_attached(BACKEND_TERMINAL_ID);
@@ -151,6 +158,8 @@ pub(crate) async fn run_to_end(
                 read = session.read_output() => match read {
                     OutputRead::Output(bytes) => output.push(&bytes),
                     OutputRead::Exited(code) => {
+                        // What it left running in the background is its own.
+                        guard.0 = None;
                         if let Some(callback) = terminal {
                             let _ = callback.on_terminal_exit(code);
                         }
@@ -166,6 +175,7 @@ pub(crate) async fn run_to_end(
     };
 
     let exit_code = end_process(&session, &mut output).await;
+    guard.0 = None;
     if let Some(callback) = terminal {
         let _ = callback.on_terminal_exit(exit_code);
     }
@@ -177,13 +187,28 @@ pub(crate) async fn run_to_end(
 }
 
 /// End a process that is still running: interrupt it (Ctrl-C), give it a
-/// moment to exit and print what it has to say, then kill it. Returns its
-/// exit code, if it exited and reported one.
+/// moment to exit and print what it has to say, then kill its process
+/// group, which also ends children that ignored the interrupt or outlived
+/// the shell. Returns the exit code, if it exited and reported one.
 async fn end_process(session: &PtySession, output: &mut Output<'_>) -> Option<i32> {
     session.interrupt();
     let exited = read_until_exit(session, output, INTERRUPT_GRACE).await;
-    session.terminate();
-    exited.flatten()
+    session.kill_process_group();
+    match exited {
+        Some(code) => code,
+        None => read_until_exit(session, output, KILL_DRAIN).await.flatten(),
+    }
+}
+
+/// Kills the session's process group when dropped, unless cleared.
+struct KillOnDrop<'a>(Option<&'a PtySession>);
+
+impl Drop for KillOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.0 {
+            session.kill_process_group();
+        }
+    }
 }
 
 /// Read output until the process exits or `limit` elapses; `Some(code)`
@@ -464,6 +489,52 @@ pub(crate) mod tests {
     async fn a_stop_without_a_signal_is_noticed_by_polling() {
         for tty in MODES {
             stop_a_silent_sleep(tty, true).await;
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timeout_ends_the_children_too() {
+        use crate::executor_tests::{Pids, SHELL_AND_CHILD};
+        for tty in MODES {
+            let recorder = Recorder::default();
+            let timeout = Duration::from_secs(2);
+            let run = run(
+                SHELL_AND_CHILD,
+                Some(&recorder),
+                RunOptions { tty, timeout },
+            );
+            let (result, pids) = tokio::join!(run, Pids::wait_reported(&recorder));
+            assert_eq!(result.interruption, Some(Interruption::Timeout(timeout)));
+            assert!(pids.gone().await, "tty={tty}: {:?} survived", pids.0);
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_ignores_the_interrupt_is_killed_within_the_stop_grace() {
+        use crate::executor_tests::Pids;
+        for tty in MODES {
+            let recorder = Recorder::default();
+            let run = run(
+                "trap '' INT; sleep 30 & echo pids=$$,$!; wait",
+                Some(&recorder),
+                options(tty),
+            );
+            let stop = async {
+                let pids = Pids::wait_reported(&recorder).await;
+                recorder.stop();
+                (pids, Instant::now())
+            };
+            let (result, (pids, stopped_at)) = tokio::join!(run, stop);
+            let took = stopped_at.elapsed();
+            // The agent loop abandons a tool 3 s after a stop.
+            assert!(
+                took < Duration::from_millis(2500),
+                "tty={tty}: took {took:?}"
+            );
+            assert_eq!(result.interruption, Some(Interruption::Stop));
+            assert!(pids.gone().await, "tty={tty}: {:?} survived", pids.0);
         }
     }
 

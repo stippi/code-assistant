@@ -11,7 +11,7 @@ use crate::{
 use std::time::{Duration, Instant};
 
 /// The shell starts a child in the background and waits for it.
-const SHELL_AND_CHILD: &str = "sleep 30 & echo pids=$$,$!; wait";
+pub(crate) const SHELL_AND_CHILD: &str = "sleep 30 & echo pids=$$,$!; wait";
 
 fn executors() -> Vec<(&'static str, Box<dyn CommandExecutor>)> {
     #[allow(unused_mut)]
@@ -40,7 +40,7 @@ fn alive(pid: i32) -> bool {
 /// Processes a test started; whichever is still alive when the test ends
 /// (it failed) is killed by its pid.
 #[cfg(target_family = "unix")]
-struct Pids(Vec<i32>);
+pub(crate) struct Pids(pub Vec<i32>);
 
 #[cfg(target_family = "unix")]
 impl Drop for Pids {
@@ -57,7 +57,7 @@ impl Drop for Pids {
 
 #[cfg(target_family = "unix")]
 impl Pids {
-    async fn wait_reported(recorder: &Recorder) -> Self {
+    pub async fn wait_reported(recorder: &Recorder) -> Self {
         recorder.wait_for_text("pids=").await;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -82,7 +82,7 @@ impl Pids {
     }
 
     /// Whether all are gone within a few seconds.
-    async fn gone(&self) -> bool {
+    pub async fn gone(&self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.0.iter().any(|&pid| alive(pid)) {
             if Instant::now() >= deadline {
@@ -118,7 +118,7 @@ async fn a_stop_ends_the_command_and_its_children_at_once() {
             "{name}: {:?}",
             result.output
         );
-        drop(pids);
+        assert!(pids.gone().await, "{name}: {:?} survived the stop", pids.0);
     }
 }
 
