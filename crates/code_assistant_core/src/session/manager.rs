@@ -38,6 +38,28 @@ pub struct RegistryRequest {
     pub session_disabled_mcp_servers: Option<Vec<String>>,
 }
 
+impl RegistryRequest {
+    /// The registry request of a session with `config`: its project, the MCP
+    /// servers it switched off, and whether the project's `.mcp.json` is
+    /// trusted — which may ask the user through `mediator` (see
+    /// [`SessionManager::resolve_local_mcp_trust`]), so call it without the
+    /// manager locked.
+    pub async fn for_session(
+        config: &SessionConfig,
+        mediator: Option<&dyn PermissionMediator>,
+    ) -> Self {
+        let project_dir = config.effective_project_path().cloned();
+        let disabled = crate::tools::mcp_selection::session_disabled_mcp_servers(config);
+        let include_local_mcp =
+            SessionManager::resolve_local_mcp_trust(project_dir.as_deref(), mediator).await;
+        Self {
+            project_dir,
+            include_local_mcp,
+            session_disabled_mcp_servers: Some(disabled),
+        }
+    }
+}
+
 /// Immutable configuration captured when a run reserves its session.
 /// Settings changed during preparation belong to a subsequent run.
 pub(crate) struct RunConfig {
