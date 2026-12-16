@@ -161,3 +161,67 @@ async fn anthropic_client_sends_the_ordinary_history_unchanged() {
 async fn vertex_client_sends_the_ordinary_history_unchanged() {
     assert_body(&vertex_body(ordinary_request()).await, VERTEX_ORDINARY);
 }
+
+/// Two tool calls, the second answered with a screenshot, and a note the
+/// agent added after the results.
+fn screenshot_request() -> LLMRequest {
+    LLMRequest {
+        session_id: "session-1".into(),
+        messages: vec![
+            Message::new_user("Check the page"),
+            Message::new_assistant_content(vec![
+                ContentBlock::new_tool_use("tool-1-1", "read_files", json!({"paths": ["a"]})),
+                ContentBlock::new_tool_use("tool-1-2", "screenshot", json!({})),
+            ]),
+            Message::new_user_content(vec![
+                ContentBlock::new_tool_result("tool-1-1", "a"),
+                ContentBlock::new_tool_result_with_images(
+                    "tool-1-2",
+                    "Screenshot taken",
+                    vec![
+                        ToolResultImage {
+                            media_type: "image/png".into(),
+                            base64_data: "iVBORw0KGgo=".into(),
+                        },
+                        ToolResultImage {
+                            media_type: "image/jpeg".into(),
+                            base64_data: "/9j/4AAQ".into(),
+                        },
+                    ],
+                ),
+                ContentBlock::new_text("Keep it short."),
+            ]),
+        ],
+        ..LLMRequest::default()
+    }
+}
+
+/// A `tool` message takes text only, and every `tool` message must follow
+/// the assistant message directly: the images come after the last of them,
+/// in a user message that names the tool call.
+#[tokio::test]
+async fn chat_client_sends_tool_result_images_after_the_tool_messages() {
+    let body: serde_json::Value =
+        serde_json::from_str(&chat_body(screenshot_request()).await).unwrap();
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "Check the page"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tool-1-1", "type": "function",
+                    "function": {"name": "read_files", "arguments": "{\"paths\":[\"a\"]}"}},
+                {"id": "tool-1-2", "type": "function",
+                    "function": {"name": "screenshot", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "content": "a", "tool_call_id": "tool-1-1"},
+            {"role": "tool", "content": "Screenshot taken", "tool_call_id": "tool-1-2"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "The images of the result of tool call tool-1-2:"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}}
+            ]},
+            {"role": "user", "content": "Keep it short."}
+        ])
+    );
+}

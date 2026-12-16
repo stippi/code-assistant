@@ -212,6 +212,16 @@ impl StreamStop {
     }
 }
 
+/// An `image_url` content part with the image inline.
+fn image_part(media_type: &str, data: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "image_url",
+        "image_url": {
+            "url": format!("data:{media_type};base64,{data}")
+        }
+    })
+}
+
 /// The stop reason for the caller, from a Chat Completions
 /// `finish_reason`
 /// (https://developers.openai.com/api/reference/resources/chat).
@@ -594,6 +604,9 @@ impl OpenAIClient {
         let mut messages = Vec::new();
         let mut current_content = Vec::new();
         let mut current_images = Vec::new();
+        // Images of the tool results so far, sent once the `tool` messages
+        // end
+        let mut tool_images = Vec::new();
 
         for block in blocks {
             match block {
@@ -612,7 +625,7 @@ impl OpenAIClient {
                         current_images.clear();
                     }
 
-                    // ToolResult as separate "tool" message (text only; OpenAI doesn't support images in tool results)
+                    // A "tool" message takes text only
                     let text = content.text_content();
                     let safe_content = if text.is_empty() {
                         "No output".to_string()
@@ -626,27 +639,40 @@ impl OpenAIClient {
                         tool_calls: None,
                         tool_call_id: Some(tool_use_id.clone()),
                     });
+                    if content.has_images() {
+                        tool_images.push(serde_json::json!({
+                            "type": "text",
+                            "text": format!("The images of the result of tool call {tool_use_id}:")
+                        }));
+                        tool_images.extend(
+                            content
+                                .images()
+                                .iter()
+                                .map(|image| image_part(&image.media_type, &image.base64_data)),
+                        );
+                    }
                 }
-                ContentBlock::Text { text, .. } => current_content.push(text.clone()),
-                ContentBlock::Image {
-                    media_type, data, ..
-                } => {
-                    current_images.push(serde_json::json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!("data:{};base64,{}", media_type, data)
+                other => {
+                    Self::push_tool_images(&mut tool_images, &mut messages);
+                    match other {
+                        ContentBlock::Text { text, .. } => current_content.push(text.clone()),
+                        ContentBlock::Image {
+                            media_type, data, ..
+                        } => current_images.push(image_part(media_type, data)),
+                        ContentBlock::Thinking { thinking, .. } => {
+                            current_content.push(thinking.clone())
                         }
-                    }));
-                }
-                ContentBlock::Thinking { thinking, .. } => current_content.push(thinking.clone()),
-                ContentBlock::RedactedThinking { .. } => {
-                    // Ignore redacted thinking blocks
-                }
-                _ => {
-                    warn!("Unexpected content block type in user message: {:?}", block);
+                        ContentBlock::RedactedThinking { .. } => {
+                            // Ignore redacted thinking blocks
+                        }
+                        _ => {
+                            warn!("Unexpected content block type in user message: {:?}", other);
+                        }
+                    }
                 }
             }
         }
+        Self::push_tool_images(&mut tool_images, &mut messages);
 
         // Add remaining user content if any
         if !current_content.is_empty() || !current_images.is_empty() {
@@ -657,6 +683,24 @@ impl OpenAIClient {
         }
 
         messages
+    }
+
+    /// Send the images of tool results in a user message of their own. The
+    /// `tool` messages must follow the assistant message directly, so this
+    /// comes after the last of them.
+    fn push_tool_images(
+        tool_images: &mut Vec<serde_json::Value>,
+        messages: &mut Vec<OpenAIChatMessage>,
+    ) {
+        if tool_images.is_empty() {
+            return;
+        }
+        messages.push(OpenAIChatMessage {
+            role: "user".to_string(),
+            content: Some(serde_json::Value::Array(std::mem::take(tool_images))),
+            tool_calls: None,
+            tool_call_id: None,
+        });
     }
 
     fn create_user_content_message(
