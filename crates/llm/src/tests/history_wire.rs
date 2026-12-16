@@ -225,3 +225,111 @@ async fn chat_client_sends_tool_result_images_after_the_tool_messages() {
         ])
     );
 }
+
+/// Edge cases several APIs reject: empty text and reasoning blocks, an
+/// assistant message left with nothing to send, and an empty tool list.
+fn empty_blocks_request() -> LLMRequest {
+    LLMRequest {
+        session_id: "session-1".into(),
+        tools: Some(Vec::new()),
+        messages: vec![
+            Message::new_user("Hi"),
+            Message::new_assistant_content(vec![
+                ContentBlock::new_thinking("", ""),
+                ContentBlock::new_text(""),
+                ContentBlock::new_tool_use("tool-1-1", "read_files", json!({"paths": ["a"]})),
+            ]),
+            Message::new_user_content(vec![ContentBlock::new_tool_result("tool-1-1", "a")]),
+            Message::new_assistant_content(vec![
+                ContentBlock::new_thinking("", ""),
+                ContentBlock::new_text(""),
+            ]),
+            Message::new_user("Go on"),
+            Message::new_assistant(""),
+            Message::new_user("Still there?"),
+        ],
+        ..LLMRequest::default()
+    }
+}
+
+fn parse(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap()
+}
+
+#[tokio::test]
+async fn chat_client_leaves_out_empty_reasoning_and_empty_tool_lists() {
+    let body = parse(&chat_body(empty_blocks_request()).await);
+    assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+    let assistant: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .map(|message| &message["content"])
+        .collect();
+    // Empty content stays a string; the API takes it next to tool calls
+    // and for an answer that said nothing
+    assert_eq!(assistant, [&json!(""), &json!(""), &json!("")]);
+
+    // Empty reasoning is left out like empty text, not sent as a text part
+    let request = LLMRequest {
+        messages: vec![
+            Message::new_user("Hi"),
+            Message::new_assistant_content(vec![
+                ContentBlock::new_thinking("", ""),
+                ContentBlock::new_text("Done."),
+            ]),
+        ],
+        ..LLMRequest::default()
+    };
+    let body = parse(&chat_body(request).await);
+    assert_eq!(
+        body["messages"][2],
+        json!({"role": "assistant", "content": "Done."})
+    );
+}
+
+#[tokio::test]
+async fn anthropic_client_leaves_out_empty_blocks_messages_and_tool_lists() {
+    let body = parse(&anthropic_body(empty_blocks_request()).await);
+    assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tool-1-1", "name": "read_files",
+                    "input": {"paths": ["a"]}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tool-1-1", "content": "a"}
+            ]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Go on", "cache_control": {"type": "ephemeral"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Still there?", "cache_control": {"type": "ephemeral"}}
+            ]}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn vertex_client_leaves_out_empty_parts_contents_and_tool_lists() {
+    let body = parse(&vertex_body(empty_blocks_request()).await);
+    assert!(body.get("tools").is_none() && body.get("tool_config").is_none());
+    assert_eq!(
+        body["contents"],
+        json!([
+            {"role": "user", "parts": [{"text": "Hi"}]},
+            {"role": "model", "parts": [
+                {"functionCall": {"name": "read_files", "args": {"paths": ["a"]}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "read_files", "response": {"result": "a"}}}
+            ]},
+            {"role": "user", "parts": [{"text": "Go on"}]},
+            {"role": "user", "parts": [{"text": "Still there?"}]}
+        ])
+    );
+}

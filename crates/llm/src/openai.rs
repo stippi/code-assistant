@@ -552,10 +552,13 @@ impl OpenAIClient {
                         },
                     });
                 }
-                ContentBlock::Thinking { thinking, .. } => content_parts.push(serde_json::json!({
-                    "type": "text",
-                    "text": thinking
-                })),
+                // Empty reasoning is skipped like empty text
+                ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => content_parts
+                    .push(serde_json::json!({
+                        "type": "text",
+                        "text": thinking
+                    })),
+                ContentBlock::Thinking { .. } => {}
                 ContentBlock::RedactedThinking { .. } => {
                     // Ignore redacted thinking blocks
                 }
