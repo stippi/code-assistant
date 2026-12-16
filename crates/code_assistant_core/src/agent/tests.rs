@@ -3219,6 +3219,45 @@ async fn test_caret_tool_block_cut_off_at_the_limit_is_not_run() -> Result<()> {
     Ok(())
 }
 
+/// A caret value never closed is not run: the model is told which line is
+/// missing.
+#[tokio::test]
+async fn test_caret_unclosed_multiline_parameter_is_not_run() -> Result<()> {
+    let (requests, commands) = run_text_dialect_turn(
+        ToolSyntax::Caret,
+        create_test_response_text(
+            "^^^execute_command\nproject: test\ncommand_line ---\nrm -rf build\n^^^\nDone.",
+        ),
+    )
+    .await?;
+
+    assert!(commands.is_empty(), "{commands:?}");
+    assert_eq!(requests.len(), 2);
+    let result = last_message_text(&requests[1]);
+    assert!(result.contains("'--- command_line'"), "{result}");
+    assert!(!result.contains("output limit"), "{result}");
+    Ok(())
+}
+
+/// Cut off at the output limit inside a caret value, the call is recorded
+/// as cut off, with the wording about the limit.
+#[tokio::test]
+async fn test_caret_value_cut_off_at_the_limit_is_not_run() -> Result<()> {
+    let (requests, commands) = run_text_dialect_turn(
+        ToolSyntax::Caret,
+        cut_off_text("^^^execute_command\nproject: test\ncommand_line ---\nrm -rf bu"),
+    )
+    .await?;
+
+    assert!(commands.is_empty(), "{commands:?}");
+    let result = last_message_text(&requests[1]);
+    assert!(
+        result.contains("while you were writing this tool call") && result.contains("not run"),
+        "{result}"
+    );
+    Ok(())
+}
+
 /// The XML parser rejects an unclosed block; at the output limit the error
 /// tells the model why the block was not closed.
 #[tokio::test]

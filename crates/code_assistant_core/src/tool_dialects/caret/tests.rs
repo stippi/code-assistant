@@ -626,3 +626,67 @@ fn fences_with_trailing_whitespace_open_and_close_a_block() -> Result<()> {
     assert_eq!(stored, text.strip_suffix("\nAfter.").unwrap());
     Ok(())
 }
+
+/// A multi-line value never closed is ambiguous: the model may have
+/// forgotten its closing line, or meant the fence as content. Nothing runs,
+/// and the error names what is missing.
+#[test]
+fn an_unclosed_multiline_parameter_is_a_parse_error() {
+    let text = concat!(
+        "^^^write_file\n",
+        "project: test\n",
+        "path: a.txt\n",
+        "content ---\n",
+        "hello\n",
+        "^^^\n",
+        "More text.",
+    );
+    let error = extract(text).unwrap_err().to_string();
+    assert!(error.contains("'content'"), "{error}");
+    assert!(error.contains("'--- content'"), "{error}");
+}
+
+/// As in the XML syntax, the error stands for the whole answer: a complete
+/// block before it does not run either.
+#[test]
+fn an_unclosed_array_is_a_parse_error() {
+    let text = concat!(
+        "^^^read_files\nproject: test\npaths: [\na\n]\n^^^\n",
+        "^^^list_files\nproject: test\npaths: [\nsrc\n^^^\n",
+    );
+    let error = extract(text).unwrap_err().to_string();
+    assert!(error.contains("'paths'"), "{error}");
+    assert!(error.contains("']'"), "{error}");
+}
+
+/// Only the closing fence missing, all values complete: the block runs.
+#[test]
+fn a_block_without_its_closing_fence_runs() -> Result<()> {
+    let (requests, _) =
+        extract("^^^write_file\nproject: test\npath: a.txt\ncontent ---\nhi\n--- content\n")?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].input["content"], "hi");
+    Ok(())
+}
+
+/// At the output limit an open value is where the answer was cut off: the
+/// block is returned, and the agent records it as cut off, not run.
+#[test]
+fn an_open_value_at_the_output_limit_is_a_cut_off_block() -> Result<()> {
+    let response = LLMResponse {
+        content: vec![ContentBlock::new_text(
+            "^^^write_file\nproject: test\npath: a.txt\ncontent ---\nhal",
+        )],
+        usage: Usage::zero(),
+        rate_limit_info: None,
+        stop_reason: Some(llm::StopReason::OutputLimit),
+    };
+    let (requests, _) = crate::tool_dialects::dialect_for(ToolSyntax::Caret).extract_requests(
+        &response,
+        123,
+        0,
+        &crate::tools::test_registry(),
+    )?;
+    assert_eq!(requests.len(), 1);
+    Ok(())
+}

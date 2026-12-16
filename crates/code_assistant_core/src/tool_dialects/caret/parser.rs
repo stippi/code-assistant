@@ -11,12 +11,29 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+/// The tool calls in `text` and the text up to the end of the last one
+/// that runs. A multi-line value or an array that is never closed is an
+/// error: the input is ambiguous.
 pub fn parse_caret_tool_invocations(
     text: &str,
     request_id: u64,
     _start_tool_count: usize,
     filter: Option<&dyn ToolUseFilter>,
     registry: &ToolRegistry,
+) -> Result<(Vec<ToolRequest>, String)> {
+    parse_invocations(text, request_id, filter, registry, false)
+}
+
+/// Like [`parse_caret_tool_invocations`]; with `cut_off` (the answer ended
+/// at a token limit) a value left open at the end of the text is where the
+/// answer was cut off, and its block is returned like a block without its
+/// closing fence.
+pub(crate) fn parse_invocations(
+    text: &str,
+    request_id: u64,
+    filter: Option<&dyn ToolUseFilter>,
+    registry: &ToolRegistry,
+    cut_off: bool,
 ) -> Result<(Vec<ToolRequest>, String)> {
     let mut tool_requests = Vec::new();
     // The opening fence; whitespace may follow the name, as in the stream
@@ -49,7 +66,7 @@ pub fn parse_caret_tool_invocations(
 
         // The block runs to its closing fence, or to the end of the text
         let tool_start = tool_match.end();
-        let block = parse_caret_block(&remaining_text[tool_start..]);
+        let block = parse_caret_block(&remaining_text[tool_start..], tool_name, cut_off)?;
         let tool_end_pos = block.fence_end.map(|end| tool_start + end);
         let tool_end_abs = tool_end_pos.map_or(text.len(), |end| current_offset + end);
 
@@ -120,11 +137,12 @@ enum BlockState {
     Array { name: String, elements: Vec<String> },
 }
 
-/// Parse the tool block that `body`, the text after its opening fence,
-/// starts with. A line `^^^` closes the block only between parameters:
-/// inside a multi-line parameter or an array it is part of the value, as
-/// in the stream processor.
-fn parse_caret_block(body: &str) -> CaretBlock {
+/// Parse the tool block of `tool_name` that `body`, the text after its
+/// opening fence, starts with. A line `^^^` closes the block only between
+/// parameters: inside a multi-line parameter or an array it is part of the
+/// value, as in the stream processor. A value still open at the end of the
+/// text is an error, unless `cut_off` says the answer was cut off there.
+fn parse_caret_block(body: &str, tool_name: &str, cut_off: bool) -> Result<CaretBlock> {
     static MULTILINE_START: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"^([a-zA-Z0-9_]+)\s+---\s*$").unwrap());
     static MULTILINE_END: LazyLock<regex::Regex> =
@@ -146,10 +164,10 @@ fn parse_caret_block(body: &str) -> CaretBlock {
         state = match state {
             BlockState::Parameters => {
                 if line.trim_end() == "^^^" {
-                    return CaretBlock {
+                    return Ok(CaretBlock {
                         params,
                         fence_end: Some(line_start + line.len()),
-                    };
+                    });
                 }
                 let line = line.trim();
                 if let Some((key, value)) = parse_simple_caret_parameter(line) {
@@ -201,18 +219,34 @@ fn parse_caret_block(body: &str) -> CaretBlock {
         };
     }
 
-    // A value left open runs to the end of the text
-    match state {
-        BlockState::Parameters => {}
-        BlockState::Multiline { name, content } => params.entry(name).or_default().push(content),
-        BlockState::Array { name, elements } => {
-            params.insert(name, elements);
+    // A value still open: the model may have forgotten its closing line
+    // (then the fence and what follows are not part of it) or meant them
+    // as content. Only an answer cut off at a token limit explains it.
+    let missing = match state {
+        BlockState::Parameters => None,
+        BlockState::Multiline { name, content } => {
+            let closing = format!("--- {name}");
+            params.entry(name.clone()).or_default().push(content);
+            Some((name, closing))
         }
+        BlockState::Array { name, elements } => {
+            params.insert(name.clone(), elements);
+            Some((name, "]".to_string()))
+        }
+    };
+    if let Some((name, closing)) = missing
+        && !cut_off
+    {
+        return Err(ToolError::ParseError(format!(
+            "Malformed tool invocation: unclosed parameter '{name}' in tool '{tool_name}' - \
+             missing closing line '{closing}'"
+        ))
+        .into());
     }
-    CaretBlock {
+    Ok(CaretBlock {
         params,
         fence_end: None,
-    }
+    })
 }
 
 /// Convert raw parameters to JSON without schema validation (fallback for unregistered tools)
