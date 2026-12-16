@@ -67,7 +67,7 @@ Work Plan
    - Added fields to OpenAIResponsesClient: recorder: Option<APIRecorder>, playback: Option<PlaybackState> (DONE).
    - Added builder methods: with_recorder(path), with_playback(state) (DONE).
    - In send_with_retry: if playback is Some, call playback_request() and skip HTTP (DONE).
-   - Implemented playback_request(): pulls next session, iterates chunks, optionally sleeps (17ms for fast mode or respects original timing), feeds chunks as "data: ..." lines into existing process_sse_line(), emitting StreamingChunk callbacks (DONE).
+   - Implemented playback_request(): pulls next session, iterates chunks, optionally sleeps (17ms for fast mode or respects original timing), feeds chunks as "data: ..." lines through the same SSE reader as live streams (`streaming::SseReader`), emitting StreamingChunk callbacks (DONE).
    - In try_send_request(): added recorder.start_recording(request_json.clone()) before HTTP; during streaming, recorder.record_chunk(data) for each SSE line; recorder.end_recording() on completion (DONE).
    - Non-streaming path updated to record entire response body and handle recorder lifecycle (DONE).
    - All existing tests pass, validating backward compatibility (DONE).
