@@ -449,7 +449,8 @@ impl SessionInstance {
 
     /// Stop the running agent: cancel the run's token, which the loop
     /// checks at its checkpoints and wakes on while it waits, and which
-    /// running tools see in their context. Pending permission requests
+    /// running tools see in their context; a tool still running after a
+    /// grace period is abandoned by the run. Pending permission requests
     /// resolve as denied and an open target question is dropped, so the
     /// agent does not stay blocked waiting for an answer.
     pub fn request_stop(&self) {

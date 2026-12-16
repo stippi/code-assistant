@@ -137,8 +137,9 @@ round-trip, a recurring source of stalls, is gone):
   2-second output windows. The result is marked `stopped` and tells the model the user
   stopped the command. Only executors that poll `should_continue` can be
   interrupted this way: the backend PTY executor and the sandboxed one on
-  macOS; `DefaultCommandExecutor` and the ACP terminal executor run the
-  command to its end.
+  macOS. `DefaultCommandExecutor` and the ACP terminal executor do not react,
+  so the agent loop abandons such a call 3 seconds after the stop
+  (`STOP_GRACE`).
 - A `write_stdin` wait (up to 5 minutes for a poll) ends at the run's
   Stop with the output that arrived so far
   (`PtySession::collect_output_until`); the result says the user stopped

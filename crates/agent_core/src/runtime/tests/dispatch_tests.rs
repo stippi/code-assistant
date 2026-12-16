@@ -500,3 +500,52 @@ async fn results_of_tools_that_need_their_full_output_are_never_spilled() {
     let saved = f.saved.saved();
     assert!(saved.executions[0].spilled.is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_abandons_a_tool_that_outlives_a_stop() {
+    let requests = vec![request("stuck", true), request("next", false)];
+    let f = fixture(&requests);
+    let mut agent = f.agent;
+    let cancellation = agent.cancellation.clone();
+    let task = tokio::spawn(async move {
+        agent.manage_tool_execution(&requests).await.unwrap();
+        agent
+    });
+    f.entered.notified().await;
+    let stopped = tokio::time::Instant::now();
+    cancellation.cancel();
+    // The tool is never released: only abandoning it ends the batch.
+    let agent = task.await.unwrap();
+    assert!(stopped.elapsed() >= super::tool_execution::STOP_GRACE);
+
+    let stuck = agent.journal.find("stuck").expect("journaled");
+    assert!(!stuck.result.is_success());
+    let text = stuck
+        .result
+        .as_render()
+        .render(&mut ResourcesTracker::new());
+    assert!(text.contains("abandoned"), "{text}");
+    assert_eq!(
+        *f.calls.lock().unwrap(),
+        ["stuck"],
+        "nothing runs after the stop"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_lets_a_tool_finish_within_the_stop_grace() {
+    let requests = vec![request("slow", true)];
+    let f = fixture(&requests);
+    let mut agent = f.agent;
+    let cancellation = agent.cancellation.clone();
+    let task = tokio::spawn(async move {
+        agent.manage_tool_execution(&requests).await.unwrap();
+        agent
+    });
+    f.entered.notified().await;
+    cancellation.cancel();
+    tokio::time::sleep(super::tool_execution::STOP_GRACE / 2).await;
+    f.release.notify_one();
+    let agent = task.await.unwrap();
+    assert!(agent.journal.find("slow").unwrap().result.is_success());
+}
