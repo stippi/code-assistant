@@ -1,3 +1,5 @@
+mod responses_wire;
+
 use super::*;
 use crate::types::ToolDefinition;
 use crate::{AnthropicClient, LLMProvider, OpenAIClient};
