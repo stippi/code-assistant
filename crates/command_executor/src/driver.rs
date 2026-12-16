@@ -57,6 +57,13 @@ impl RunOptions {
             timeout: DEFAULT_TIMEOUT,
         }
     }
+
+    pub fn pipes() -> Self {
+        Self {
+            tty: false,
+            ..Self::pty()
+        }
+    }
 }
 
 /// Resolves when the command should be ended: at `timeout`, or once the

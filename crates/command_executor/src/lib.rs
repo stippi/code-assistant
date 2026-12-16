@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 mod default_executor;
 mod driver;
+#[cfg(test)]
+mod executor_tests;
 mod pty_executor;
 mod sandboxed_executor;
 mod shell;

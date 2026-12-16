@@ -1,7 +1,12 @@
-use crate::{CommandExecutor, CommandOutput, SandboxCommandRequest, StreamingCallback};
+//! Runs commands locally on plain pipes, without a terminal (stdin closed,
+//! stdout and stderr merged).
+
+use crate::driver::{RunOptions, run_to_end};
+use crate::{
+    CommandExecutor, CommandOutput, PtySpawnSpec, SandboxCommandRequest, StreamingCallback,
+};
 use anyhow::Result;
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub struct DefaultCommandExecutor;
 
@@ -11,43 +16,10 @@ impl CommandExecutor for DefaultCommandExecutor {
         &self,
         command_line: &str,
         working_dir: Option<&PathBuf>,
-        _sandbox_request: Option<&SandboxCommandRequest>,
+        sandbox_request: Option<&SandboxCommandRequest>,
     ) -> Result<CommandOutput> {
-        // Validate working_dir first
-        if let Some(dir) = working_dir {
-            if !dir.exists() {
-                return Err(anyhow::anyhow!(
-                    "Working directory does not exist: {}",
-                    dir.display()
-                ));
-            }
-            if !dir.is_dir() {
-                return Err(anyhow::anyhow!(
-                    "Path is not a directory: {}",
-                    dir.display()
-                ));
-            }
-        }
-
-        let shell = crate::shell();
-        let mut cmd = process_env::command(&shell.program);
-        cmd.args(shell.args);
-        cmd.arg(format!("{command_line} 2>&1"));
-
-        if let Some(dir) = working_dir {
-            cmd.current_dir(dir);
-        }
-
-        // Use tokio's async Command to avoid blocking the runtime.
-        // A blocking std::process::Command::output() call here would stall
-        // the tokio worker thread, causing apparent hangs when the command
-        // takes time (e.g. `cargo fmt` during format-on-save).
-        let output = cmd.output().await?;
-
-        Ok(CommandOutput::exited(
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-        ))
+        self.execute_streaming(command_line, working_dir, None, sandbox_request)
+            .await
     }
 
     async fn execute_streaming(
@@ -57,96 +29,13 @@ impl CommandExecutor for DefaultCommandExecutor {
         callback: Option<&dyn StreamingCallback>,
         _sandbox_request: Option<&SandboxCommandRequest>,
     ) -> Result<CommandOutput> {
-        // Validate working_dir first
-        if let Some(dir) = working_dir {
-            if !dir.exists() {
-                return Err(anyhow::anyhow!(
-                    "Working directory does not exist: {}",
-                    dir.display()
-                ));
-            }
-            if !dir.is_dir() {
-                return Err(anyhow::anyhow!(
-                    "Path is not a directory: {}",
-                    dir.display()
-                ));
-            }
-        }
-
-        let shell = crate::shell();
-        let mut cmd = process_env::command(&shell.program);
-        cmd.args(shell.args);
-        cmd.arg(command_line);
-
-        if let Some(dir) = working_dir {
-            cmd.current_dir(dir);
-        }
-
-        // Configure to capture stdout and stderr separately for streaming
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-
-        let mut child = cmd.spawn()?;
-
-        let mut accumulated_output = String::new();
-
-        if let Some(callback) = callback {
-            let stdout = child.stdout.take().unwrap();
-            let stderr = child.stderr.take().unwrap();
-
-            // Stream stdout and stderr concurrently
-            let stdout_reader = BufReader::new(stdout);
-            let stderr_reader = BufReader::new(stderr);
-
-            let mut stdout_lines = stdout_reader.lines();
-            let mut stderr_lines = stderr_reader.lines();
-
-            let mut stdout_done = false;
-            let mut stderr_done = false;
-
-            while !stdout_done || !stderr_done {
-                tokio::select! {
-                    line = stdout_lines.next_line(), if !stdout_done => {
-                        match line? {
-                            Some(line) => {
-                                let line_with_newline = format!("{line}\n");
-                                accumulated_output.push_str(&line_with_newline);
-                                let _ = callback.on_output_chunk(&line_with_newline);
-                            }
-                            None => stdout_done = true,
-                        }
-                    }
-                    line = stderr_lines.next_line(), if !stderr_done => {
-                        match line? {
-                            Some(line) => {
-                                let line_with_newline = format!("{line}\n");
-                                accumulated_output.push_str(&line_with_newline);
-                                let _ = callback.on_output_chunk(&line_with_newline);
-                            }
-                            None => stderr_done = true,
-                        }
-                    }
-                }
-            }
-        } else {
-            // No callback, just wait for completion and read all output
-            let output = child.wait_with_output().await?;
-            accumulated_output = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr_output = String::from_utf8_lossy(&output.stderr);
-            if !stderr_output.is_empty() {
-                accumulated_output.push_str(&stderr_output);
-            }
-
-            return Ok(CommandOutput::exited(
-                output.status.code(),
-                accumulated_output,
-            ));
-        }
-
-        // Wait for the process to complete
-        let status = child.wait().await?;
-
-        Ok(CommandOutput::exited(status.code(), accumulated_output))
+        run_to_end(
+            PtySpawnSpec::shell(command_line),
+            working_dir,
+            callback,
+            RunOptions::pipes(),
+        )
+        .await
     }
 }
 
@@ -163,5 +52,26 @@ mod tests {
         assert_eq!(result.exit_code, Some(3));
         assert!(result.output.contains("warn"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn stdin_is_closed() -> Result<()> {
+        // A command that reads stdin must not wait for (or eat) the input
+        // of the process that runs it.
+        let result = DefaultCommandExecutor
+            .execute("cat; echo after-cat", None, None)
+            .await?;
+        assert!(result.output.contains("after-cat"), "{:?}", result.output);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_working_dir_is_an_error() {
+        let missing = PathBuf::from("/definitely/not/here");
+        let error = DefaultCommandExecutor
+            .execute("true", Some(&missing), None)
+            .await
+            .expect_err("a missing working dir fails");
+        assert!(error.to_string().contains("does not exist"), "{error}");
     }
 }

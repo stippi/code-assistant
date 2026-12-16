@@ -15,3 +15,6 @@ tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1.40.0", features = ["macros", "rt-multi-thread", "time"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
