@@ -3128,6 +3128,9 @@ mod tests {
             vec![
                 Message::new_user("task"),
                 Message::new_assistant("done").with_usage(usage.clone()),
+                // Its stream was cut short before any usage arrived.
+                Message::new_user("more"),
+                Message::new_assistant("stopped").with_usage(llm::Usage::zero()),
             ],
         );
 

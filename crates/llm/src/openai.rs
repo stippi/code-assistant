@@ -1080,15 +1080,6 @@ impl OpenAIClient {
                 Ok(()) => {}
                 Err(e) if crate::is_stop_streaming(&e) => {
                     debug!("Stopping the stream early ({e:#})");
-                    // The usage comes in the last chunk.
-                    crate::streaming::drain_for_usage(&mut reader, |data| {
-                        let chunk = serde_json::from_str::<OpenAIStreamResponse>(data).ok();
-                        if let Some(chunk_usage) = chunk.and_then(|chunk| chunk.usage) {
-                            usage = Some(chunk_usage);
-                        }
-                        false
-                    })
-                    .await;
                     stopped_by_callback = true;
                     break;
                 }

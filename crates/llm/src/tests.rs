@@ -1479,6 +1479,22 @@ async fn create_scripted_server(
     replies: Vec<Vec<serde_json::Value>>,
     frame: fn(&serde_json::Value) -> String,
 ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    create_scripted_server_with_body(replies, frame, axum::body::Body::from).await
+}
+
+/// A body that sends `text` and then neither ends nor sends anything else,
+/// like a model that is still writing.
+fn unending_body(text: String) -> axum::body::Body {
+    use futures_util::StreamExt;
+    let sent = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(text)]);
+    axum::body::Body::from_stream(sent.chain(futures_util::stream::pending()))
+}
+
+async fn create_scripted_server_with_body(
+    replies: Vec<Vec<serde_json::Value>>,
+    frame: fn(&serde_json::Value) -> String,
+    body: fn(String) -> axum::body::Body,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
     let replies = Arc::new(replies);
@@ -1502,7 +1518,7 @@ async fn create_scripted_server(
                 axum::response::Response::builder()
                     .status(axum::http::StatusCode::OK)
                     .header("content-type", "text/event-stream")
-                    .body(axum::body::Body::from(sse))
+                    .body(body(sse))
                     .unwrap()
             }
         }),
@@ -1740,46 +1756,24 @@ async fn test_ollama_stream_error_is_a_provider_error() {
 // A callback that stops the stream keeps the answer so far
 // ---------------------------------------------------------------------------
 
-/// The text a stopping callback saw before it stopped the stream, and every
-/// chunk it was handed after.
-type Stopped = (Arc<Mutex<String>>, Arc<Mutex<Vec<StreamingChunk>>>);
-
 /// A callback that ends the stream once the text has said "STOP", like a
-/// text tool dialect after a complete tool block.
-fn stopping_callback() -> (StreamingCallback, Stopped) {
+/// text tool dialect after a complete tool block, and the text it saw.
+fn stopping_callback() -> (StreamingCallback, Arc<Mutex<String>>) {
     let seen = Arc::new(Mutex::new(String::new()));
-    let after = Arc::new(Mutex::new(Vec::new()));
     let callback: StreamingCallback = Box::new({
-        let (seen, after) = (seen.clone(), after.clone());
+        let seen = seen.clone();
         move |chunk: &StreamingChunk| {
-            let mut seen = seen.lock().unwrap();
-            if seen.contains("STOP") {
-                after.lock().unwrap().push(chunk.clone());
-                if matches!(chunk, StreamingChunk::Text(_)) {
+            if let StreamingChunk::Text(text) = chunk {
+                let mut seen = seen.lock().unwrap();
+                if seen.contains("STOP") {
                     return Err(crate::StopStreaming::new("text after the tool block").into());
                 }
-            } else if let StreamingChunk::Text(text) = chunk {
                 seen.push_str(text);
             }
             Ok(())
         }
     });
-    (callback, (seen, after))
-}
-
-/// What a stopped client may still send: the refused chunk first, then
-/// only the end of the stream.
-fn assert_nothing_forwarded_after_the_stop(after: &[StreamingChunk], name: &str) {
-    assert!(
-        matches!(after.first(), Some(StreamingChunk::Text(text)) if text == " refused"),
-        "{name}: {after:?}"
-    );
-    let forwarded: Vec<_> = after
-        .iter()
-        .skip(1)
-        .filter(|chunk| !matches!(chunk, StreamingChunk::StreamingComplete))
-        .collect();
-    assert!(forwarded.is_empty(), "{name}: {after:?}");
+    (callback, seen)
 }
 
 /// The text blocks of `response`, joined.
@@ -1794,40 +1788,28 @@ fn response_text(response: &LLMResponse) -> String {
         .collect()
 }
 
-/// Every client stops reading when the callback says so and returns what
-/// streamed until then (the refused chunk included, as the clients keep a
+/// Every client ends the request when the callback says so, though the model
+/// is still writing, and returns what streamed until then (the refused chunk included, as the clients keep a
 /// chunk before they hand it on), without sending the request again.
 #[tokio::test]
 async fn test_every_client_stops_where_the_callback_says() -> Result<()> {
     type Client = fn(String) -> Box<dyn LLMProvider>;
-    let anthropic = {
-        let mut events = vec![
-            message_start(),
-            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello STOP"}}),
-            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " refused"}}),
-            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " never"}}),
-            json!({"type": "content_block_stop", "index": 0}),
-        ];
-        events.extend(message_end());
-        events
-    };
+    let anthropic = vec![
+        message_start(),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello STOP"}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " refused"}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " never"}}),
+    ];
     let chat = vec![
         chat_chunk(json!({"role": "assistant", "content": "Hello STOP"}), None),
         chat_chunk(json!({"content": " refused"}), None),
         chat_chunk(json!({"content": " never"}), None),
-        chat_chunk(json!({}), Some("stop")),
-        json!({"object": "chat.completion.chunk", "choices": [],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
     ];
     let vertex = vec![
         vertex_chunk("Hello STOP"),
         vertex_chunk(" refused"),
         vertex_chunk(" never"),
-        json!({"candidates": [{"content": {"role": "model", "parts": [{"text": ""}]},
-                "finishReason": "STOP"}],
-            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5,
-                "totalTokenCount": 15}}),
     ];
     let responses = vec![
         json!({"type": "response.created", "response": {"id": "resp_1"}}),
@@ -1836,19 +1818,11 @@ async fn test_every_client_stops_where_the_callback_says() -> Result<()> {
         json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hello STOP"}),
         json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": " refused"}),
         json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": " never"}),
-        json!({"type": "response.output_item.done",
-            "item": {"type": "message", "id": "msg_1", "role": "assistant",
-                "content": [{"type": "output_text", "text": "Hello STOP refused never"}]}}),
-        json!({"type": "response.completed",
-            "response": {"id": "resp_1", "status": "completed", "output": [],
-                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}}),
     ];
     let ollama = vec![
         json!({"message": {"role": "assistant", "content": "Hello STOP"}, "done": false}),
         json!({"message": {"role": "assistant", "content": " refused"}, "done": false}),
         json!({"message": {"role": "assistant", "content": " never"}, "done": false}),
-        json!({"message": {"role": "assistant", "content": ""}, "done": true,
-            "prompt_eval_count": 10, "eval_count": 5}),
     ];
 
     let cases: Vec<(&str, Vec<serde_json::Value>, Client)> = vec![
@@ -1874,41 +1848,40 @@ async fn test_every_client_stops_where_the_callback_says() -> Result<()> {
         }),
     ];
     for (name, events, client) in cases {
-        let (url, requests) = create_scripted_sse_server(vec![events.clone(), events]).await;
-        let (callback, (seen, after)) = stopping_callback();
-        let response = client(url)
-            .send_message(hello_request(), Some(&callback))
-            .await?;
+        let (url, requests) = create_scripted_server_with_body(
+            vec![events.clone(), events],
+            |event| format!("data: {event}\n\n"),
+            unending_body,
+        )
+        .await;
+        let (callback, seen) = stopping_callback();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client(url).send_message(hello_request(), Some(&callback)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{name} reads on after the stop"))?;
         assert_eq!(response_text(&response), "Hello STOP refused", "{name}");
         assert_eq!(*seen.lock().unwrap(), "Hello STOP", "{name}");
-        assert_nothing_forwarded_after_the_stop(&after.lock().unwrap(), name);
         assert_eq!(requests.lock().unwrap().len(), 1, "{name}");
         assert_eq!(
             response.stop_reason,
             Some(StopReason::StoppedByCallback),
             "{name}"
         );
-        // The usage comes at the end of the stream.
-        assert_eq!(
-            (response.usage.input_tokens, response.usage.output_tokens),
-            (10, 5),
-            "{name}"
-        );
     }
 
-    let (url, requests) = create_scripted_server(vec![ollama], |event| format!("{event}\n")).await;
-    let (callback, (seen, after)) = stopping_callback();
-    let response = crate::OllamaClient::new("llama-test".into(), url)
-        .send_message(hello_request(), Some(&callback))
-        .await?;
+    let (url, requests) =
+        create_scripted_server_with_body(vec![ollama], |event| format!("{event}\n"), unending_body)
+            .await;
+    let (callback, seen) = stopping_callback();
+    let mut client = crate::OllamaClient::new("llama-test".into(), url);
+    let request = client.send_message(hello_request(), Some(&callback));
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+        .await
+        .expect("ollama reads on after the stop")?;
     assert_eq!(response_text(&response), "Hello STOP refused", "ollama");
     assert_eq!(*seen.lock().unwrap(), "Hello STOP", "ollama");
-    assert_nothing_forwarded_after_the_stop(&after.lock().unwrap(), "ollama");
-    assert_eq!(
-        (response.usage.input_tokens, response.usage.output_tokens),
-        (10, 5),
-        "ollama"
-    );
     assert_eq!(requests.lock().unwrap().len(), 1, "ollama");
     assert_eq!(response.stop_reason, Some(StopReason::StoppedByCallback));
     Ok(())
