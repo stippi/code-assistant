@@ -201,6 +201,10 @@ pub enum AgentUiEvent {
         duration_seconds: Option<f64>,
         images: Vec<ImageData>,
     },
+    /// The model's last answer was cut off at a token limit and the turn
+    /// ended with it (no tool call to run). `message` tells the user why
+    /// the answer stops where it does.
+    AnswerCutOff { message: String },
     /// Show a brief, auto-dismissing status notification
     /// (e.g. "Stream interrupted — retrying").
     ShowTransientStatus { message: String },

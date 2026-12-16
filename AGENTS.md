@@ -122,6 +122,12 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   agent loop (`plugins::DefaultRecovery`) retries broken streams and empty
   answers (`agent_core::types::EmptyResponse`), which used to end a turn
   silently with *Resume*; see `docs/retry-policy.md`
+- Clients report why an answer ended (`LLMResponse::stop_reason`,
+  `llm::StopReason`); at the output limit the loop does not run a cut-off
+  last tool call, ends a cut-off text answer with a notice
+  (`AgentUiEvent::AnswerCutOff`) and fails an answer without content
+  (`NoAnswerWithinLimit`) instead of retrying it; `runtime/output_limit.rs`,
+  `docs/retry-policy.md`
 
 ### Built-in Tool Toggles
 - Groups of built-in tools (browser, web, terminal, sub-agents, wakeups,

@@ -118,9 +118,13 @@ impl Invocation {
 }
 
 impl AgentRuntime {
+    /// Run `requests` and record their results as the next message.
+    /// `cut_off` names a call the provider cut off at a token limit, and
+    /// that limit: it is recorded as not run (see [`super::output_limit`]).
     pub(super) async fn manage_tool_execution(
         &mut self,
         requests: &[ToolRequest],
+        cut_off: Option<(&str, &str)>,
     ) -> Result<LoopFlow> {
         let mut seen = std::collections::HashSet::new();
         for request in requests {
@@ -157,6 +161,18 @@ impl AgentRuntime {
             for i in index..end {
                 if self.cancellation.is_cancelled() {
                     break;
+                }
+                if let Some((id, limit)) = cut_off
+                    && requests[i].id == id
+                {
+                    let output = RuntimeToolOutput::not_started(
+                        super::output_limit::cut_off_tool_call_notice(limit),
+                    );
+                    blocks[i] = Some(
+                        self.commit_completion(Completion::runtime(&requests[i], output))
+                            .await?,
+                    );
+                    continue;
                 }
                 match self.prepare_invocation(&requests[i], detached).await? {
                     Ok(invocation) => pending.push(async move { (i, invocation.run().await) }),

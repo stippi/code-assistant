@@ -3,6 +3,7 @@
 
 mod handoff;
 mod images;
+mod output_limit;
 #[cfg(test)]
 mod tests;
 mod tool_execution;
@@ -128,6 +129,8 @@ pub struct AgentRuntime {
 
     /// Every tool call of the conversation with its outcome.
     journal: ToolJournal,
+    /// Why the last answer of the current or last run ended. Run-local.
+    last_stop_reason: Option<llm::StopReason>,
     // Cached system prompts keyed by model hint
     cached_system_prompts: HashMap<String, String>,
     // Optional model identifier used for prompt selection
@@ -207,6 +210,7 @@ impl AgentRuntime {
             prompt_projection: PromptProjection::default(),
             rejected_image_limit: None,
             journal: ToolJournal::default(),
+            last_stop_reason: None,
             cached_system_prompts: HashMap::new(),
             next_request_id: 1, // Start from 1
             session_id: None,
@@ -446,6 +450,14 @@ impl AgentRuntime {
         }
     }
 
+    /// Why the last answer of the last run ended, as the provider reported
+    /// it; `None` before the first answer or when the provider did not say.
+    /// An answer the run ends with that was cut off at a token limit
+    /// (`StopReason::is_cut_off`) is incomplete.
+    pub fn last_stop_reason(&self) -> Option<&llm::StopReason> {
+        self.last_stop_reason.as_ref()
+    }
+
     /// The messages on the active path, in order.
     pub fn message_history(&self) -> Vec<Message> {
         self.conversation.history()
@@ -565,6 +577,7 @@ impl AgentRuntime {
         // The offer changes only here, between runs: never while the model
         // works with it.
         self.settle_tool_offer();
+        self.last_stop_reason = None;
 
         loop {
             self.cancellation.check()?;
@@ -602,6 +615,14 @@ impl AgentRuntime {
                 .get_next_assistant_message(messages, reserved_node_id)
                 .await
                 .and_then(|(response, request_id)| {
+                    if let Some(stop_reason) = response
+                        .stop_reason
+                        .clone()
+                        .filter(llm::StopReason::is_cut_off)
+                        && llm::ProviderRefusal::answer_is_empty(&response.content)
+                    {
+                        return Err(crate::types::NoAnswerWithinLimit { stop_reason }.into());
+                    }
                     if response.content.is_empty() {
                         return Err(crate::types::EmptyResponse.into());
                     }
@@ -619,6 +640,8 @@ impl AgentRuntime {
                 // retries get_next_assistant_message. (StreamingStopped was already
                 // sent by get_next_assistant_message in its error path.)
                 Err(e) if e.is::<tools_core::Cancelled>() => return Err(e),
+                // Sent again, it would reach the same limit.
+                Err(e) if e.is::<crate::types::NoAnswerWithinLimit>() => return Err(e),
                 Err(e) => match self.hooks.recovery.classify(&e, streaming_retry_count) {
                     RecoveryAction::ReduceContext => {
                         self.recover_from_oversized_prompt().await?;
@@ -660,6 +683,7 @@ impl AgentRuntime {
             };
 
             self.cancellation.check()?;
+            self.last_stop_reason = llm_response.stop_reason.clone();
             // 2. Add original LLM response to message history using the pre-allocated node_id
             self.append_message_with_node_id(
                 Message::new_assistant_content(llm_response.content.clone())
@@ -681,6 +705,16 @@ impl AgentRuntime {
                 self.correct_last_assistant_response(&truncated_response)?;
             }
 
+            // The last tool call of an answer cut off at a token limit may
+            // have partial input; it is recorded as not run.
+            let cut_off = output_limit::cut_off_tool_call(
+                &llm_response,
+                &tool_requests,
+                request_id,
+                self.dialect.as_ref(),
+                self.registry.as_ref(),
+            );
+
             match flow {
                 LoopFlow::GetUserInput => {
                     // In on-demand mode, we don't wait for user input
@@ -692,7 +726,13 @@ impl AgentRuntime {
                 LoopFlow::Continue => {
                     if !tool_requests.is_empty() {
                         // Tools were requested, manage their execution
-                        let flow = self.manage_tool_execution(&tool_requests).await?;
+                        let cut_off = cut_off.as_deref().zip(
+                            llm_response
+                                .stop_reason
+                                .as_ref()
+                                .and_then(llm::StopReason::limit_name),
+                        );
+                        let flow = self.manage_tool_execution(&tool_requests, cut_off).await?;
 
                         // Save state after tool executions
                         self.checkpoint()?;
@@ -746,6 +786,18 @@ impl AgentRuntime {
             self.registry.as_ref(),
         ) {
             Ok((requests, truncated_response)) => {
+                if requests.is_empty()
+                    && let Some(limit) = llm_response
+                        .stop_reason
+                        .as_ref()
+                        .and_then(llm::StopReason::limit_name)
+                {
+                    warn!("The answer was cut off at {limit}");
+                    self.send_ui(AgentUiEvent::AnswerCutOff {
+                        message: answer_cut_off_notice(limit),
+                    })
+                    .await?;
+                }
                 if requests.is_empty() && !self.has_pending_message() {
                     Ok((requests, LoopFlow::GetUserInput, truncated_response))
                 } else {
@@ -753,7 +805,20 @@ impl AgentRuntime {
                 }
             }
             Err(e) => {
-                let error_text = Self::format_error_for_user(&e);
+                let mut error_text = Self::format_error_for_user(&e);
+                // A tool block left open at a token limit was cut off, not
+                // malformed.
+                if let Some(limit) = llm_response
+                    .stop_reason
+                    .as_ref()
+                    .and_then(llm::StopReason::limit_name)
+                {
+                    error_text.push_str(&format!(
+                        " Your response reached {limit}, which cut it off; nothing in it was \
+                         run. Send the tool call again in a shorter form, for example split a \
+                         large file write into several smaller edits."
+                    ));
+                }
 
                 let error_msg = if self.dialect.uses_native_tools() {
                     // For native mode, keep text message since parsing errors occur before
@@ -1101,7 +1166,8 @@ impl AgentRuntime {
     /// `prompt` is appended as a user message; without one, the history must
     /// already end with the request. The request keeps the tool definitions
     /// so the cached prompt prefix stays valid; a model that answers with
-    /// tool calls instead of text is asked once more.
+    /// tool calls instead of text is asked once more. A handoff cut off at a
+    /// token limit is an error.
     pub async fn generate_handoff(&mut self, prompt: Option<&str>) -> Result<String> {
         let mut messages = self.render_tool_results_in_messages();
         // The handoff must fit the image limit the compaction is for. The
@@ -1126,6 +1192,19 @@ impl AgentRuntime {
                 append_text(last, HANDOFF_TOOL_CALL_REMINDER);
             }
             let (response, _) = self.get_non_streaming_response(request).await?;
+            // A handoff cut off at a token limit would replace the context
+            // with part of what the model meant to hand over.
+            if let Some(limit) = response
+                .stop_reason
+                .as_ref()
+                .and_then(llm::StopReason::limit_name)
+            {
+                anyhow::bail!(
+                    "The model's handoff text was cut off: it reached {limit}, so the \
+                     conversation was left as it is. Try again with a lower effort, or \
+                     continue in a fresh context with /new."
+                );
+            }
             if let Some(text) = Self::handoff_text(&response.content) {
                 return Ok(text);
             }
@@ -1592,6 +1671,7 @@ impl AgentRuntime {
             content,
             usage: llm::Usage::zero(),
             rate_limit_info: None,
+            stop_reason: None,
         };
         self.dialect
             .extract_requests(
@@ -1865,6 +1945,7 @@ impl AgentRuntime {
                     content: vec![ContentBlock::new_text(text.clone())],
                     usage: llm::Usage::zero(),
                     rate_limit_info: None,
+                    stop_reason: None,
                 };
                 if let Ok((requests, _)) =
                     dialect.extract_requests(&response, request_id, 0, registry)
@@ -1955,6 +2036,17 @@ fn append_text(message: &mut Message, text: &str) {
         }
         MessageContent::Structured(blocks) => blocks.push(ContentBlock::new_text(text)),
     }
+}
+
+/// What the user is told when the turn ends with an answer cut off at
+/// `limit` ("the output limit", "the context window").
+fn answer_cut_off_notice(limit: &str) -> String {
+    let advice = if limit == "the output limit" {
+        " If this happens often, a lower effort leaves more of the limit for the answer."
+    } else {
+        ""
+    };
+    format!("The model's answer was cut off: it reached {limit}. Ask it to continue.{advice}")
 }
 
 /// What the model sees in place of a tool result the provider refused to

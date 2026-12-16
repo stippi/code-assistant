@@ -161,6 +161,9 @@ pub struct Gpui {
 
     // Error state management
     current_error: Arc<Mutex<Option<String>>>,
+    /// Why the viewed session's last answer stops where it does (cut off at
+    /// a token limit), shown in the error banner once the run has ended.
+    answer_notice: Arc<Mutex<Option<String>>>,
     // Transient status notification (auto-dismisses after a few seconds)
     transient_status: Arc<Mutex<Option<String>>>,
 
@@ -478,6 +481,7 @@ impl Gpui {
         self.message_queue.lock().unwrap().clear();
         *self.current_session_activity_state.lock().unwrap() = None;
         *self.current_error.lock().unwrap() = None;
+        *self.answer_notice.lock().unwrap() = None;
         *self.plan_state.lock().unwrap() = None;
         *self.current_model.lock().unwrap() = None;
         *self.current_effort.lock().unwrap() = Default::default();
@@ -568,6 +572,7 @@ impl Gpui {
 
             // Error state management
             current_error: Arc::new(Mutex::new(None)),
+            answer_notice: Arc::new(Mutex::new(None)),
             transient_status: Arc::new(Mutex::new(None)),
 
             // Current model selection

@@ -32,7 +32,8 @@ struct OllamaMessage {
 struct OllamaResponse {
     #[serde(default)]
     message: OllamaMessage,
-    #[allow(dead_code)]
+    /// Why the answer ended, in the final (`done`) line.
+    #[serde(default)]
     done_reason: Option<String>,
     #[serde(default)]
     done: bool,
@@ -54,6 +55,17 @@ struct OllamaToolCall {
 struct OllamaFunction {
     name: String,
     arguments: serde_json::Value,
+}
+
+/// The stop reason for the caller, from Ollama's `done_reason`: `stop` or
+/// `length` (https://docs.ollama.com/api/chat; set in the server's
+/// `llm.DoneReason`).
+fn stop_reason(done_reason: Option<&str>) -> Option<StopReason> {
+    Some(match done_reason? {
+        "stop" => StopReason::Finished,
+        "length" => StopReason::OutputLimit,
+        other => StopReason::Other(other.to_string()),
+    })
 }
 
 pub struct OllamaClient {
@@ -136,7 +148,7 @@ impl OllamaClient {
                     tool_calls.push(OllamaToolCall {
                         function: OllamaFunction {
                             name: name.clone(),
-                            arguments: input.clone(),
+                            arguments: tool_input_object(input),
                         },
                     });
                 }
@@ -282,6 +294,7 @@ impl OllamaClient {
             .map_err(|e| anyhow::anyhow!("Failed to parse Ollama response: {e}"))?;
 
         let mut content = Vec::new();
+        let stop_reason = stop_reason(ollama_response.done_reason.as_deref());
 
         if !ollama_response.message.content.is_empty() {
             content.push(ContentBlock::Text {
@@ -315,6 +328,7 @@ impl OllamaClient {
                 cache_read_input_tokens: 0,
             },
             rate_limit_info: None,
+            stop_reason,
         })
     }
 
@@ -353,6 +367,8 @@ impl OllamaClient {
         let mut content_blocks: Vec<ContentBlock> = Vec::new();
         let mut tool_counter = 0;
         let mut final_eval_counts = (0u32, 0u32); // (prompt_eval_count, eval_count)
+        let mut done_reason = None;
+        let mut stopped_by_callback = false;
 
         // A local server may load the model before it answers, so allow it
         // the idle timeout for the first chunk.
@@ -365,6 +381,7 @@ impl OllamaClient {
             content_blocks: &mut Vec<ContentBlock>,
             tool_counter: &mut u32,
             final_eval_counts: &mut (u32, u32),
+            done_reason: &mut Option<String>,
             streaming_callback: &StreamingCallback,
             request_id: u64,
         ) -> Result<()> {
@@ -443,6 +460,7 @@ impl OllamaClient {
                 if chunk_response.done {
                     *final_eval_counts =
                         (chunk_response.prompt_eval_count, chunk_response.eval_count);
+                    done_reason.clone_from(&chunk_response.done_reason);
 
                     // Complete any active blocks
                     let now = std::time::SystemTime::now();
@@ -466,6 +484,7 @@ impl OllamaClient {
                 &mut content_blocks,
                 &mut tool_counter,
                 &mut final_eval_counts,
+                &mut done_reason,
                 streaming_callback,
                 request_id,
             );
@@ -473,6 +492,7 @@ impl OllamaClient {
                 Ok(()) => {}
                 Err(e) if crate::is_stop_streaming(&e) => {
                     debug!("Stopping the stream early ({e:#})");
+                    stopped_by_callback = true;
                     break;
                 }
                 Err(e) => return Err(e),
@@ -492,6 +512,11 @@ impl OllamaClient {
                 cache_read_input_tokens: 0,
             },
             rate_limit_info: None,
+            stop_reason: if stopped_by_callback {
+                Some(StopReason::StoppedByCallback)
+            } else {
+                stop_reason(done_reason.as_deref())
+            },
         })
     }
 }
@@ -564,6 +589,17 @@ impl LLMProvider for OllamaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_reasons_are_mapped() {
+        assert_eq!(stop_reason(Some("stop")), Some(StopReason::Finished));
+        assert_eq!(stop_reason(Some("length")), Some(StopReason::OutputLimit));
+        assert_eq!(
+            stop_reason(Some("unload")),
+            Some(StopReason::Other("unload".into()))
+        );
+        assert_eq!(stop_reason(None), None);
+    }
 
     #[test]
     fn tool_result_images_travel_on_the_tool_message() {

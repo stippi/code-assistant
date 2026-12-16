@@ -13,6 +13,9 @@ pub(crate) struct ResponsesResponse {
     output: Vec<OutputItem>,
     #[serde(default)]
     usage: Option<ResponsesUsage>,
+    /// `completed`, or `incomplete` when it stopped early.
+    #[serde(default)]
+    status: Option<String>,
     /// Why the response stopped early, when its status is `incomplete`.
     #[serde(default)]
     incomplete_details: Option<IncompleteDetails>,
@@ -193,9 +196,29 @@ pub(crate) fn refusal_error(
     })
 }
 
-/// The content and usage of a complete (non-streamed) response, or the
-/// provider's refusal when it answered nothing usable.
-pub(crate) fn convert_response(response: ResponsesResponse) -> Result<(Vec<ContentBlock>, Usage)> {
+/// The stop reason for the caller, from a response's `status` and
+/// `incomplete_details.reason`
+/// (https://developers.openai.com/api/reference/resources/responses).
+pub(crate) fn stop_reason(
+    status: Option<&str>,
+    incomplete_reason: Option<&str>,
+) -> Option<StopReason> {
+    if let Some(reason) = incomplete_reason {
+        return Some(match reason {
+            "max_output_tokens" => StopReason::OutputLimit,
+            "content_filter" => StopReason::Refused,
+            other => StopReason::Other(other.to_string()),
+        });
+    }
+    Some(match status? {
+        "completed" => StopReason::Finished,
+        other => StopReason::Other(other.to_string()),
+    })
+}
+
+/// The content, usage and stop reason of a complete (non-streamed)
+/// response, or the provider's refusal when it answered nothing usable.
+pub(crate) fn convert_response(response: ResponsesResponse) -> Result<LLMResponse> {
     let refusal = output_refusal(&response.output);
     let incomplete_reason = response.incomplete_details.and_then(|d| d.reason);
     let content = convert_output(response.output);
@@ -203,7 +226,12 @@ pub(crate) fn convert_response(response: ResponsesResponse) -> Result<(Vec<Conte
         return Err(refusal.into());
     }
     let usage = response.usage.map_or_else(Usage::zero, |u| u.to_usage());
-    Ok((content, usage))
+    Ok(LLMResponse {
+        content,
+        usage,
+        rate_limit_info: None,
+        stop_reason: stop_reason(response.status.as_deref(), incomplete_reason.as_deref()),
+    })
 }
 
 /// Convert Responses API output to internal format
@@ -417,7 +445,35 @@ mod tests {
         // Running out of output tokens is not a refusal.
         let truncated = parse(serde_json::json!({"id": "resp_3", "status": "incomplete",
             "incomplete_details": {"reason": "max_output_tokens"}, "output": []}));
-        assert!(convert_response(truncated).is_ok());
+        let truncated = convert_response(truncated).expect("an answer");
+        assert_eq!(truncated.stop_reason, Some(StopReason::OutputLimit));
+    }
+
+    /// Responses statuses and incomplete reasons, from
+    /// https://developers.openai.com/api/reference/resources/responses.
+    #[test]
+    fn test_stop_reasons_are_mapped() {
+        assert_eq!(
+            stop_reason(Some("completed"), None),
+            Some(StopReason::Finished)
+        );
+        assert_eq!(
+            stop_reason(Some("incomplete"), Some("max_output_tokens")),
+            Some(StopReason::OutputLimit)
+        );
+        assert_eq!(
+            stop_reason(Some("incomplete"), Some("content_filter")),
+            Some(StopReason::Refused)
+        );
+        assert_eq!(
+            stop_reason(Some("incomplete"), Some("max_messages")),
+            Some(StopReason::Other("max_messages".into()))
+        );
+        assert_eq!(
+            stop_reason(Some("incomplete"), None),
+            Some(StopReason::Other("incomplete".into()))
+        );
+        assert_eq!(stop_reason(None, None), None);
     }
 
     #[test]

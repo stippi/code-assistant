@@ -212,6 +212,19 @@ impl StreamStop {
     }
 }
 
+/// The stop reason for the caller, from a Chat Completions
+/// `finish_reason`
+/// (https://developers.openai.com/api/reference/resources/chat).
+fn stop_reason(finish_reason: Option<&str>) -> Option<StopReason> {
+    Some(match finish_reason? {
+        "stop" => StopReason::Finished,
+        "tool_calls" | "function_call" => StopReason::ToolUse,
+        "length" => StopReason::OutputLimit,
+        "content_filter" => StopReason::Refused,
+        other => StopReason::Other(other.to_string()),
+    })
+}
+
 #[derive(Debug, Deserialize, Clone)]
 struct OpenAIToolCallDelta {
     #[allow(dead_code)]
@@ -525,7 +538,7 @@ impl OpenAIClient {
                         call_type: "function".to_string(),
                         function: OpenAIFunction {
                             name: name.clone(),
-                            arguments: serde_json::to_string(input).unwrap_or_default(),
+                            arguments: tool_arguments_text(input),
                         },
                     });
                 }
@@ -828,6 +841,7 @@ impl OpenAIClient {
         let mut stop = StreamStop::default();
 
         let mut usage = None;
+        let mut stopped_by_callback = false;
 
         fn process_event(
             data: &str,
@@ -1066,6 +1080,7 @@ impl OpenAIClient {
                 Ok(()) => {}
                 Err(e) if crate::is_stop_streaming(&e) => {
                     debug!("Stopping the stream early ({e:#})");
+                    stopped_by_callback = true;
                     break;
                 }
                 Err(e) => return Err(e),
@@ -1085,6 +1100,11 @@ impl OpenAIClient {
             content: content_blocks,
             usage: usage.map(|u| u.to_usage()).unwrap_or_default(),
             rate_limit_info: None,
+            stop_reason: if stopped_by_callback {
+                Some(StopReason::StoppedByCallback)
+            } else {
+                stop_reason(stop.finish_reason.as_deref())
+            },
         })
     }
 }
@@ -1112,9 +1132,21 @@ fn convert_response(response: OpenAIResponse) -> Result<LLMResponse> {
         });
     }
 
+    let stop_reason = stop_reason(choice.finish_reason.as_deref());
     for call in choice.message.tool_calls.unwrap_or_default() {
-        let input = serde_json::from_str(&call.function.arguments)
-            .map_err(|e| ApiError::Unknown(format!("Failed to parse tool arguments: {e}")))?;
+        let input = match serde_json::from_str(&call.function.arguments) {
+            Ok(input) => input,
+            // Arguments cut off at the limit: the call is kept, without
+            // input, so the caller can tell the model it was cut off.
+            Err(_) if stop_reason.as_ref().is_some_and(StopReason::is_cut_off) => {
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+            Err(e) => {
+                return Err(
+                    ApiError::Unknown(format!("Failed to parse tool arguments: {e}")).into(),
+                );
+            }
+        };
         blocks.push(ContentBlock::ToolUse {
             id: call.id,
             name: call.function.name,
@@ -1134,6 +1166,7 @@ fn convert_response(response: OpenAIResponse) -> Result<LLMResponse> {
         content: blocks,
         usage: response.usage.to_usage(),
         rate_limit_info: None,
+        stop_reason,
     })
 }
 
@@ -1311,6 +1344,46 @@ mod tests {
         ])
         .await?;
         assert_eq!(text_of(&response), "Partial");
+        Ok(())
+    }
+
+    /// Chat Completions finish reasons, from
+    /// https://developers.openai.com/api/reference/resources/chat.
+    #[test]
+    fn finish_reasons_are_mapped() {
+        assert_eq!(stop_reason(Some("stop")), Some(StopReason::Finished));
+        assert_eq!(stop_reason(Some("tool_calls")), Some(StopReason::ToolUse));
+        assert_eq!(
+            stop_reason(Some("function_call")),
+            Some(StopReason::ToolUse)
+        );
+        assert_eq!(stop_reason(Some("length")), Some(StopReason::OutputLimit));
+        assert_eq!(
+            stop_reason(Some("content_filter")),
+            Some(StopReason::Refused)
+        );
+        assert_eq!(
+            stop_reason(Some("eos")),
+            Some(StopReason::Other("eos".into()))
+        );
+        assert_eq!(stop_reason(None), None);
+    }
+
+    /// A non-streamed tool call whose arguments were cut off at the limit
+    /// stays in the answer, without input, instead of failing the request.
+    #[test]
+    fn non_streamed_tool_call_cut_off_at_the_limit_is_kept() -> Result<()> {
+        let message = json!({"role": "assistant", "tool_calls": [{"id": "call_1",
+            "type": "function",
+            "function": {"name": "write_file", "arguments": "{\"path\": \"a.txt\", \"cont"}}]});
+        let response = convert(message.clone(), "length")?;
+        assert_eq!(response.stop_reason, Some(StopReason::OutputLimit));
+        assert!(
+            matches!(&response.content[..], [ContentBlock::ToolUse { input, .. }] if *input == json!({})),
+            "{:?}",
+            response.content
+        );
+        assert!(convert(message, "tool_calls").is_err());
         Ok(())
     }
 

@@ -756,3 +756,129 @@ async fn ws_client_stops_where_the_callback_says() {
     assert_eq!(frames.len(), 2);
     assert!(!frames[1].contains("previous_response_id"), "{}", frames[1]);
 }
+
+/// The terminal event of a response cut off at the output limit, with the
+/// partial items the server lists in its output.
+fn incomplete(output: Vec<serde_json::Value>) -> serde_json::Value {
+    json!({"type": "response.incomplete", "response": {"id": "resp_1", "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"}, "output": output,
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}})
+}
+
+const CUT_ARGUMENTS: &str = r#"{"path": "a.txt", "content": "hel"#;
+
+fn cut_call_started() -> Vec<serde_json::Value> {
+    vec![
+        json!({"type": "response.output_item.added",
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "write_file", "arguments": "", "status": "in_progress"}}),
+        json!({"type": "response.function_call_arguments.delta",
+            "item_id": "fc_1", "delta": r#"{"path": "a.txt", "#}),
+        json!({"type": "response.function_call_arguments.delta",
+            "item_id": "fc_1", "delta": r#""content": "hel"#}),
+    ]
+}
+
+fn cut_call_item() -> serde_json::Value {
+    json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+        "name": "write_file", "arguments": CUT_ARGUMENTS, "status": "incomplete"})
+}
+
+/// What a response that ends at the limit while the model writes `ending`
+/// holds, through both transports.
+async fn cut_off_responses(ending: Vec<serde_json::Value>) -> Vec<LLMResponse> {
+    let mut events = vec![created()];
+    events.extend(unencrypted_reasoning());
+    events.extend(ending);
+    let (http, _) = http_response(events.clone()).await.unwrap();
+    let (ws, _) = ws_response(events.clone(), true).await.unwrap();
+    let (ws_quiet, _) = ws_response(events, false).await.unwrap();
+    vec![http, ws, ws_quiet]
+}
+
+fn assert_cut_off(responses: &[LLMResponse], last: ContentBlock) {
+    let expected = vec![
+        ContentBlock::new_redacted_thinking("rs_1", vec!["Sum"], ""),
+        ContentBlock::new_thinking("Raw", ""),
+        last,
+    ];
+    for response in responses {
+        assert_eq!(without_timestamps(&response.content), expected);
+        assert_eq!(response.stop_reason, Some(StopReason::OutputLimit));
+    }
+}
+
+fn cut_tool_use() -> ContentBlock {
+    ContentBlock::new_tool_use(
+        "call_1",
+        "write_file",
+        serde_json::Value::String(CUT_ARGUMENTS.into()),
+    )
+}
+
+/// A function call whose item never arrives in final form keeps the
+/// arguments streamed so far, so the loop can tell the model its call was
+/// cut instead of losing it.
+#[tokio::test]
+async fn a_function_call_open_at_the_limit_keeps_its_streamed_arguments() {
+    let mut ending = cut_call_started();
+    ending.push(incomplete(vec![]));
+    assert_cut_off(&cut_off_responses(ending).await, cut_tool_use());
+}
+
+/// A partial function call listed in the output of `response.incomplete`
+/// is taken from there, once.
+#[tokio::test]
+async fn a_function_call_listed_at_the_limit_is_kept_once() {
+    let mut ending = cut_call_started();
+    ending.push(incomplete(vec![cut_call_item()]));
+    assert_cut_off(&cut_off_responses(ending).await, cut_tool_use());
+}
+
+/// A function call closed as incomplete is kept once, also when
+/// `response.incomplete` lists it again.
+#[tokio::test]
+async fn a_function_call_closed_as_incomplete_is_kept_once() {
+    let mut ending = cut_call_started();
+    ending.push(json!({"type": "response.output_item.done", "item": cut_call_item()}));
+    ending.push(incomplete(vec![cut_call_item()]));
+    assert_cut_off(&cut_off_responses(ending).await, cut_tool_use());
+}
+
+fn cut_message_started() -> Vec<serde_json::Value> {
+    vec![
+        json!({"type": "response.output_item.added",
+            "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [],
+                "status": "in_progress"}}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "The answer "}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "is"}),
+    ]
+}
+
+fn cut_message_item() -> serde_json::Value {
+    json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "incomplete",
+        "content": [{"type": "output_text", "text": "The answer is"}]})
+}
+
+/// A message open at the limit keeps the text streamed so far, once,
+/// whether the server sends nothing more, lists it in the output of
+/// `response.incomplete`, or closes it as incomplete first.
+#[tokio::test]
+async fn a_message_open_at_the_limit_keeps_its_streamed_text() {
+    let endings = [
+        vec![incomplete(vec![])],
+        vec![incomplete(vec![cut_message_item()])],
+        vec![
+            json!({"type": "response.output_item.done", "item": cut_message_item()}),
+            incomplete(vec![cut_message_item()]),
+        ],
+    ];
+    for end in endings {
+        let mut ending = cut_message_started();
+        ending.extend(end);
+        assert_cut_off(
+            &cut_off_responses(ending).await,
+            ContentBlock::new_text("The answer is"),
+        );
+    }
+}

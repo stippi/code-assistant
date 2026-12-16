@@ -138,7 +138,11 @@ impl DefaultMessageConverter {
                                         id, name, input, ..
                                     } => (
                                         "tool_use".to_string(),
-                                        AnthropicBlockContent::ToolUse { id, name, input },
+                                        AnthropicBlockContent::ToolUse {
+                                            id,
+                                            name,
+                                            input: tool_input_object(&input),
+                                        },
                                         true,
                                     ),
                                     ContentBlock::ToolResult {
@@ -485,6 +489,19 @@ struct StopDetails {
 }
 
 impl StopInfo {
+    /// The stop reason for the caller, from Anthropic's `stop_reason`
+    /// (https://platform.claude.com/docs/en/api/handling-stop-reasons).
+    fn stop_reason(&self) -> Option<StopReason> {
+        Some(match self.stop_reason.as_deref()? {
+            "end_turn" | "stop_sequence" => StopReason::Finished,
+            "tool_use" => StopReason::ToolUse,
+            "max_tokens" => StopReason::OutputLimit,
+            "model_context_window_exceeded" => StopReason::ContextWindow,
+            "refusal" => StopReason::Refused,
+            other => StopReason::Other(other.to_string()),
+        })
+    }
+
     /// The refusal to report instead of `content`: the model stopped with
     /// `refusal` and produced nothing usable. A refusal after a partial
     /// answer keeps that answer, as other stop reasons do.
@@ -860,6 +877,7 @@ impl AnthropicClient {
             let anthropic_response: AnthropicResponse = serde_json::from_str(&body)
                 .map_err(|e| anyhow::anyhow!("Failed to parse recorded response body: {e}"))?;
             check_refusal(&anthropic_response)?;
+            let stop_reason = stop_info(&anthropic_response).stop_reason();
 
             let content = anthropic_response.content;
             let usage = Usage {
@@ -873,6 +891,7 @@ impl AnthropicClient {
                 content,
                 usage,
                 rate_limit_info: None,
+                stop_reason,
             })
         }
     }
@@ -955,6 +974,7 @@ impl AnthropicClient {
             let anthropic_response: AnthropicResponse = serde_json::from_str(&response_text)
                 .map_err(|e| ApiError::Unknown(format!("Failed to parse response: {e}")))?;
             check_refusal(&anthropic_response)?;
+            let stop_reason = stop_info(&anthropic_response).stop_reason();
 
             // Convert AnthropicResponse to LLMResponse
             let llm_response = LLMResponse {
@@ -971,6 +991,7 @@ impl AnthropicClient {
                     tokens_limit: rate_limits.tokens_limit,
                     tokens_remaining: rate_limits.tokens_remaining,
                 }),
+                stop_reason,
             };
 
             Ok((llm_response, rate_limits))
@@ -1287,6 +1308,7 @@ impl AnthropicClient {
             Ok(())
         }
 
+        let mut stopped_by_callback = false;
         let mut reader =
             SseReader::new(chunk_stream).record(recorder.as_ref(), Recorded::DataLines);
         while let Some(data) = reader.next_data().await? {
@@ -1330,6 +1352,7 @@ impl AnthropicClient {
                         }
                     }
 
+                    stopped_by_callback = true;
                     break; // Exit chunk processing loop early
                 }
                 Err(e) => return Err(e), // Propagate other errors
@@ -1373,6 +1396,12 @@ impl AnthropicClient {
             recorder.end_recording()?;
         }
 
+        let stop_reason = if stopped_by_callback {
+            Some(StopReason::StoppedByCallback)
+        } else {
+            stop.stop_reason()
+        };
+
         Ok((
             LLMResponse {
                 content: blocks,
@@ -1386,20 +1415,25 @@ impl AnthropicClient {
                     tokens_limit: rate_limits.tokens_limit,
                     tokens_remaining: rate_limits.tokens_remaining,
                 }),
+                stop_reason,
             },
             rate_limits,
         ))
     }
 }
 
+/// Why a non-streaming response stopped.
+fn stop_info(response: &AnthropicResponse) -> StopInfo {
+    StopInfo {
+        stop_reason: response.stop_reason.clone(),
+        stop_details: response.stop_details.clone(),
+    }
+}
+
 /// Fail with the provider's refusal when a non-streaming response was
 /// refused without content.
 fn check_refusal(response: &AnthropicResponse) -> Result<()> {
-    let stop = StopInfo {
-        stop_reason: response.stop_reason.clone(),
-        stop_details: response.stop_details.clone(),
-    };
-    match stop.refusal(&response.content) {
+    match stop_info(response).refusal(&response.content) {
         Some(refusal) => Err(refusal.into()),
         None => Ok(()),
     }
@@ -1644,6 +1678,61 @@ mod tests {
         assert_eq!(response.content.len(), 1);
         assert!(matches!(&response.content[0], ContentBlock::Text { text, .. } if text == "Hello"));
         assert_eq!(response.usage.output_tokens, 3);
+        assert_eq!(response.stop_reason, Some(StopReason::Finished));
+    }
+
+    /// Anthropic's stop reasons, from
+    /// https://platform.claude.com/docs/en/api/handling-stop-reasons.
+    #[test]
+    fn stop_reasons_are_mapped() {
+        let reason = |word: &str| {
+            StopInfo {
+                stop_reason: Some(word.to_string()),
+                stop_details: None,
+            }
+            .stop_reason()
+        };
+        assert_eq!(reason("end_turn"), Some(StopReason::Finished));
+        assert_eq!(reason("stop_sequence"), Some(StopReason::Finished));
+        assert_eq!(reason("tool_use"), Some(StopReason::ToolUse));
+        assert_eq!(reason("max_tokens"), Some(StopReason::OutputLimit));
+        assert_eq!(
+            reason("model_context_window_exceeded"),
+            Some(StopReason::ContextWindow)
+        );
+        assert_eq!(reason("refusal"), Some(StopReason::Refused));
+        assert_eq!(
+            reason("pause_turn"),
+            Some(StopReason::Other("pause_turn".into()))
+        );
+        assert_eq!(StopInfo::default().stop_reason(), None);
+    }
+
+    /// A tool call cut off at the limit keeps the input the block started
+    /// with: its partial JSON does not parse. The stop reason is what tells
+    /// the caller that the call is incomplete.
+    #[tokio::test]
+    async fn streamed_tool_call_cut_off_at_the_limit_is_reported() {
+        let response = stream_events(&[
+            message_start(),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "write_file",
+                    "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"a.txt\", \"content\": \"Hel"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                "usage": {"output_tokens": 3}}),
+            json!({"type": "message_stop"}),
+        ])
+        .await
+        .expect("the answer so far");
+        assert_eq!(response.stop_reason, Some(StopReason::OutputLimit));
+        assert!(
+            matches!(&response.content[..], [ContentBlock::ToolUse { input, .. }] if *input == json!({})),
+            "{:?}",
+            response.content
+        );
     }
 
     #[test]
