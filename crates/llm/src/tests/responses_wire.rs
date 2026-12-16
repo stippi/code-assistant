@@ -13,7 +13,9 @@
 //! feature is on, as JSON values otherwise.
 
 use crate::types::*;
-use crate::{LLMProvider, OpenAIResponsesClient, OpenAIResponsesWsClient, StreamingCallback};
+use crate::{
+    LLMProvider, OpenAIResponsesClient, OpenAIResponsesWsClient, StreamingCallback, StreamingChunk,
+};
 use axum::{Router, routing::post};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -59,18 +61,20 @@ fn answer_events() -> Vec<serde_json::Value> {
     ]
 }
 
-/// An SSE endpoint that answers every request with [`answer_events`] and keeps
-/// the raw request bodies.
-async fn sse_server() -> (String, Arc<Mutex<Vec<String>>>) {
+/// An SSE endpoint that answers every request with `events` and keeps the
+/// raw request bodies.
+async fn sse_server(events: Vec<serde_json::Value>) -> (String, Arc<Mutex<Vec<String>>>) {
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let recorded = bodies.clone();
+    let events = Arc::new(events);
     let app = Router::new().route(
         "/*path",
         post(move |body: String| {
             let recorded = recorded.clone();
+            let events = events.clone();
             async move {
                 recorded.lock().unwrap().push(body);
-                let sse: String = answer_events()
+                let sse: String = events
                     .iter()
                     .map(|event| format!("data: {event}\n\n"))
                     .collect();
@@ -87,9 +91,9 @@ async fn sse_server() -> (String, Arc<Mutex<Vec<String>>>) {
     (url, bodies)
 }
 
-/// A WebSocket endpoint that answers every `response.create` with
-/// [`answer_events`] and keeps the raw request frames.
-async fn ws_server() -> (String, Arc<Mutex<Vec<String>>>) {
+/// A WebSocket endpoint that answers every `response.create` with `events`
+/// and keeps the raw request frames.
+async fn ws_server(events: Vec<serde_json::Value>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let frames = Arc::new(Mutex::new(Vec::new()));
@@ -97,6 +101,7 @@ async fn ws_server() -> (String, Arc<Mutex<Vec<String>>>) {
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let recorded = recorded.clone();
+            let events = events.clone();
             tokio::spawn(async move {
                 let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
                 while let Some(Ok(message)) = ws.next().await {
@@ -104,7 +109,7 @@ async fn ws_server() -> (String, Arc<Mutex<Vec<String>>>) {
                         continue;
                     };
                     recorded.lock().unwrap().push(text.to_string());
-                    for event in answer_events() {
+                    for event in &events {
                         let frame = WsMessage::Text(event.to_string().into());
                         if ws.send(frame).await.is_err() {
                             return;
@@ -132,7 +137,7 @@ const MODEL: &str = "gpt-5.6";
 
 /// The body the HTTP client sends for `request`.
 pub(super) async fn http_body(request: LLMRequest) -> String {
-    let (url, bodies) = sse_server().await;
+    let (url, bodies) = sse_server(answer_events()).await;
     let mut client = OpenAIResponsesClient::new("sk-test".into(), MODEL.into(), url)
         .with_custom_config(reasoning_config());
     client
@@ -146,7 +151,7 @@ pub(super) async fn http_body(request: LLMRequest) -> String {
 
 /// The frame the WebSocket client sends for `request` on a fresh connection.
 pub(super) async fn ws_body(request: LLMRequest) -> String {
-    let (url, frames) = ws_server().await;
+    let (url, frames) = ws_server(answer_events()).await;
     let mut client = OpenAIResponsesWsClient::new("sk-test".into(), MODEL.into(), url)
         .with_custom_config(reasoning_config());
     client
@@ -344,7 +349,7 @@ async fn ws_client_leaves_out_what_cannot_be_resent() {
 /// response and sends only what the server does not hold yet.
 #[tokio::test]
 async fn ws_client_sends_only_the_new_input_on_a_chained_request() {
-    let (url, frames) = ws_server().await;
+    let (url, frames) = ws_server(answer_events()).await;
     let mut client = OpenAIResponsesWsClient::new("sk-test".into(), MODEL.into(), url)
         .with_custom_config(reasoning_config());
     // Long enough that the second request keeps the cache markers in place
@@ -378,4 +383,211 @@ async fn ws_client_sends_only_the_new_input_on_a_chained_request() {
     let frames = frames.lock().unwrap();
     assert_eq!(frames.len(), 2);
     assert_body(&frames[1], &expected);
+}
+
+// ---------------------------------------------------------------------------
+// What both clients make of a streamed response
+// ---------------------------------------------------------------------------
+
+/// A callback keeping every chunk it sees.
+fn collecting_callback() -> (StreamingCallback, Arc<Mutex<Vec<StreamingChunk>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let callback: StreamingCallback = Box::new({
+        let seen = seen.clone();
+        move |chunk: &StreamingChunk| {
+            seen.lock().unwrap().push(chunk.clone());
+            Ok(())
+        }
+    });
+    (callback, seen)
+}
+
+/// The response and the chunks the HTTP client makes of `events`.
+async fn http_response(
+    events: Vec<serde_json::Value>,
+) -> anyhow::Result<(LLMResponse, Vec<StreamingChunk>)> {
+    let (url, _) = sse_server(events).await;
+    let mut client = OpenAIResponsesClient::new("sk-test".into(), MODEL.into(), url);
+    let (callback, seen) = collecting_callback();
+    let response = client
+        .send_message(Message::new_user("Hi").into_request(), Some(&callback))
+        .await?;
+    let chunks = seen.lock().unwrap().clone();
+    Ok((response, chunks))
+}
+
+/// The response and the chunks the WebSocket client makes of `events`;
+/// without `callback`, no chunks.
+async fn ws_response(
+    events: Vec<serde_json::Value>,
+    callback: bool,
+) -> anyhow::Result<(LLMResponse, Vec<StreamingChunk>)> {
+    let (url, _) = ws_server(events).await;
+    let mut client = OpenAIResponsesWsClient::new("sk-test".into(), MODEL.into(), url);
+    let (chunk_callback, seen) = collecting_callback();
+    let response = client
+        .send_message(
+            Message::new_user("Hi").into_request(),
+            callback.then_some(&chunk_callback),
+        )
+        .await?;
+    let chunks = seen.lock().unwrap().clone();
+    Ok((response, chunks))
+}
+
+trait IntoRequest {
+    fn into_request(self) -> LLMRequest;
+}
+
+impl IntoRequest for Message {
+    fn into_request(self) -> LLMRequest {
+        LLMRequest {
+            messages: vec![self],
+            ..LLMRequest::default()
+        }
+    }
+}
+
+fn without_timestamps(content: &[ContentBlock]) -> Vec<ContentBlock> {
+    content
+        .iter()
+        .cloned()
+        .map(|mut block| {
+            match &mut block {
+                ContentBlock::Thinking {
+                    start_time,
+                    end_time,
+                    ..
+                }
+                | ContentBlock::RedactedThinking {
+                    start_time,
+                    end_time,
+                    ..
+                }
+                | ContentBlock::Text {
+                    start_time,
+                    end_time,
+                    ..
+                }
+                | ContentBlock::Image {
+                    start_time,
+                    end_time,
+                    ..
+                }
+                | ContentBlock::ToolUse {
+                    start_time,
+                    end_time,
+                    ..
+                }
+                | ContentBlock::ToolResult {
+                    start_time,
+                    end_time,
+                    ..
+                }
+                | ContentBlock::ServerToolUse {
+                    start_time,
+                    end_time,
+                    ..
+                }
+                | ContentBlock::ServerToolResult {
+                    start_time,
+                    end_time,
+                    ..
+                } => {
+                    *start_time = None;
+                    *end_time = None;
+                }
+            }
+            block
+        })
+        .collect()
+}
+
+fn created() -> serde_json::Value {
+    json!({"type": "response.created", "response": {"id": "resp_1"}})
+}
+
+fn completed() -> serde_json::Value {
+    json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed",
+        "output": [], "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}})
+}
+
+fn text_message(id: &str, text: &str) -> Vec<serde_json::Value> {
+    vec![
+        json!({"type": "response.output_item.added",
+            "item": {"type": "message", "id": id, "role": "assistant", "content": []}}),
+        json!({"type": "response.output_text.delta", "item_id": id, "delta": text}),
+        json!({"type": "response.output_item.done",
+            "item": {"type": "message", "id": id, "role": "assistant",
+                "content": [{"type": "output_text", "text": text}]}}),
+    ]
+}
+
+/// A reasoning item without encrypted content (the request did not ask for
+/// it, or the backend does not send it): its summary and its visible text.
+fn unencrypted_reasoning() -> Vec<serde_json::Value> {
+    vec![
+        json!({"type": "response.output_item.added",
+            "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+        json!({"type": "response.reasoning_summary_text.delta",
+            "item_id": "rs_1", "summary_index": 0, "delta": "Sum"}),
+        json!({"type": "response.reasoning_text.delta", "item_id": "rs_1", "delta": "Ra"}),
+        json!({"type": "response.reasoning_text.delta", "item_id": "rs_1", "delta": "w"}),
+        json!({"type": "response.output_item.done",
+            "item": {"type": "reasoning", "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "Sum"}],
+                "content": [{"type": "reasoning_text", "text": "Ra"},
+                    {"type": "reasoning_text", "text": "w"}]}}),
+    ]
+}
+
+fn events(parts: Vec<Vec<serde_json::Value>>) -> Vec<serde_json::Value> {
+    let mut events = vec![created()];
+    events.extend(parts.into_iter().flatten());
+    events.push(completed());
+    events
+}
+
+/// Reasoning without encrypted content keeps both its summary (as reasoning
+/// without encrypted content, which the next request leaves out) and its
+/// visible text, once each.
+#[tokio::test]
+async fn reasoning_without_encrypted_content_keeps_summary_and_text() {
+    let events = events(vec![unencrypted_reasoning(), text_message("msg_1", "Hi")]);
+    let expected = vec![
+        ContentBlock::new_redacted_thinking("rs_1", vec!["Sum"], ""),
+        ContentBlock::new_thinking("Raw", ""),
+        ContentBlock::new_text("Hi"),
+    ];
+    let (http, _) = http_response(events.clone()).await.unwrap();
+    assert_eq!(without_timestamps(&http.content), expected);
+    let (ws, _) = ws_response(events.clone(), true).await.unwrap();
+    assert_eq!(without_timestamps(&ws.content), expected);
+    let (ws, _) = ws_response(events, false).await.unwrap();
+    assert_eq!(without_timestamps(&ws.content), expected);
+}
+
+/// Arguments that are not JSON stay what the model sent, so the tool's
+/// error and the next request show it the text it wrote.
+#[tokio::test]
+async fn unparsable_function_arguments_stay_as_sent() {
+    let call = vec![
+        json!({"type": "response.output_item.added",
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_files", "arguments": ""}}),
+        json!({"type": "response.function_call_arguments.delta",
+            "item_id": "fc_1", "delta": "{\"paths\": [\"a"}),
+        json!({"type": "response.output_item.done",
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "read_files", "arguments": "{\"paths\": [\"a"}}),
+    ];
+    let expected = vec![ContentBlock::new_tool_use(
+        "call_1",
+        "read_files",
+        serde_json::Value::String("{\"paths\": [\"a".into()),
+    )];
+    let (http, _) = http_response(events(vec![call.clone()])).await.unwrap();
+    assert_eq!(without_timestamps(&http.content), expected);
+    let (ws, _) = ws_response(events(vec![call]), true).await.unwrap();
+    assert_eq!(without_timestamps(&ws.content), expected);
 }

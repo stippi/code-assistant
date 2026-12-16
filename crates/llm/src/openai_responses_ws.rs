@@ -1738,40 +1738,43 @@ fn convert_output_items(output: Vec<WsResponseOutputItem>) -> Vec<ContentBlock> 
                 content,
                 encrypted_content,
             } => {
-                if let Some(enc) = encrypted_content
-                    && !enc.is_empty()
-                {
-                    let summary_items: Vec<ReasoningSummaryItem> = summary
-                        .into_iter()
-                        .map(|s| match s {
-                            WsReasoningSummary::SummaryText { text } => {
-                                ReasoningSummaryItem::SummaryText { text }
-                            }
-                        })
-                        .collect();
+                let summary: Vec<ReasoningSummaryItem> = summary
+                    .into_iter()
+                    .map(|s| match s {
+                        WsReasoningSummary::SummaryText { text } => {
+                            ReasoningSummaryItem::SummaryText { text }
+                        }
+                    })
+                    .collect();
+                let encrypted = encrypted_content.filter(|e| !e.is_empty());
+                // The summary travels with the encrypted content; without
+                // it, it is kept on its own (the next request leaves such
+                // reasoning out).
+                if encrypted.is_some() || !summary.is_empty() {
                     blocks.push(ContentBlock::RedactedThinking {
                         id,
-                        summary: summary_items,
-                        data: enc,
+                        summary,
+                        data: encrypted.clone().unwrap_or_default(),
                         start_time: None,
                         end_time: None,
                     });
-                    continue;
                 }
-                let visible_text: String = content
-                    .into_iter()
-                    .map(|c| match c {
-                        WsReasoningContent::ReasoningText { text } => text,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("");
-                if !visible_text.is_empty() {
-                    blocks.push(ContentBlock::Thinking {
-                        thinking: visible_text,
-                        signature: String::new(),
-                        start_time: None,
-                        end_time: None,
-                    });
+                if encrypted.is_none() {
+                    // Visible reasoning text, streamed in parts.
+                    let thinking: String = content
+                        .into_iter()
+                        .map(|c| match c {
+                            WsReasoningContent::ReasoningText { text } => text,
+                        })
+                        .collect();
+                    if !thinking.is_empty() {
+                        blocks.push(ContentBlock::Thinking {
+                            thinking,
+                            signature: String::new(),
+                            start_time: None,
+                            end_time: None,
+                        });
+                    }
                 }
             }
             WsResponseOutputItem::FunctionCall {
@@ -1780,8 +1783,10 @@ fn convert_output_items(output: Vec<WsResponseOutputItem>) -> Vec<ContentBlock> 
                 arguments,
                 ..
             } => {
-                let input: serde_json::Value =
-                    serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null);
+                // Arguments that are not JSON stay what the model sent, so
+                // the tool's error and the next request show it its text.
+                let input = serde_json::from_str(&arguments)
+                    .unwrap_or(serde_json::Value::String(arguments));
                 blocks.push(ContentBlock::ToolUse {
                     id: call_id,
                     name,

@@ -909,44 +909,42 @@ impl OpenAIResponsesClient {
                     content,
                     encrypted_content,
                 } => {
-                    if let Some(encrypted) = encrypted_content {
-                        // Convert summary items to structured format matching API
-                        let summary_items: Vec<ReasoningSummaryItem> = summary
-                            .into_iter()
-                            .map(|s| match s {
-                                ReasoningSummary::SummaryText { text } => {
-                                    ReasoningSummaryItem::SummaryText { text }
-                                }
-                            })
-                            .collect();
-
+                    let summary: Vec<ReasoningSummaryItem> = summary
+                        .into_iter()
+                        .map(|s| match s {
+                            ReasoningSummary::SummaryText { text } => {
+                                ReasoningSummaryItem::SummaryText { text }
+                            }
+                        })
+                        .collect();
+                    let encrypted = encrypted_content.filter(|e| !e.is_empty());
+                    // The summary travels with the encrypted content; without
+                    // it, it is kept on its own (the next request leaves such
+                    // reasoning out).
+                    if encrypted.is_some() || !summary.is_empty() {
                         blocks.push(ContentBlock::RedactedThinking {
                             id,
-                            summary: summary_items,
-                            data: encrypted,
+                            summary,
+                            data: encrypted.clone().unwrap_or_default(),
                             start_time: None,
                             end_time: None,
                         });
-                    } else {
-                        // Convert reasoning content to thinking blocks
-                        for reasoning_item in content {
-                            match reasoning_item {
-                                ReasoningContent::ReasoningText { text } => {
-                                    let signature = summary
-                                        .first()
-                                        .map(|s| match s {
-                                            ReasoningSummary::SummaryText { text } => text.clone(),
-                                        })
-                                        .unwrap_or_default();
-
-                                    blocks.push(ContentBlock::Thinking {
-                                        thinking: text,
-                                        signature,
-                                        start_time: None,
-                                        end_time: None,
-                                    });
-                                }
-                            }
+                    }
+                    if encrypted.is_none() {
+                        // Visible reasoning text, streamed in parts.
+                        let thinking: String = content
+                            .into_iter()
+                            .map(|c| match c {
+                                ReasoningContent::ReasoningText { text } => text,
+                            })
+                            .collect();
+                        if !thinking.is_empty() {
+                            blocks.push(ContentBlock::Thinking {
+                                thinking,
+                                signature: String::new(),
+                                start_time: None,
+                                end_time: None,
+                            });
                         }
                     }
                 }
@@ -2002,26 +2000,14 @@ mod tests {
         ];
 
         let converted = client.convert_output(output);
-        assert_eq!(converted.len(), 2);
-
-        match &converted[0] {
-            ContentBlock::Thinking {
-                thinking,
-                signature,
-                ..
-            } => {
-                assert_eq!(thinking, "Thinking...");
-                assert_eq!(signature, "Summary");
-            }
-            _ => panic!("Expected Thinking block"),
-        }
-
-        match &converted[1] {
-            ContentBlock::Text { text, .. } => {
-                assert_eq!(text, "Hello!");
-            }
-            _ => panic!("Expected Text block"),
-        }
+        assert_eq!(
+            converted,
+            vec![
+                ContentBlock::new_redacted_thinking("reasoning_1", vec!["Summary"], ""),
+                ContentBlock::new_thinking("Thinking...", ""),
+                ContentBlock::new_text("Hello!"),
+            ]
+        );
     }
 
     #[test]
