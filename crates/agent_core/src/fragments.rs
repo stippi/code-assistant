@@ -78,6 +78,53 @@ impl HiddenToolFilter {
     }
 }
 
+/// What a [`TextSegment`] does with the whitespace it starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeadingWhitespace {
+    Keep,
+    /// Drop one newline, e.g. the one that ends the line of a tag
+    DropNewline,
+    DropAll,
+}
+
+/// The text of one segment of an answer (say, between two tags) as it
+/// streams in. Whitespace at its end waits for what follows: more text
+/// shows it, the end of the segment drops it. So what is shown does not
+/// depend on where the chunks of the stream were cut.
+#[derive(Debug)]
+pub struct TextSegment {
+    held: String,
+    /// How to treat leading whitespace, until the segment shows something
+    leading: Option<LeadingWhitespace>,
+}
+
+impl TextSegment {
+    pub fn new(leading: LeadingWhitespace) -> Self {
+        Self {
+            held: String::new(),
+            leading: Some(leading),
+        }
+    }
+
+    /// The part of the segment to show now that `text` arrived.
+    pub fn push(&mut self, text: &str) -> Option<String> {
+        self.held.push_str(text);
+        let body_len = self.held.trim_end().len();
+        if body_len == 0 {
+            return None;
+        }
+        let mut shown: String = self.held.drain(..body_len).collect();
+        match self.leading.take() {
+            Some(LeadingWhitespace::DropNewline) if shown.starts_with('\n') => {
+                shown.remove(0);
+            }
+            Some(LeadingWhitespace::DropAll) => shown = shown.trim_start().to_string(),
+            _ => {}
+        }
+        Some(shown)
+    }
+}
+
 /// The fragments that show a stored `message`. `answer_text` turns the text
 /// of one block of an assistant message into fragments; that part depends
 /// on the tool syntax. Messages the user wrote show their text as typed,
@@ -198,6 +245,47 @@ mod tests {
 
     fn hidden(name: &'static str) -> HiddenTools {
         Arc::new(move |tool: &str| tool == name)
+    }
+
+    /// The text a segment shows when `text` streams in as `chunks`.
+    fn segment_shows(leading: LeadingWhitespace, chunks: &[&str]) -> String {
+        let mut segment = TextSegment::new(leading);
+        chunks
+            .iter()
+            .filter_map(|chunk| segment.push(chunk))
+            .collect()
+    }
+
+    #[test]
+    fn a_segment_shows_whitespace_only_before_more_text() {
+        for chunks in [
+            &["Hello\n\nworld\n \n"][..],
+            &["Hello", "\n\n", "world", "\n", " \n"],
+            &["Hello\n", "\nworld\n \n"],
+        ] {
+            assert_eq!(
+                segment_shows(LeadingWhitespace::Keep, chunks),
+                "Hello\n\nworld",
+                "{chunks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_segment_drops_leading_whitespace_as_told() {
+        let chunks = ["\n", "\n  indented", " "];
+        assert_eq!(
+            segment_shows(LeadingWhitespace::Keep, &chunks),
+            "\n\n  indented"
+        );
+        assert_eq!(
+            segment_shows(LeadingWhitespace::DropNewline, &chunks),
+            "\n  indented"
+        );
+        assert_eq!(
+            segment_shows(LeadingWhitespace::DropAll, &chunks),
+            "indented"
+        );
     }
 
     #[test]

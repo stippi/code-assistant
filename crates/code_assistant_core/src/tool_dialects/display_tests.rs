@@ -257,3 +257,59 @@ fn thinking_after_a_tool_block_follows_the_chaining_rules_like_text() {
         );
     }
 }
+
+/// Ways the stream may cut `text` into chunks: whole, one character at a
+/// time, in pieces of a few characters, and at each side of every
+/// multi-byte character.
+fn splittings(text: &str) -> Vec<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut splittings = vec![vec![text.to_string()]];
+    for size in [1, 2, 3, 5, 7] {
+        splittings.push(chars.chunks(size).map(|c| c.iter().collect()).collect());
+    }
+    let mut cuts = Vec::new();
+    for (index, ch) in text.char_indices() {
+        if ch.len_utf8() > 1 {
+            cuts.extend([index, index + ch.len_utf8()]);
+        }
+    }
+    if !cuts.is_empty() {
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        for cut in cuts.into_iter().filter(|&cut| cut > 0 && cut < text.len()) {
+            if cut > start {
+                pieces.push(text[start..cut].to_string());
+                start = cut;
+            }
+        }
+        pieces.push(text[start..].to_string());
+        splittings.push(pieces);
+    }
+    splittings
+}
+
+#[test]
+fn text_shows_the_same_however_the_stream_is_cut() {
+    let texts = [
+        "Hello world",
+        "Hello\n\nworld\n",
+        "Grüße 😀 aus Köln\n\n- eins\n- zwei  \nEnde",
+        "Mid-line ^^^read_files\nis no tool",
+        "a < b",
+    ];
+    for syntax in ALL_SYNTAXES {
+        for text in texts {
+            let whole = stream_text(syntax, &[text]);
+            for chunks in splittings(text) {
+                let chunks: Vec<&str> = chunks.iter().map(String::as_str).collect();
+                assert_eq!(stream_text(syntax, &chunks), whole, "{syntax:?} {chunks:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tool_tag_without_its_end_is_text_after_a_while() {
+    let text = format!("<tool:{}", "x".repeat(200));
+    assert_eq!(stream_text(ToolSyntax::Xml, &[&text]), [plain(&text)]);
+}

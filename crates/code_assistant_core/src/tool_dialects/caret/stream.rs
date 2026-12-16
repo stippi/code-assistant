@@ -1,11 +1,21 @@
 //! Caret-style tool invocation processor for streaming responses
 use crate::tool_dialects::tool_gate::ToolGate;
 use crate::tools::core::ToolRegistry;
-use agent_core::fragments::{self, HiddenToolFilter};
+use agent_core::fragments::{self, HiddenToolFilter, LeadingWhitespace, TextSegment};
 use agent_core::ui::{AgentUi, DisplayFragment, HiddenTools, StreamProcessorTrait, UIError};
 use llm::{Message, StreamingChunk};
 use regex::Regex;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+/// The line that opens a tool block: `^^^tool_name`
+static TOOL_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\^\^\^([a-zA-Z0-9_]+)$").unwrap());
+/// The line that opens a multi-line parameter: `name ---`
+static MULTILINE_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([a-zA-Z0-9_]+)\s+---$").unwrap());
+/// The line that closes a multi-line parameter: `--- name`
+static MULTILINE_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^---\s+([a-zA-Z0-9_]+)$").unwrap());
 
 #[derive(Debug, PartialEq, Clone)]
 enum ParserState {
@@ -13,30 +23,18 @@ enum ParserState {
     InsideTool,
     CollectingMultiline {
         param_name: String,
-        content: String,
-        tool_id: String,
-        streamed: bool, // Track if we've already streamed chunks
+        /// No content line yet
+        first_line: bool,
     },
     CollectingArray {
         param_name: String,
         elements: Vec<String>,
-        tool_id: String,
     },
 }
 
 pub struct CaretStreamProcessor {
+    text: CaretText,
     ui: Arc<dyn AgentUi>,
-    request_id: u64,
-    tool_counter: u64,
-    buffer: String,
-    state: ParserState,
-    tool_regex: Regex,
-    multiline_start_regex: Regex,
-    multiline_end_regex: Regex,
-    current_tool_id: String,
-    /// Whitespace at the end of the plain text so far, shown once more
-    /// text follows; dropped before a tool block and at the end
-    held_whitespace: String,
     hidden_tools: HiddenTools,
     hidden: HiddenToolFilter,
     gate: ToolGate,
@@ -50,16 +48,8 @@ impl CaretStreamProcessor {
         registry: Arc<ToolRegistry>,
     ) -> Self {
         Self {
+            text: CaretText::new(request_id),
             ui,
-            request_id,
-            tool_counter: 0,
-            buffer: String::new(),
-            state: ParserState::OutsideTool,
-            tool_regex: Regex::new(r"^\^\^\^([a-zA-Z0-9_]+)$").unwrap(),
-            multiline_start_regex: Regex::new(r"^([a-zA-Z0-9_]+)\s+---$").unwrap(),
-            multiline_end_regex: Regex::new(r"^---\s+([a-zA-Z0-9_]+)$").unwrap(),
-            current_tool_id: String::new(),
-            held_whitespace: String::new(),
             hidden: HiddenToolFilter::new(hidden_tools.clone()),
             hidden_tools,
             gate: ToolGate::new(registry),
@@ -71,11 +61,14 @@ impl StreamProcessorTrait for CaretStreamProcessor {
     fn process(&mut self, chunk: &StreamingChunk) -> Result<(), UIError> {
         match chunk {
             StreamingChunk::Text(text) => {
-                self.buffer.push_str(text);
-                self.process_buffer()
+                let mut fragments = Vec::new();
+                self.text.push(text, &mut fragments);
+                self.emit_all(fragments)
             }
             StreamingChunk::StreamingComplete => {
-                self.finish_buffer()?;
+                let mut fragments = Vec::new();
+                self.text.finish(&mut fragments);
+                self.emit_all(fragments)?;
                 self.gate.finish(self.ui.as_ref())
             }
             // The caret syntax offers no native tools
@@ -105,6 +98,21 @@ impl StreamProcessorTrait for CaretStreamProcessor {
 }
 
 impl CaretStreamProcessor {
+    /// Show `fragment` unless it belongs to a hidden tool, as far as the
+    /// tool blocks before it allow
+    fn emit_fragment(&mut self, fragment: DisplayFragment) -> Result<(), UIError> {
+        match self.hidden.apply(fragment) {
+            Some(fragment) => self.gate.emit(self.ui.as_ref(), fragment),
+            None => Ok(()),
+        }
+    }
+
+    fn emit_all(&mut self, fragments: Vec<DisplayFragment>) -> Result<(), UIError> {
+        fragments
+            .into_iter()
+            .try_for_each(|fragment| self.emit_fragment(fragment))
+    }
+
     /// Extract fragments from text without sending to UI (used for session loading)
     fn extract_fragments_from_text(
         &self,
@@ -164,7 +172,7 @@ impl CaretStreamProcessor {
     fn find_tool_start(&self, lines: &[&str]) -> Option<usize> {
         for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
-            if self.tool_regex.is_match(trimmed) {
+            if TOOL_START.is_match(trimmed) {
                 return Some(idx);
             }
         }
@@ -185,7 +193,7 @@ impl CaretStreamProcessor {
 
         // First line should be ^^^tool_name
         let first_line = lines[0].trim();
-        if let Some(caps) = self.tool_regex.captures(first_line) {
+        if let Some(caps) = TOOL_START.captures(first_line) {
             let tool_name = caps.get(1).unwrap().as_str();
             let tool_id = format!("tool-{request_id}-{tool_counter}");
 
@@ -229,312 +237,6 @@ impl CaretStreamProcessor {
 
         None
     }
-    fn process_buffer(&mut self) -> Result<(), UIError> {
-        loop {
-            // Check if we should process any content from the buffer
-            if let Some(to_emit) = self.get_content_to_emit()? {
-                if to_emit.is_empty() {
-                    break;
-                }
-
-                // For complete lines, process them
-                if to_emit.ends_with('\n') {
-                    self.process_line(to_emit.trim_end())?;
-                } else {
-                    // For partial content that's safe to emit, send as plain text
-                    self.send_plain_text(&to_emit)?;
-                }
-
-                // Remove the processed content from buffer
-                self.buffer.drain(..to_emit.len());
-            } else {
-                // If we can't emit anything, check for complete patterns without newlines
-                let trimmed = self.buffer.trim();
-                if trimmed == "^^^" && !matches!(self.state, ParserState::OutsideTool) {
-                    // Process the tool closing marker
-                    self.process_line("^^^")?;
-                    self.buffer.clear();
-                } else {
-                    // Nothing more to process - buffered newlines will remain for trimming
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Process what is left in the buffer when the stream ends: the last
-    /// line, which no newline completes, and text that could have started a
-    /// tool fence.
-    fn finish_buffer(&mut self) -> Result<(), UIError> {
-        let rest = std::mem::take(&mut self.buffer);
-        match self.state {
-            ParserState::OutsideTool if !self.tool_regex.is_match(rest.trim_end()) => {
-                self.send_plain_text(&rest)?;
-            }
-            _ if !rest.trim().is_empty() => self.process_line(rest.trim_end())?,
-            _ => {}
-        }
-        self.held_whitespace.clear();
-        Ok(())
-    }
-
-    /// Determines what content can be safely emitted from the current buffer
-    /// Returns None if we need to wait for more input, or Some(content) to emit
-    fn get_content_to_emit(&self) -> Result<Option<String>, UIError> {
-        if self.buffer.is_empty() {
-            return Ok(None);
-        }
-
-        match &self.state {
-            ParserState::OutsideTool => self.get_content_to_emit_outside_tool(),
-
-            ParserState::InsideTool => {
-                // Inside tool blocks, only emit complete lines for parameter processing
-                if let Some(newline_pos) = self.buffer.find('\n') {
-                    let line_content = &self.buffer[..=newline_pos];
-                    return Ok(Some(line_content.to_string()));
-                }
-                Ok(None)
-            }
-
-            ParserState::CollectingMultiline { .. } => {
-                // During multiline collection, we can stream content chunks
-                // But we need to be careful about lines that might end the multiline block
-                self.get_content_to_emit_multiline()
-            }
-
-            // For other states, be conservative and wait for complete lines
-            _ => {
-                if let Some(newline_pos) = self.buffer.find('\n') {
-                    let line_content = &self.buffer[..=newline_pos];
-                    return Ok(Some(line_content.to_string()));
-                }
-                Ok(None)
-            }
-        }
-    }
-
-    /// Determines what content to emit when outside a tool block
-    /// We buffer standalone newlines to provide natural trimming at block boundaries
-    fn get_content_to_emit_outside_tool(&self) -> Result<Option<String>, UIError> {
-        if let Some(newline_pos) = self.buffer.find('\n') {
-            // We have at least one complete line
-            let line_with_newline = &self.buffer[..=newline_pos];
-            let line_content = line_with_newline.trim_end();
-
-            // Check if this line is tool syntax
-            if self.tool_regex.is_match(line_content) || line_content == "^^^" {
-                // This is tool syntax, emit as a complete line for processing
-                return Ok(Some(line_with_newline.to_string()));
-            } else {
-                // Not tool syntax, emit as plain text
-                return Ok(Some(line_with_newline.to_string()));
-            }
-        }
-
-        // No complete line yet - check if we should buffer or emit
-        let remaining = &self.buffer;
-
-        // Buffer standalone newlines for boundary trimming
-        if remaining == "\n" {
-            return Ok(None);
-        }
-
-        // If what we have definitely cannot be tool syntax, emit it
-        if !self.could_be_tool_syntax_start(remaining) {
-            return Ok(Some(remaining.to_string()));
-        }
-
-        // Potential tool syntax - keep buffering
-        Ok(None)
-    }
-
-    /// Check if a line could potentially be the start of caret tool syntax
-    /// This is used to decide whether to buffer or emit content immediately
-    fn could_be_tool_syntax_start(&self, line: &str) -> bool {
-        // Empty line - could become anything
-        if line.is_empty() {
-            return false; // Empty lines are never tool syntax
-        }
-
-        // Check if line starts with caret characters
-        if let Some(after_carets) = line.strip_prefix("^^^") {
-            // If we have at least 3 carets, check if it could be valid tool name
-            if after_carets.is_empty() {
-                return true; // Still building the tool name
-            }
-
-            // Check if what follows could be a valid tool name
-            // Tool names must be alphanumeric + underscore
-            after_carets
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_')
-        } else if line == "^^" || line == "^" {
-            // Could become ^^^tool_name
-            true
-        } else {
-            // Doesn't start with caret, definitely not tool syntax
-            false
-        }
-    }
-
-    /// Determines what content to emit when collecting multiline parameter content
-    /// We can stream content but need to watch for potential end markers
-    fn get_content_to_emit_multiline(&self) -> Result<Option<String>, UIError> {
-        if let ParserState::CollectingMultiline { param_name, .. } = &self.state {
-            // Look for complete lines that we can process
-            if let Some(newline_pos) = self.buffer.find('\n') {
-                let line_content = &self.buffer[..newline_pos];
-
-                // Check if this line is the end marker
-                if let Some(caps) = self.multiline_end_regex.captures(line_content)
-                    && caps.get(1).is_some_and(|m| m.as_str() == param_name)
-                {
-                    // This is the end marker, emit the complete line for processing
-                    return Ok(Some(self.buffer[..=newline_pos].to_string()));
-                }
-
-                // Not an end marker, we can emit this line as part of the content
-                return Ok(Some(self.buffer[..=newline_pos].to_string()));
-            }
-
-            // No complete line yet, check if we should buffer
-            // Only buffer if we might have a partial end marker
-            if self.buffer.trim_end().starts_with("---") {
-                // Might be start of end marker, keep buffering
-                return Ok(None);
-            }
-
-            // Nothing unsafe, no need to emit partial content
-            Ok(None)
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn process_line(&mut self, line: &str) -> Result<(), UIError> {
-        let state = self.state.clone();
-        match state {
-            ParserState::OutsideTool => self.process_line_outside_tool(line),
-            ParserState::InsideTool => self.process_line_inside_tool(line),
-
-            ParserState::CollectingMultiline {
-                param_name,
-                mut content,
-                tool_id,
-                streamed: _,
-            } => {
-                if let Some(caps) = self.multiline_end_regex.captures(line) {
-                    if caps.get(1).is_some_and(|m| m.as_str() == param_name) {
-                        // End marker found, just transition back to InsideTool state
-                        // No need to send final parameter since we've been streaming chunks
-                        self.state = ParserState::InsideTool;
-                    } else {
-                        // Not the right end marker, treat as regular content
-                        let is_first_line = content.is_empty();
-                        content.push_str(line);
-                        content.push('\n');
-                        // Stream this line immediately as part of the parameter value
-                        self.stream_multiline_content(line, &param_name, &tool_id, is_first_line)?;
-                        self.state = ParserState::CollectingMultiline {
-                            param_name,
-                            content,
-                            tool_id,
-                            streamed: true,
-                        };
-                    }
-                } else {
-                    // Regular content line, add to buffer
-                    let is_first_line = content.is_empty();
-                    content.push_str(line);
-                    content.push('\n');
-                    // Only stream for live processing, not for complete message processing
-                    // The complete message processing will create a single final fragment in extract_fragments_from_text
-                    self.stream_multiline_content(line, &param_name, &tool_id, is_first_line)?;
-                    self.state = ParserState::CollectingMultiline {
-                        param_name,
-                        content,
-                        tool_id,
-                        streamed: true,
-                    };
-                }
-                Ok(())
-            }
-            ParserState::CollectingArray {
-                param_name,
-                mut elements,
-                tool_id,
-            } => {
-                if line.trim() == "]" {
-                    let value = format!(
-                        "[{}]",
-                        elements
-                            .iter()
-                            .map(|e| format!("\"{e}\""))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    );
-                    self.send_tool_parameter(&param_name, &value, &tool_id)?;
-                    self.state = ParserState::InsideTool;
-                } else if !line.trim().is_empty() {
-                    elements.push(line.trim().to_string());
-                    self.state = ParserState::CollectingArray {
-                        param_name,
-                        elements,
-                        tool_id,
-                    };
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn process_line_outside_tool(&mut self, line: &str) -> Result<(), UIError> {
-        if let Some(caps) = self.tool_regex.captures(line) {
-            let tool_name = caps.get(1).unwrap().as_str();
-            self.tool_counter += 1; // Increment first, so first tool gets counter 1
-            self.current_tool_id = format!("tool-{}-{}", self.request_id, self.tool_counter);
-            let tool_id = self.current_tool_id.clone();
-            self.send_tool_start(tool_name, &tool_id)?;
-            self.state = ParserState::InsideTool;
-        } else {
-            self.send_plain_text(&format!("{line}\n"))?;
-        }
-        Ok(())
-    }
-
-    fn process_line_inside_tool(&mut self, line: &str) -> Result<(), UIError> {
-        if line == "^^^" {
-            let tool_id = self.current_tool_id.clone();
-            self.send_tool_end(&tool_id)?;
-            self.state = ParserState::OutsideTool;
-            // Note: Any trailing newlines after this will be buffered and trimmed naturally
-        } else if let Some(caps) = self.multiline_start_regex.captures(line) {
-            let param_name = caps.get(1).unwrap().as_str().to_string();
-            self.state = ParserState::CollectingMultiline {
-                param_name,
-                content: String::new(),
-                tool_id: self.current_tool_id.clone(),
-                streamed: false,
-            };
-        } else if let Some((key, value)) = line.split_once(':') {
-            let key = key.trim().to_string();
-            let value = value.trim();
-            if value == "[" {
-                self.state = ParserState::CollectingArray {
-                    param_name: key,
-                    elements: vec![],
-                    tool_id: self.current_tool_id.clone(),
-                };
-            } else {
-                let tool_id = self.current_tool_id.clone();
-                self.send_tool_parameter(&key, value, &tool_id)?;
-            }
-        }
-        Ok(())
-    }
-
     fn parse_tool_parameters(&self, content: &str) -> Vec<(String, String)> {
         let mut params = Vec::new();
         let mut lines = content.lines().peekable();
@@ -554,11 +256,11 @@ impl CaretStreamProcessor {
                 } else {
                     params.push((key, value.to_string()));
                 }
-            } else if let Some(caps) = self.multiline_start_regex.captures(line) {
+            } else if let Some(caps) = MULTILINE_START.captures(line) {
                 let param_name = caps.get(1).unwrap().as_str();
                 let mut content = String::new();
                 for content_line in lines.by_ref() {
-                    if let Some(end_caps) = self.multiline_end_regex.captures(content_line)
+                    if let Some(end_caps) = MULTILINE_END.captures(content_line)
                         && end_caps.get(1).is_some_and(|m| m.as_str() == param_name)
                     {
                         break;
@@ -571,69 +273,243 @@ impl CaretStreamProcessor {
         }
         params
     }
+}
 
-    /// Show `fragment` unless it belongs to a hidden tool, as far as the
-    /// tool blocks before it allow
-    fn emit_fragment(&mut self, fragment: DisplayFragment) -> Result<(), UIError> {
-        match self.hidden.apply(fragment) {
-            Some(fragment) => self.gate.emit(self.ui.as_ref(), fragment),
-            None => Ok(()),
+/// Answer text in the caret syntax, parsed as it streams in. Tool blocks are
+/// parsed a line at a time; plain text is shown as it arrives, except what
+/// could still become a fence at the start of a line, and whitespace at its
+/// end before a tool block or the end of the text.
+struct CaretText {
+    request_id: u64,
+    /// The tool blocks so far, numbering their ids
+    tool_counter: u64,
+    buffer: String,
+    state: ParserState,
+    /// The buffer starts at the start of a line
+    line_start: bool,
+    /// A closing fence was taken before its newline; that newline ends its
+    /// line
+    fence_newline_pending: bool,
+    tool_id: String,
+    segment: TextSegment,
+}
+
+impl CaretText {
+    fn new(request_id: u64) -> Self {
+        Self {
+            request_id,
+            tool_counter: 0,
+            buffer: String::new(),
+            state: ParserState::OutsideTool,
+            line_start: true,
+            fence_newline_pending: false,
+            tool_id: String::new(),
+            segment: TextSegment::new(LeadingWhitespace::Keep),
         }
     }
 
-    fn send_plain_text(&mut self, text: &str) -> Result<(), UIError> {
-        let body = text.trim_end();
-        if body.is_empty() {
-            self.held_whitespace.push_str(text);
-            return Ok(());
+    fn push(&mut self, text: &str, out: &mut Vec<DisplayFragment>) {
+        self.buffer.push_str(text);
+        while !self.buffer.is_empty() {
+            if std::mem::take(&mut self.fence_newline_pending) {
+                if self.buffer.starts_with('\n') {
+                    self.buffer.remove(0);
+                } else {
+                    self.line_start = false;
+                }
+                continue;
+            }
+            let progress = match self.state {
+                ParserState::OutsideTool => self.outside_tool(out),
+                _ => match self.buffer.find('\n') {
+                    Some(end) => {
+                        let line: String = self.buffer.drain(..=end).collect();
+                        self.process_line(line.trim_end(), out);
+                        true
+                    }
+                    // A closing fence ends the block before its newline
+                    // arrives (or the stream ends after it)
+                    None if self.state == ParserState::InsideTool
+                        && self.buffer.trim_end() == "^^^" =>
+                    {
+                        self.buffer.clear();
+                        self.process_line("^^^", out);
+                        self.fence_newline_pending = true;
+                        true
+                    }
+                    None => false,
+                },
+            };
+            if !progress {
+                break;
+            }
         }
-        let mut shown = std::mem::take(&mut self.held_whitespace);
-        shown.push_str(body);
-        self.held_whitespace.push_str(&text[body.len()..]);
-        self.emit_fragment(DisplayFragment::PlainText(shown))
     }
 
-    fn send_tool_start(&mut self, name: &str, id: &str) -> Result<(), UIError> {
-        self.held_whitespace.clear();
-        self.emit_fragment(DisplayFragment::tool_name(name, id))
-    }
-
-    fn send_tool_parameter(
-        &mut self,
-        name: &str,
-        value: &str,
-        tool_id: &str,
-    ) -> Result<(), UIError> {
-        self.emit_fragment(DisplayFragment::ToolParameter {
-            name: name.to_string(),
-            value: value.to_string(),
-            tool_id: tool_id.to_string(),
-        })
-    }
-
-    fn send_tool_end(&mut self, id: &str) -> Result<(), UIError> {
-        self.emit_fragment(DisplayFragment::ToolEnd { id: id.to_string() })
-    }
-
-    /// Stream multiline content immediately as part of a parameter value
-    fn stream_multiline_content(
-        &mut self,
-        content: &str,
-        param_name: &str,
-        tool_id: &str,
-        is_first_line: bool,
-    ) -> Result<(), UIError> {
-        // Add newline prefix for non-first lines to maintain line separation when fragments are merged
-        let content_to_stream = if is_first_line {
-            content.to_string()
-        } else {
-            format!("\n{content}")
+    /// The text ended: the last line counts as complete, and what could
+    /// have started a fence is text. Tool ids go on counting in the next
+    /// text.
+    fn finish(&mut self, out: &mut Vec<DisplayFragment>) {
+        let rest = std::mem::take(&mut self.buffer);
+        match self.state {
+            ParserState::OutsideTool => match Self::tool_start(rest.trim_end()) {
+                Some(name) if self.line_start => self.start_tool(name, out),
+                _ => self.show(&rest, out),
+            },
+            _ if !rest.trim().is_empty() => self.process_line(rest.trim_end(), out),
+            _ => {}
+        }
+        *self = Self {
+            tool_counter: self.tool_counter,
+            ..Self::new(self.request_id)
         };
+    }
 
-        self.emit_fragment(DisplayFragment::ToolParameter {
-            name: param_name.to_string(),
-            value: content_to_stream,
-            tool_id: tool_id.to_string(),
-        })
+    /// Take what the buffer starts with outside a tool block. False when
+    /// that has to wait for more text.
+    fn outside_tool(&mut self, out: &mut Vec<DisplayFragment>) -> bool {
+        let line_end = self.buffer.find('\n');
+        if !self.line_start {
+            let end = line_end.map_or(self.buffer.len(), |end| end + 1);
+            let piece: String = self.buffer.drain(..end).collect();
+            self.line_start = piece.ends_with('\n');
+            self.show(&piece, out);
+            return true;
+        }
+        match line_end {
+            Some(end) => {
+                let line: String = self.buffer.drain(..=end).collect();
+                match Self::tool_start(line.trim_end()) {
+                    Some(name) => self.start_tool(name, out),
+                    None => self.show(&line, out),
+                }
+                true
+            }
+            None if could_be_tool_start(&self.buffer) => false,
+            None => {
+                let piece = std::mem::take(&mut self.buffer);
+                self.line_start = false;
+                self.show(&piece, out);
+                true
+            }
+        }
+    }
+
+    fn tool_start(line: &str) -> Option<String> {
+        TOOL_START
+            .captures(line)
+            .map(|captures| captures[1].to_string())
+    }
+
+    fn start_tool(&mut self, name: String, out: &mut Vec<DisplayFragment>) {
+        self.tool_counter += 1;
+        self.tool_id = format!("tool-{}-{}", self.request_id, self.tool_counter);
+        out.push(DisplayFragment::tool_name(name, self.tool_id.clone()));
+        self.state = ParserState::InsideTool;
+        // Whitespace before the block is not shown
+        self.segment = TextSegment::new(LeadingWhitespace::Keep);
+    }
+
+    /// Process a complete line inside a tool block.
+    fn process_line(&mut self, line: &str, out: &mut Vec<DisplayFragment>) {
+        match std::mem::replace(&mut self.state, ParserState::InsideTool) {
+            ParserState::OutsideTool | ParserState::InsideTool => self.process_tool_line(line, out),
+            ParserState::CollectingMultiline {
+                param_name,
+                first_line,
+            } => {
+                let ends_here = MULTILINE_END
+                    .captures(line)
+                    .is_some_and(|captures| captures[1] == param_name);
+                if !ends_here {
+                    // Lines after the first start with their newline, so the
+                    // parts merge into the value
+                    let value = if first_line {
+                        line.to_string()
+                    } else {
+                        format!("\n{line}")
+                    };
+                    out.push(self.parameter(&param_name, value));
+                    self.state = ParserState::CollectingMultiline {
+                        param_name,
+                        first_line: false,
+                    };
+                }
+            }
+            ParserState::CollectingArray {
+                param_name,
+                mut elements,
+            } => {
+                if line.trim() == "]" {
+                    let value = format!(
+                        "[{}]",
+                        elements
+                            .iter()
+                            .map(|e| format!("\"{e}\""))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    out.push(self.parameter(&param_name, value));
+                } else {
+                    if !line.trim().is_empty() {
+                        elements.push(line.trim().to_string());
+                    }
+                    self.state = ParserState::CollectingArray {
+                        param_name,
+                        elements,
+                    };
+                }
+            }
+        }
+    }
+
+    /// A line of a tool block outside multi-line and array parameters.
+    fn process_tool_line(&mut self, line: &str, out: &mut Vec<DisplayFragment>) {
+        if line == "^^^" {
+            out.push(DisplayFragment::ToolEnd {
+                id: std::mem::take(&mut self.tool_id),
+            });
+            self.state = ParserState::OutsideTool;
+            self.line_start = true;
+        } else if let Some(captures) = MULTILINE_START.captures(line) {
+            self.state = ParserState::CollectingMultiline {
+                param_name: captures[1].to_string(),
+                first_line: true,
+            };
+        } else if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim().to_string();
+            let value = value.trim();
+            if value == "[" {
+                self.state = ParserState::CollectingArray {
+                    param_name: key,
+                    elements: vec![],
+                };
+            } else {
+                out.push(self.parameter(&key, value.to_string()));
+            }
+        }
+    }
+
+    fn parameter(&self, name: &str, value: String) -> DisplayFragment {
+        DisplayFragment::ToolParameter {
+            name: name.to_string(),
+            value,
+            tool_id: self.tool_id.clone(),
+        }
+    }
+
+    fn show(&mut self, text: &str, out: &mut Vec<DisplayFragment>) {
+        if let Some(shown) = self.segment.push(text) {
+            out.push(DisplayFragment::PlainText(shown));
+        }
+    }
+}
+
+/// Whether `line`, the start of a line so far, may still become the line
+/// that opens a tool block.
+fn could_be_tool_start(line: &str) -> bool {
+    match line.strip_prefix("^^^") {
+        Some(name) => name.chars().all(|c| c.is_alphanumeric() || c == '_'),
+        None => line == "^^" || line == "^",
     }
 }

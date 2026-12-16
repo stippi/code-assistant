@@ -828,8 +828,8 @@ fn test_smart_filter_allows_chaining_read_tools() {
     let result = processor.process(&StreamingChunk::Text(input1.to_string()));
     assert!(result.is_ok(), "First read tool should succeed");
 
-    // Process text between tools
-    let between_text = "Now let me list the files:";
+    // Process text between tools (a fence opens only at the start of a line)
+    let between_text = "\nNow let me list the files:\n";
     let result = processor.process(&StreamingChunk::Text(between_text.to_string()));
     assert!(result.is_ok(), "Text between read tools should be allowed");
 
@@ -878,8 +878,8 @@ fn test_smart_filter_blocks_write_tool_after_read_tool() {
     let result = processor.process(&StreamingChunk::Text(input1.to_string()));
     assert!(result.is_ok(), "First read tool should succeed");
 
-    // Process text between tools
-    let between_text = "Now let me write to a file:";
+    // Process text between tools (a fence opens only at the start of a line)
+    let between_text = "\nNow let me write to a file:\n";
     let result = processor.process(&StreamingChunk::Text(between_text.to_string()));
     assert!(result.is_ok(), "Text between tools should be buffered");
 
