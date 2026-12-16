@@ -562,15 +562,11 @@ async fn handle_command_result(
             };
             // Goals are user-set: the command works the store directly, the
             // agent is never asked to create or steer one.
-            let message = code_assistant_core::goal_commands::GoalCommand::parse(&args)
-                .and_then(|command| {
-                    code_assistant_core::goal_commands::run_goal_command_now(
-                        &code_assistant_core::goals::default_goals_path(),
-                        &session_id,
-                        &command,
-                    )
-                })
-                .unwrap_or_else(|error| format!("/goal: {error:#}"));
+            let message = code_assistant_core::goal_commands::goal_command_reply(
+                &code_assistant_core::goals::default_goals_path(),
+                &session_id,
+                &args,
+            );
             app_state.lock().await.set_info_message(Some(message));
         }
         // Produced only by the popup and handled where the composer is

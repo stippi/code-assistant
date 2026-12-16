@@ -181,7 +181,7 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   the attempt ledger, the `GoalEvaluator` seam (`LlmGoalEvaluator`), JSON
   stores, and the `/goal` command language (`goal_commands`); shared with pal
 - `code_assistant_core::goal_commands` binds the command to a session
-  (`GoalCommand::parse`, `run_goal_command_now`); GPUI, terminal and ACP
+  (`goal_command_reply`: parse, run, text to show); GPUI, terminal and ACP
   frontends run it on `/goal`
 - `code_assistant_core::goals`: `goals.json` / `waits.json` in the data
   directory; `GoalController` drives each `Running` goal one bounded turn at
