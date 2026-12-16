@@ -225,3 +225,29 @@ async fn a_finished_answer_has_no_notice() {
     assert!(ui.notices().is_empty());
     assert_eq!(f.agent.last_stop_reason(), Some(&StopReason::Finished));
 }
+
+#[tokio::test]
+async fn an_answer_without_content_at_the_output_limit_fails_without_a_retry() {
+    for content in [
+        vec![],
+        vec![ContentBlock::new_thinking(
+            "Let me think about all of this",
+            "sig",
+        )],
+    ] {
+        let (mut f, llm, _) = agent(vec![answer(content, StopReason::OutputLimit)]);
+
+        let error = f.agent.run_single_iteration().await.unwrap_err();
+
+        assert!(error.is::<crate::types::NoAnswerWithinLimit>(), "{error:#}");
+        let message = error.to_string();
+        assert!(message.contains("output limit"), "{message}");
+        assert!(message.contains("effort"), "{message}");
+        assert_eq!(llm.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            f.agent.message_history().len(),
+            1,
+            "nothing is recorded for the empty answer"
+        );
+    }
+}

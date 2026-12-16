@@ -615,6 +615,14 @@ impl AgentRuntime {
                 .get_next_assistant_message(messages, reserved_node_id)
                 .await
                 .and_then(|(response, request_id)| {
+                    if let Some(stop_reason) = response
+                        .stop_reason
+                        .clone()
+                        .filter(llm::StopReason::is_cut_off)
+                        && llm::ProviderRefusal::answer_is_empty(&response.content)
+                    {
+                        return Err(crate::types::NoAnswerWithinLimit { stop_reason }.into());
+                    }
                     if response.content.is_empty() {
                         return Err(crate::types::EmptyResponse.into());
                     }
@@ -632,6 +640,8 @@ impl AgentRuntime {
                 // retries get_next_assistant_message. (StreamingStopped was already
                 // sent by get_next_assistant_message in its error path.)
                 Err(e) if e.is::<tools_core::Cancelled>() => return Err(e),
+                // Sent again, it would reach the same limit.
+                Err(e) if e.is::<crate::types::NoAnswerWithinLimit>() => return Err(e),
                 Err(e) => match self.hooks.recovery.classify(&e, streaming_retry_count) {
                     RecoveryAction::ReduceContext => {
                         self.recover_from_oversized_prompt().await?;

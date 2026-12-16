@@ -3236,3 +3236,36 @@ async fn test_xml_tool_block_cut_off_at_the_limit_names_the_limit() -> Result<()
     assert!(result.contains("output limit"), "{result}");
     Ok(())
 }
+
+/// An answer that spent the whole output limit on reasoning is not sent
+/// again the way an empty answer is: it would end the same way.
+#[tokio::test]
+async fn test_no_answer_within_the_output_limit_fails_without_a_retry() -> Result<()> {
+    let at_limit = LLMResponse {
+        content: vec![ContentBlock::new_thinking("Considering the options", "sig")],
+        stop_reason: Some(StopReason::OutputLimit),
+        ..Default::default()
+    };
+    let mock_llm = MockLLMProvider::new(vec![Ok(create_test_response_text("Ok.")), Ok(at_limit)]);
+    let mock_llm_ref = mock_llm.clone();
+    let components = AgentComponents::new(
+        Box::new(mock_llm),
+        Arc::new(MockProjectManager::new()),
+        Arc::new(create_command_executor_mock()),
+        Arc::new(MockUI::default()),
+        Box::new(NoOpStatePersistence),
+        crate::tools::test_registry(),
+    );
+    let mut agent = Agent::new(components, SessionConfig::default());
+    agent.disable_naming_reminders();
+    agent.append_message(Message::new_user("Plan it"))?;
+
+    let error = agent.run_single_iteration().await.unwrap_err();
+
+    assert!(
+        error.is::<agent_core::types::NoAnswerWithinLimit>(),
+        "{error:#}"
+    );
+    assert_eq!(mock_llm_ref.get_requests().len(), 1);
+    Ok(())
+}
