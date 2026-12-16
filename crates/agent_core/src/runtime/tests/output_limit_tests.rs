@@ -172,6 +172,45 @@ async fn a_tool_call_cut_off_at_the_output_limit_is_not_run() {
     );
 }
 
+/// A call cut off in its arguments arrives with them as text (they do not
+/// parse); after reasoning, it is recorded as not run, and the next request
+/// carries the call and its result.
+#[tokio::test]
+async fn a_tool_call_with_cut_arguments_after_reasoning_is_not_run() {
+    let mut cut = tool_use("cut");
+    if let ContentBlock::ToolUse { input, .. } = &mut cut {
+        *input = serde_json::Value::String(r#"{"path": "a.txt", "content": "hel"#.into());
+    }
+    let (mut f, llm, _) = agent(vec![
+        answer(
+            vec![
+                ContentBlock::new_redacted_thinking("rs_1", vec!["Plan"], "enc"),
+                cut.clone(),
+            ],
+            StopReason::OutputLimit,
+        ),
+        answer(vec![ContentBlock::new_text("Done.")], StopReason::Finished),
+    ]);
+
+    f.agent.run_single_iteration().await.unwrap();
+
+    assert!(f.calls.lock().unwrap().is_empty());
+    let requests = llm.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let follow_up = &requests[1].messages;
+    let call = &follow_up[follow_up.len() - 2];
+    assert_eq!(call.role, MessageRole::Assistant);
+    match &call.content {
+        MessageContent::Structured(blocks) => assert_eq!(blocks.last(), Some(&cut)),
+        MessageContent::Text(text) => panic!("the call is gone: {text}"),
+    }
+    let results = tool_results(follow_up.last().unwrap());
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].0, "cut");
+    assert!(results[0].2, "the cut call is an error");
+    assert!(results[0].1.contains("not run"), "{}", results[0].1);
+}
+
 #[tokio::test]
 async fn a_tool_call_followed_by_text_cut_off_at_the_limit_runs() {
     let (mut f, _, ui) = agent(vec![
