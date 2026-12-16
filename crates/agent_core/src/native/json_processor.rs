@@ -1,15 +1,8 @@
+use crate::fragments::{self, HiddenToolFilter, LeadingWhitespace, TextSegment};
 use crate::ui::{AgentUi, DisplayFragment, HiddenTools, StreamProcessorTrait, UIError};
-use llm::{ContentBlock, Message, MessageContent, StreamingChunk};
+use llm::{Message, StreamingChunk};
 use std::sync::Arc;
 use tracing::debug;
-
-/// Tag types for thinking text processing
-#[derive(PartialEq)]
-enum ThinkingTagType {
-    None,
-    Start,
-    End,
-}
 
 #[derive(PartialEq, Debug, Clone)] // Added Debug and Clone for easier state management if needed
 enum JsonParsingState {
@@ -32,12 +25,6 @@ struct JsonProcessorState {
     tool_id: String,
     /// Tool name for the current parsing context
     tool_name: String,
-    /// Track if the current tool is hidden
-    current_tool_hidden: bool,
-    /// Track if we're inside thinking tags for text chunks
-    in_thinking: bool,
-    /// Track if we're at the beginning of a block (thinking/content) for text chunks
-    at_block_start: bool,
 
     /// True if any part of the current string value being parsed has been emitted.
     /// Used to detect and emit empty strings: ""
@@ -58,10 +45,6 @@ impl Default for JsonProcessorState {
             buffer: String::new(),
             tool_id: String::new(),
             tool_name: String::new(),
-            current_tool_hidden: false,
-            in_thinking: false,
-
-            at_block_start: false,
             emitted_string_part_for_current_key: false,
             json_parsing_state: JsonParsingState::ExpectOpenBrace,
             current_key: None,
@@ -76,93 +59,55 @@ impl Default for JsonProcessorState {
 /// Process JSON chunks from LLM providers
 pub struct JsonStreamProcessor {
     state: JsonProcessorState,
+    text: ThinkingTagText,
     ui: Arc<dyn AgentUi>,
     hidden_tools: HiddenTools,
-}
-
-impl JsonStreamProcessor {
-    /// Emit a fragment through this central function that handles hidden tool filtering
-    fn emit_fragment(&mut self, fragment: DisplayFragment) -> Result<(), UIError> {
-        // Filter out tool-related fragments for hidden tools
-        if self.state.current_tool_hidden {
-            match &fragment {
-                DisplayFragment::ToolName { .. } | DisplayFragment::ToolParameter { .. } => {
-                    // Skip tool-related fragments for hidden tools
-                    return Ok(());
-                }
-                DisplayFragment::ToolEnd { .. } => {
-                    // Emit HiddenToolCompleted so UI can handle paragraph breaks
-                    return self
-                        .ui
-                        .display_fragment(&DisplayFragment::HiddenToolCompleted);
-                }
-                _ => {
-                    // Allow non-tool fragments even when current tool is hidden
-                }
-            }
-        }
-
-        self.ui.display_fragment(&fragment)
-    }
+    hidden: HiddenToolFilter,
 }
 
 impl JsonStreamProcessor {
     pub fn new(ui: Arc<dyn AgentUi>, _request_id: u64, hidden_tools: HiddenTools) -> Self {
         Self {
             state: JsonProcessorState::default(),
+            text: ThinkingTagText::new(),
             ui,
+            hidden: HiddenToolFilter::new(hidden_tools.clone()),
             hidden_tools,
         }
+    }
+
+    /// Show `fragment`, unless it belongs to a hidden tool
+    fn emit_fragment(&mut self, fragment: DisplayFragment) -> Result<(), UIError> {
+        match self.hidden.apply(fragment) {
+            Some(fragment) => self.ui.display_fragment(&fragment),
+            None => Ok(()),
+        }
+    }
+
+    fn emit_all(&mut self, fragments: Vec<DisplayFragment>) -> Result<(), UIError> {
+        fragments
+            .into_iter()
+            .try_for_each(|fragment| self.emit_fragment(fragment))
+    }
+
+    /// The text before a tool call or the end of the answer ended.
+    fn finish_text(&mut self) -> Result<(), UIError> {
+        let mut fragments = Vec::new();
+        self.text.finish(&mut fragments);
+        self.emit_all(fragments)
     }
 }
 
 impl StreamProcessorTrait for JsonStreamProcessor {
     fn process(&mut self, chunk: &StreamingChunk) -> Result<(), UIError> {
         match chunk {
-            StreamingChunk::Thinking(text) => self
-                .ui
-                .display_fragment(&DisplayFragment::thinking_text(text.clone())),
-
-            StreamingChunk::RateLimit { seconds_remaining } => {
-                // Notify UI about rate limit with countdown
-                self.ui.notify_rate_limit(*seconds_remaining);
-                Ok(())
-            }
-
-            StreamingChunk::RateLimitClear => {
-                // Clear rate limit notification
-                self.ui.clear_rate_limit();
-                Ok(())
-            }
-
-            StreamingChunk::Retrying {
-                reason,
-                attempt,
-                max_attempts,
-            } => {
-                self.ui.notify_retrying(reason, *attempt, *max_attempts);
-                Ok(())
-            }
-
             StreamingChunk::InputJson {
                 content,
                 tool_name,
                 tool_id,
             } => {
-                // If there's text in the buffer from previous Text chunks, process it first.
-                if !self.state.buffer.is_empty() {
-                    debug!(
-                        "Flushing text buffer before processing InputJson. Buffer content: '{}'",
-                        self.state.buffer
-                    );
-                    // Call process_text_with_thinking_tags with an empty string
-                    // to make it process its current buffer contents.
-                    self.process_text_with_thinking_tags("")?;
-                    // After this, self.state.buffer should ideally be empty or contain
-                    // a genuinely incomplete tag part that process_text_with_thinking_tags decided to keep.
-                    // The JSON processing logic, especially for a new tool invocation, typically
-                    // clears self.state.buffer. This flush ensures text finalization.
-                }
+                // No tag continues across a call
+                self.finish_text()?;
 
                 debug!(
                     "InputJson: content: '{}', tool_name: '{:?}', tool_id: '{:?}', current_json_state: {:?}, current_buffer: '{}'",
@@ -195,11 +140,6 @@ impl StreamProcessorTrait for JsonStreamProcessor {
                             // Send the tool name to UI
                             // Ensure tool_name is valid before sending fragment
                             if !self.state.tool_name.is_empty() {
-                                // Check if tool is hidden and update state
-                                self.state.current_tool_hidden =
-                                    (self.hidden_tools)(&self.state.tool_name);
-
-                                // Emit fragment (will be filtered if tool is hidden)
                                 self.emit_fragment(DisplayFragment::tool_name(
                                     self.state.tool_name.clone(),
                                     self.state.tool_id.clone(),
@@ -232,30 +172,24 @@ impl StreamProcessorTrait for JsonStreamProcessor {
             }
 
             StreamingChunk::StreamingComplete => {
-                // JSON processor doesn't need buffering like XML/Caret processors
-                // Just acknowledge the completion
-                Ok(())
+                self.finish_text()?;
+                self.finish_tool_value()
             }
 
-            StreamingChunk::Text(text) => self.process_text_with_thinking_tags(text),
-
-            StreamingChunk::ReasoningStarted => {
-                self.ui.display_fragment(&DisplayFragment::ReasoningStarted)
+            StreamingChunk::Text(text) => {
+                let mut fragments = Vec::new();
+                self.text.push(text, &mut fragments);
+                self.emit_all(fragments)
             }
 
-            StreamingChunk::ReasoningSummaryStart => self
-                .ui
-                .display_fragment(&DisplayFragment::ReasoningSummaryStart),
-
-            StreamingChunk::ReasoningSummaryDelta(delta) => self
-                .ui
-                .display_fragment(&DisplayFragment::ReasoningSummaryDelta(delta.clone())),
-
-            StreamingChunk::ReasoningComplete => {
-                self.ui
-                    .display_fragment(&DisplayFragment::ReasoningComplete {
-                        duration_seconds: None,
-                    })
+            chunk => {
+                if fragments::forward_notice(self.ui.as_ref(), chunk) {
+                    return Ok(());
+                }
+                match fragments::reasoning_fragment(chunk) {
+                    Some(fragment) => self.emit_fragment(fragment),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -264,137 +198,17 @@ impl StreamProcessorTrait for JsonStreamProcessor {
         &mut self,
         message: &Message,
     ) -> Result<Vec<DisplayFragment>, UIError> {
-        let mut fragments = Vec::new();
-
-        // User messages show their text as typed, then their images; blocks
-        // (e.g. queued messages) stay separate paragraphs instead of being
-        // glued together
-        if message.role == llm::MessageRole::User {
-            let text = match &message.content {
-                MessageContent::Text(text) => text.clone(),
-                MessageContent::Structured(blocks) => blocks
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            };
-            if !text.trim().is_empty() {
-                fragments.push(DisplayFragment::PlainText(text));
-            }
-            if let MessageContent::Structured(blocks) = &message.content {
-                fragments.extend(DisplayFragment::images(blocks));
-            }
-            return Ok(fragments);
-        }
-
-        match &message.content {
-            MessageContent::Text(text) => {
-                // Process text for thinking tags, similar to process_text_with_thinking_tags
-                // but collect fragments instead of sending to UI
-                fragments.extend(self.extract_fragments_from_text(text, message.request_id)?);
-            }
-            MessageContent::Structured(blocks) => {
-                for block in blocks {
-                    match block {
-                        ContentBlock::Thinking { thinking, .. } => {
-                            fragments.push(DisplayFragment::ThinkingText {
-                                text: thinking.clone(),
-                                duration_seconds: block.duration().map(|d| d.as_secs_f64()),
-                            });
-                        }
-                        ContentBlock::Text { text, .. } => {
-                            // Process text for any thinking tags
-                            fragments.extend(
-                                self.extract_fragments_from_text(text, message.request_id)?,
-                            );
-                        }
-                        ContentBlock::ToolUse {
-                            id, name, input, ..
-                        } => {
-                            // Check if tool is hidden
-                            let tool_hidden = (self.hidden_tools)(name);
-
-                            if tool_hidden {
-                                // Emit HiddenToolCompleted so UI can handle paragraph breaks
-                                // (same as during live streaming)
-                                fragments.push(DisplayFragment::HiddenToolCompleted);
-                            } else {
-                                // Add tool name fragment with duration from the ToolUse block
-                                fragments.push(DisplayFragment::ToolName {
-                                    name: name.clone(),
-                                    id: id.clone(),
-                                    duration_seconds: block.duration().map(|d| d.as_secs_f64()),
-                                });
-
-                                // Parse JSON input into tool parameters
-                                if let Some(obj) = input.as_object() {
-                                    for (key, value) in obj {
-                                        let value_str = if value.is_string() {
-                                            // Remove quotes from string values
-                                            value.as_str().unwrap_or("").to_string()
-                                        } else {
-                                            // For non-string values, serialize as JSON
-                                            value.to_string()
-                                        };
-
-                                        fragments.push(DisplayFragment::ToolParameter {
-                                            name: key.clone(),
-                                            value: value_str,
-                                            tool_id: id.clone(),
-                                        });
-                                    }
-                                }
-
-                                // Add tool end fragment
-                                fragments.push(DisplayFragment::ToolEnd { id: id.clone() });
-                            }
-                        }
-                        ContentBlock::ToolResult { .. } => {
-                            // Tool results are typically not part of assistant messages
-                            // but we could handle them if needed
-                        }
-                        // Tools the provider ran itself (tool search) are not
-                        // shown, neither here nor while streaming.
-                        ContentBlock::ServerToolUse { .. }
-                        | ContentBlock::ServerToolResult { .. } => {}
-                        ContentBlock::RedactedThinking { summary, .. } => {
-                            // Generate reasoning summary fragments for each item, emitting raw content
-                            // exactly as it would come from streaming API
-                            for item in summary {
-                                fragments.push(DisplayFragment::ReasoningSummaryStart);
-                                match item {
-                                    llm::ReasoningSummaryItem::SummaryText { text } => {
-                                        fragments.push(DisplayFragment::ReasoningSummaryDelta(
-                                            text.clone(),
-                                        ));
-                                    }
-                                }
-                            }
-                            // End with reasoning complete if we had items
-                            if !summary.is_empty() {
-                                fragments.push(DisplayFragment::ReasoningComplete {
-                                    duration_seconds: block.duration().map(|d| d.as_secs_f64()),
-                                });
-                            }
-                        }
-                        ContentBlock::Image {
-                            media_type, data, ..
-                        } => {
-                            // Images in assistant messages - preserve for display
-                            fragments.push(DisplayFragment::Image {
-                                media_type: media_type.clone(),
-                                data: data.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(fragments)
+        let mut answer = ThinkingTagText::new();
+        Ok(fragments::message_fragments(
+            message,
+            &self.hidden_tools,
+            |text| {
+                let mut fragments = Vec::new();
+                answer.push(text, &mut fragments);
+                answer.finish(&mut fragments);
+                fragments
+            },
+        ))
     }
 }
 
@@ -851,373 +665,109 @@ impl JsonStreamProcessor {
         Ok(())
     }
 
-    /// Process text chunks and extract <thinking> blocks
-    fn process_text_with_thinking_tags(&mut self, text: &str) -> Result<(), UIError> {
-        let is_flushing_call = text.is_empty() && !self.state.buffer.is_empty();
-
-        // Combine old buffer with new text
-        let mut combined_text = self.state.buffer.clone();
-        combined_text.push_str(text);
-
-        if combined_text.is_empty() {
-            self.state.buffer.clear(); // Ensure it is clear if nothing to process
+    /// Show the number, literal, object or array value the answer ended in
+    /// (cut off at the output limit), which waits for its end otherwise.
+    fn finish_tool_value(&mut self) -> Result<(), UIError> {
+        let in_value = matches!(
+            self.state.json_parsing_state,
+            JsonParsingState::InValueSimple | JsonParsingState::InValueComplex
+        );
+        if !in_value || self.state.temp_chars_for_value.is_empty() || self.state.tool_id.is_empty()
+        {
             return Ok(());
         }
-
-        let processing_text: String;
-        // `self.state.buffer` will be managed based on whether it's a flushing call or not,
-        // and then potentially updated by the main processing loop if `processing_text` ends
-        // in an incomplete tag.
-
-        if is_flushing_call {
-            processing_text = combined_text; // Process the entire current_text (which is the old buffer)
-            self.state.buffer.clear(); // Clear buffer; loop below will repopulate if `processing_text` ends in a truly partial tag
-        } else {
-            // Suffix logic, operating on `combined_text`.
-            // This determines `processing_text` and what suffix (if any) goes into `self.state.buffer`.
-            let temp_combined_text_for_suffix_eval = combined_text.clone();
-            let mut safe_len_for_processing = temp_combined_text_for_suffix_eval.len();
-            let mut suffix_identified_and_buffered = false;
-
-            for j in (1..=temp_combined_text_for_suffix_eval.len().min(20)).rev() {
-                if !temp_combined_text_for_suffix_eval
-                    .is_char_boundary(temp_combined_text_for_suffix_eval.len() - j)
-                {
-                    continue;
-                }
-                let suffix_candidate = &temp_combined_text_for_suffix_eval
-                    [temp_combined_text_for_suffix_eval.len() - j..];
-
-                if suffix_candidate.ends_with('\n') && j == 1 {
-                    safe_len_for_processing = temp_combined_text_for_suffix_eval.len() - 1;
-                    self.state.buffer = "\n".to_string();
-                    suffix_identified_and_buffered = true;
-                    break;
-                } else if self.is_potential_thinking_tag_start(suffix_candidate) {
-                    safe_len_for_processing = temp_combined_text_for_suffix_eval.len() - j;
-                    self.state.buffer = suffix_candidate.to_string();
-                    suffix_identified_and_buffered = true;
-                    break;
-                }
-            }
-
-            if safe_len_for_processing < temp_combined_text_for_suffix_eval.len() {
-                // A suffix was cut and placed in self.state.buffer.
-                // Ensure safe_len_for_processing is at a char boundary (it should be, but double check).
-                while safe_len_for_processing > 0
-                    && !temp_combined_text_for_suffix_eval.is_char_boundary(safe_len_for_processing)
-                {
-                    safe_len_for_processing -= 1;
-                }
-                processing_text =
-                    temp_combined_text_for_suffix_eval[..safe_len_for_processing].to_string();
-            } else {
-                // No suffix was cut, or the cut part was not put in self.state.buffer by the loop.
-                // Process all of combined_text.
-                processing_text = temp_combined_text_for_suffix_eval;
-                if !suffix_identified_and_buffered {
-                    // If no suffix was explicitly put in buffer by the logic above, clear it.
-                    self.state.buffer.clear();
-                }
-            }
-        }
-
-        // The main processing loop for `processing_text` starts from here.
-        // `self.state.buffer` has been prepared (either cleared for flushing, or set by suffix logic).
-        // This loop may further update `self.state.buffer` if `processing_text` itself ends in an incomplete tag.
-
-        let mut current_pos = 0;
-        while current_pos < processing_text.len() {
-            let text_to_scan = &processing_text[current_pos..];
-            if let Some(tag_start_offset) = text_to_scan.find('<') {
-                let absolute_tag_pos = current_pos + tag_start_offset;
-                let pre_tag_slice = &processing_text[current_pos..absolute_tag_pos];
-
-                let after_lt_slice = &processing_text[absolute_tag_pos..];
-                let (tag_type, tag_len) = self.detect_thinking_tag(after_lt_slice);
-
-                // Process pre_tag_slice
-                if !pre_tag_slice.is_empty() {
-                    let mut processed_pre_text = pre_tag_slice.to_string();
-                    if processed_pre_text.ends_with('\n') {
-                        processed_pre_text.pop();
-                    }
-                    if self.state.at_block_start && !processed_pre_text.is_empty() {
-                        processed_pre_text = processed_pre_text.trim_start().to_string();
-                    }
-
-                    if !processed_pre_text.is_empty() {
-                        if self.state.in_thinking {
-                            self.emit_fragment(DisplayFragment::thinking_text(processed_pre_text))?;
-                        } else {
-                            let mut final_pre_text = processed_pre_text;
-
-                            // If a real thinking tag follows, trim ALL trailing spaces.
-                            if tag_type == ThinkingTagType::Start
-                                || tag_type == ThinkingTagType::End
-                            {
-                                while final_pre_text.ends_with(' ') {
-                                    final_pre_text.pop();
-                                }
-                            }
-
-                            if !final_pre_text.is_empty() {
-                                self.emit_fragment(DisplayFragment::PlainText(final_pre_text))?;
-                            }
-                        }
-                    }
-                    self.state.at_block_start = false;
-                }
-
-                // Handle the tag itself or incomplete tags
-                let is_incomplete_definition = tag_type != ThinkingTagType::None && tag_len == 0;
-                let is_incomplete_stream =
-                    tag_len > 0 && (absolute_tag_pos + tag_len > processing_text.len());
-
-                if is_incomplete_definition || is_incomplete_stream {
-                    self.state.buffer = processing_text[absolute_tag_pos..].to_string();
-                    break;
-                }
-
-                match tag_type {
-                    ThinkingTagType::Start if tag_len > 0 => {
-                        self.state.in_thinking = true;
-                        self.state.at_block_start = true;
-                        current_pos = absolute_tag_pos + tag_len;
-                    }
-                    ThinkingTagType::End if tag_len > 0 => {
-                        self.state.in_thinking = false;
-                        self.state.at_block_start = true;
-                        current_pos = absolute_tag_pos + tag_len;
-                    }
-                    _ => {
-                        let char_len = after_lt_slice.chars().next().map_or(1, |c| c.len_utf8());
-                        let end_char_pos = (absolute_tag_pos + char_len).min(processing_text.len());
-                        let single_char_slice_str =
-                            &processing_text[absolute_tag_pos..end_char_pos];
-
-                        if !single_char_slice_str.is_empty() {
-                            if self.state.in_thinking {
-                                self.emit_fragment(DisplayFragment::thinking_text(
-                                    single_char_slice_str.to_string(),
-                                ))?;
-                            } else {
-                                self.emit_fragment(DisplayFragment::PlainText(
-                                    single_char_slice_str.to_string(),
-                                ))?;
-                            }
-                        }
-                        current_pos = end_char_pos;
-                        if !single_char_slice_str.is_empty() {
-                            self.state.at_block_start = false;
-                        }
-                    }
-                }
-            } else {
-                let remaining = &processing_text[current_pos..];
-                if !remaining.is_empty() {
-                    let mut processed_remaining_text = remaining.to_string();
-                    if processed_remaining_text.ends_with('\n') {
-                        processed_remaining_text.pop();
-                    }
-                    if self.state.at_block_start && !processed_remaining_text.is_empty() {
-                        processed_remaining_text =
-                            processed_remaining_text.trim_start().to_string();
-                    }
-
-                    if !processed_remaining_text.is_empty() {
-                        self.state.at_block_start = false;
-                    }
-
-                    if !processed_remaining_text.is_empty() {
-                        if self.state.in_thinking {
-                            self.emit_fragment(DisplayFragment::thinking_text(
-                                processed_remaining_text,
-                            ))?;
-                        } else {
-                            self.emit_fragment(DisplayFragment::PlainText(
-                                processed_remaining_text,
-                            ))?;
-                        }
-                    }
-                }
-                current_pos = processing_text.len();
-            }
-        }
-        Ok(())
+        let Some(name) = self.state.current_key.clone() else {
+            return Ok(());
+        };
+        let value = std::mem::take(&mut self.state.temp_chars_for_value);
+        self.emit_fragment(DisplayFragment::ToolParameter {
+            name,
+            value,
+            tool_id: self.state.tool_id.clone(),
+        })
     }
+}
 
-    /// Detect if the given text starts with a thinking tag
-    fn detect_thinking_tag(&self, text: &str) -> (ThinkingTagType, usize) {
-        if text.starts_with("<thinking>") {
-            (ThinkingTagType::Start, 10)
-        } else if text.starts_with("</thinking>") {
-            (ThinkingTagType::End, 11)
-        } else if text.starts_with("<thinking") {
-            (ThinkingTagType::Start, 0)
-        } else if text.starts_with("</thinking") {
-            (ThinkingTagType::End, 0)
-        } else {
-            (ThinkingTagType::None, 0)
+/// Answer text with `<thinking>` tags, parsed as it streams in. Whitespace
+/// after a tag is dropped, as is whitespace before a tag and at the end of
+/// the text.
+struct ThinkingTagText {
+    /// The end of the text so far that may start a tag
+    pending: String,
+    in_thinking: bool,
+    segment: TextSegment,
+}
+
+enum TagAt {
+    Tag {
+        thinking: bool,
+        len: usize,
+    },
+    /// The text may still become a tag
+    Partial,
+    None,
+}
+
+impl ThinkingTagText {
+    fn new() -> Self {
+        Self {
+            pending: String::new(),
+            in_thinking: false,
+            segment: TextSegment::new(LeadingWhitespace::Keep),
         }
     }
 
-    /// Check if a string is a potential beginning of a thinking tag
-    fn is_potential_thinking_tag_start(&self, text: &str) -> bool {
-        const TAG_PREFIXES: [&str; 2] = ["<thinking>", "</thinking>"];
-
-        for prefix in &TAG_PREFIXES {
-            let text_chars: Vec<char> = text.chars().collect();
-            let prefix_chars: Vec<char> = prefix.chars().collect();
-
-            for i in 1..=prefix_chars.len().min(text_chars.len()) {
-                if text_chars[text_chars.len() - i..] == prefix_chars[..i] {
-                    return true;
+    fn push(&mut self, text: &str, out: &mut Vec<DisplayFragment>) {
+        self.pending.push_str(text);
+        while let Some(lt) = self.pending.find('<') {
+            let before: String = self.pending.drain(..lt).collect();
+            self.show(&before, out);
+            match Self::tag_at(&self.pending) {
+                TagAt::Tag { thinking, len } => {
+                    self.pending.drain(..len);
+                    self.in_thinking = thinking;
+                    self.segment = TextSegment::new(LeadingWhitespace::DropAll);
+                }
+                TagAt::Partial => return,
+                TagAt::None => {
+                    self.pending.remove(0);
+                    self.show("<", out);
                 }
             }
         }
-
-        text.contains('<') && !text.contains('>')
+        let rest = std::mem::take(&mut self.pending);
+        self.show(&rest, out);
     }
 
-    /// Extract fragments from text without sending to UI (used for session loading)
-    fn extract_fragments_from_text(
-        &mut self,
-        text: &str,
-        _request_id: Option<u64>,
-    ) -> Result<Vec<DisplayFragment>, UIError> {
-        let mut fragments = Vec::new();
+    /// The text ended: what could have started a tag is text.
+    fn finish(&mut self, out: &mut Vec<DisplayFragment>) {
+        let rest = std::mem::take(&mut self.pending);
+        self.show(&rest, out);
+        *self = Self::new();
+    }
 
-        // Local state for processing this text
-        let mut local_in_thinking = false;
-        let mut at_block_start = false;
-        let mut current_pos = 0;
-
-        while current_pos < text.len() {
-            if let Some(tag_start_offset) = text[current_pos..].find('<') {
-                let absolute_tag_pos = current_pos + tag_start_offset;
-
-                // Process text before tag
-                if tag_start_offset > 0 {
-                    let pre_tag_slice = &text[current_pos..absolute_tag_pos];
-
-                    // Check what kind of tag follows to determine trimming
-                    let after_lt_slice = &text[absolute_tag_pos..];
-                    let (tag_type, _tag_len) = self.detect_thinking_tag(after_lt_slice);
-
-                    let mut processed_pre_text = pre_tag_slice.to_string();
-                    if processed_pre_text.ends_with('\n') {
-                        processed_pre_text.pop();
-                    }
-                    if at_block_start && !processed_pre_text.is_empty() {
-                        processed_pre_text = processed_pre_text.trim_start().to_string();
-                    }
-
-                    if !processed_pre_text.is_empty() {
-                        let mut final_pre_text = processed_pre_text;
-
-                        // If a real thinking tag follows, trim ALL trailing spaces
-                        if tag_type == ThinkingTagType::Start || tag_type == ThinkingTagType::End {
-                            while final_pre_text.ends_with(' ') {
-                                final_pre_text.pop();
-                            }
-                        }
-
-                        if !final_pre_text.is_empty() {
-                            if local_in_thinking {
-                                fragments.push(DisplayFragment::thinking_text(final_pre_text));
-                            } else {
-                                fragments.push(DisplayFragment::PlainText(final_pre_text));
-                            }
-                        }
-                    }
-                    at_block_start = false;
-                }
-
-                // Check for thinking tags
-                let tag_slice = &text[absolute_tag_pos..];
-                let (tag_type, tag_len) = self.detect_thinking_tag(tag_slice);
-
-                if tag_len > 0 {
-                    match tag_type {
-                        ThinkingTagType::Start => {
-                            local_in_thinking = true;
-                            at_block_start = true;
-                            current_pos = absolute_tag_pos + tag_len;
-                        }
-                        ThinkingTagType::End => {
-                            local_in_thinking = false;
-                            at_block_start = true;
-                            current_pos = absolute_tag_pos + tag_len;
-                        }
-                        _ => {
-                            // Not a thinking tag, process as regular character
-                            let char_len = tag_slice.chars().next().map_or(1, |c| c.len_utf8());
-                            let char_text = &text[absolute_tag_pos..absolute_tag_pos + char_len];
-
-                            if !char_text.is_empty() {
-                                if local_in_thinking {
-                                    fragments.push(DisplayFragment::thinking_text(
-                                        char_text.to_string(),
-                                    ));
-                                } else {
-                                    fragments
-                                        .push(DisplayFragment::PlainText(char_text.to_string()));
-                                }
-                            }
-                            current_pos = absolute_tag_pos + char_len;
-                            if !char_text.is_empty() {
-                                at_block_start = false;
-                            }
-                        }
-                    }
-                } else {
-                    // Incomplete or invalid tag, process as regular character
-                    let char_len = tag_slice.chars().next().map_or(1, |c| c.len_utf8());
-                    let char_text = &text[absolute_tag_pos..absolute_tag_pos + char_len];
-
-                    if !char_text.is_empty() {
-                        if local_in_thinking {
-                            fragments.push(DisplayFragment::thinking_text(char_text.to_string()));
-                        } else {
-                            fragments.push(DisplayFragment::PlainText(char_text.to_string()));
-                        }
-                    }
-                    current_pos = absolute_tag_pos + char_len;
-                    if !char_text.is_empty() {
-                        at_block_start = false;
-                    }
-                }
+    fn show(&mut self, text: &str, out: &mut Vec<DisplayFragment>) {
+        if let Some(shown) = self.segment.push(text) {
+            out.push(if self.in_thinking {
+                DisplayFragment::thinking_text(shown)
             } else {
-                // No more tags, process remaining text
-                let remaining = &text[current_pos..];
-                if !remaining.is_empty() {
-                    let mut processed_remaining_text = remaining.to_string();
-                    if processed_remaining_text.ends_with('\n') {
-                        processed_remaining_text.pop();
-                    }
-                    if at_block_start && !processed_remaining_text.is_empty() {
-                        processed_remaining_text =
-                            processed_remaining_text.trim_start().to_string();
-                    }
+                DisplayFragment::PlainText(shown)
+            });
+        }
+    }
 
-                    if !processed_remaining_text.is_empty() {
-                        at_block_start = false;
-                    }
-
-                    if !processed_remaining_text.is_empty() {
-                        if local_in_thinking {
-                            fragments
-                                .push(DisplayFragment::thinking_text(processed_remaining_text));
-                        } else {
-                            fragments.push(DisplayFragment::PlainText(processed_remaining_text));
-                        }
-                    }
-                }
-                current_pos = text.len();
+    fn tag_at(text: &str) -> TagAt {
+        for (tag, thinking) in [("<thinking>", true), ("</thinking>", false)] {
+            if text.starts_with(tag) {
+                return TagAt::Tag {
+                    thinking,
+                    len: tag.len(),
+                };
+            }
+            if tag.starts_with(text) {
+                return TagAt::Partial;
             }
         }
-
-        Ok(fragments)
+        TagAt::None
     }
 }
