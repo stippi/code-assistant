@@ -1738,24 +1738,46 @@ async fn test_ollama_stream_error_is_a_provider_error() {
 // A callback that stops the stream keeps the answer so far
 // ---------------------------------------------------------------------------
 
+/// The text a stopping callback saw before it stopped the stream, and every
+/// chunk it was handed after.
+type Stopped = (Arc<Mutex<String>>, Arc<Mutex<Vec<StreamingChunk>>>);
+
 /// A callback that ends the stream once the text has said "STOP", like a
-/// text tool dialect after a complete tool block, and the text it saw.
-fn stopping_callback() -> (StreamingCallback, Arc<Mutex<String>>) {
+/// text tool dialect after a complete tool block.
+fn stopping_callback() -> (StreamingCallback, Stopped) {
     let seen = Arc::new(Mutex::new(String::new()));
+    let after = Arc::new(Mutex::new(Vec::new()));
     let callback: StreamingCallback = Box::new({
-        let seen = seen.clone();
+        let (seen, after) = (seen.clone(), after.clone());
         move |chunk: &StreamingChunk| {
-            if let StreamingChunk::Text(text) = chunk {
-                let mut seen = seen.lock().unwrap();
-                if seen.contains("STOP") {
+            let mut seen = seen.lock().unwrap();
+            if seen.contains("STOP") {
+                after.lock().unwrap().push(chunk.clone());
+                if matches!(chunk, StreamingChunk::Text(_)) {
                     return Err(crate::StopStreaming::new("text after the tool block").into());
                 }
+            } else if let StreamingChunk::Text(text) = chunk {
                 seen.push_str(text);
             }
             Ok(())
         }
     });
-    (callback, seen)
+    (callback, (seen, after))
+}
+
+/// What a stopped client may still send: the refused chunk first, then
+/// only the end of the stream.
+fn assert_nothing_forwarded_after_the_stop(after: &[StreamingChunk], name: &str) {
+    assert!(
+        matches!(after.first(), Some(StreamingChunk::Text(text)) if text == " refused"),
+        "{name}: {after:?}"
+    );
+    let forwarded: Vec<_> = after
+        .iter()
+        .skip(1)
+        .filter(|chunk| !matches!(chunk, StreamingChunk::StreamingComplete))
+        .collect();
+    assert!(forwarded.is_empty(), "{name}: {after:?}");
 }
 
 /// The text blocks of `response`, joined.
@@ -1793,11 +1815,17 @@ async fn test_every_client_stops_where_the_callback_says() -> Result<()> {
         chat_chunk(json!({"content": " refused"}), None),
         chat_chunk(json!({"content": " never"}), None),
         chat_chunk(json!({}), Some("stop")),
+        json!({"object": "chat.completion.chunk", "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
     ];
     let vertex = vec![
         vertex_chunk("Hello STOP"),
         vertex_chunk(" refused"),
         vertex_chunk(" never"),
+        json!({"candidates": [{"content": {"role": "model", "parts": [{"text": ""}]},
+                "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5,
+                "totalTokenCount": 15}}),
     ];
     let responses = vec![
         json!({"type": "response.created", "response": {"id": "resp_1"}}),
@@ -1810,13 +1838,15 @@ async fn test_every_client_stops_where_the_callback_says() -> Result<()> {
             "item": {"type": "message", "id": "msg_1", "role": "assistant",
                 "content": [{"type": "output_text", "text": "Hello STOP refused never"}]}}),
         json!({"type": "response.completed",
-            "response": {"id": "resp_1", "status": "completed", "output": []}}),
+            "response": {"id": "resp_1", "status": "completed", "output": [],
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}}),
     ];
     let ollama = vec![
         json!({"message": {"role": "assistant", "content": "Hello STOP"}, "done": false}),
         json!({"message": {"role": "assistant", "content": " refused"}, "done": false}),
         json!({"message": {"role": "assistant", "content": " never"}, "done": false}),
-        json!({"message": {"role": "assistant", "content": ""}, "done": true}),
+        json!({"message": {"role": "assistant", "content": ""}, "done": true,
+            "prompt_eval_count": 10, "eval_count": 5}),
     ];
 
     let cases: Vec<(&str, Vec<serde_json::Value>, Client)> = vec![
@@ -1843,22 +1873,35 @@ async fn test_every_client_stops_where_the_callback_says() -> Result<()> {
     ];
     for (name, events, client) in cases {
         let (url, requests) = create_scripted_sse_server(vec![events.clone(), events]).await;
-        let (callback, seen) = stopping_callback();
+        let (callback, (seen, after)) = stopping_callback();
         let response = client(url)
             .send_message(hello_request(), Some(&callback))
             .await?;
         assert_eq!(response_text(&response), "Hello STOP refused", "{name}");
         assert_eq!(*seen.lock().unwrap(), "Hello STOP", "{name}");
+        assert_nothing_forwarded_after_the_stop(&after.lock().unwrap(), name);
         assert_eq!(requests.lock().unwrap().len(), 1, "{name}");
+        // The usage comes at the end of the stream.
+        assert_eq!(
+            (response.usage.input_tokens, response.usage.output_tokens),
+            (10, 5),
+            "{name}"
+        );
     }
 
     let (url, requests) = create_scripted_server(vec![ollama], |event| format!("{event}\n")).await;
-    let (callback, seen) = stopping_callback();
+    let (callback, (seen, after)) = stopping_callback();
     let response = crate::OllamaClient::new("llama-test".into(), url)
         .send_message(hello_request(), Some(&callback))
         .await?;
     assert_eq!(response_text(&response), "Hello STOP refused", "ollama");
     assert_eq!(*seen.lock().unwrap(), "Hello STOP", "ollama");
+    assert_nothing_forwarded_after_the_stop(&after.lock().unwrap(), "ollama");
+    assert_eq!(
+        (response.usage.input_tokens, response.usage.output_tokens),
+        (10, 5),
+        "ollama"
+    );
     assert_eq!(requests.lock().unwrap().len(), 1, "ollama");
     Ok(())
 }

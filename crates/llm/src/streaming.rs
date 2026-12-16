@@ -256,6 +256,49 @@ impl<'a> SseReader<'a> {
     }
 }
 
+/// The payloads of a stream, one at a time: SSE data or NDJSON lines.
+pub(crate) trait Payloads {
+    async fn next_payload(&mut self) -> Result<Option<String>>;
+}
+
+impl Payloads for SseReader<'_> {
+    async fn next_payload(&mut self) -> Result<Option<String>> {
+        self.next_data().await
+    }
+}
+
+impl Payloads for LineReader<'_> {
+    async fn next_payload(&mut self) -> Result<Option<String>> {
+        self.next_line().await
+    }
+}
+
+/// Read the rest of a stream the callback stopped (see [`StopStreaming`]),
+/// only for the usage that comes at its end: `take` looks at each payload
+/// and says when it has what it wants. Nothing reaches the callback and the
+/// content stays as it is. The chunk stream's start and idle bounds still
+/// apply; a failure ends the drain without failing the answer, which is
+/// complete already.
+pub(crate) async fn drain_for_usage(
+    payloads: &mut impl Payloads,
+    mut take: impl FnMut(&str) -> bool,
+) {
+    loop {
+        match payloads.next_payload().await {
+            Ok(Some(payload)) => {
+                if take(&payload) {
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(e) => {
+                warn!("Stopped reading a stopped stream for its usage: {e:#}");
+                return;
+            }
+        }
+    }
+}
+
 /// Recorded chunk stream for playback
 pub struct PlaybackChunkStream {
     chunks: Vec<RecordedChunk>,
@@ -398,6 +441,43 @@ mod tests {
         let (a, b) = "data: ü\n".as_bytes().split_at(7);
         let mut stream = chunks(&[a, b]);
         assert_eq!(payloads(&mut stream).await, ["ü"]);
+    }
+
+    /// A chunk stream that breaks after `chunks`.
+    struct Breaking(Chunks);
+
+    #[async_trait]
+    impl ChunkStream for Breaking {
+        async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+            match self.0.next_chunk().await? {
+                Some(chunk) => Ok(Some(chunk)),
+                None => Err(ApiError::NetworkError("connection reset".into()).into()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn draining_takes_what_arrives_and_ends_quietly_on_a_failure() {
+        let mut stream = Breaking(chunks(&[b"data: {\"usage\":1}\n"]));
+        let mut reader = SseReader::new(&mut stream);
+        let mut taken = Vec::new();
+        drain_for_usage(&mut reader, |payload| {
+            taken.push(payload.to_string());
+            false
+        })
+        .await;
+        assert_eq!(taken, [r#"{"usage":1}"#]);
+
+        // It stops as soon as `take` has what it wants.
+        let mut stream = chunks(&[b"data: 1\ndata: 2\ndata: 3\n"]);
+        let mut reader = SseReader::new(&mut stream);
+        let mut taken = Vec::new();
+        drain_for_usage(&mut reader, |payload| {
+            taken.push(payload.to_string());
+            payload == "2"
+        })
+        .await;
+        assert_eq!(taken, ["1", "2"]);
     }
 
     #[tokio::test]

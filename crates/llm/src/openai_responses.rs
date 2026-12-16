@@ -55,7 +55,9 @@ use crate::{
         output::{ResponsesResponse, convert_response},
         stream::{ResponseStream, StreamEvent},
     },
-    streaming::{ChunkStream, HttpChunkStream, PlaybackChunkStream, Recorded, SseReader},
+    streaming::{
+        ChunkStream, HttpChunkStream, PlaybackChunkStream, Recorded, SseReader, drain_for_usage,
+    },
     types::*,
     utils,
 };
@@ -470,6 +472,12 @@ impl OpenAIResponsesClient {
                 }
                 debug!("Stopping the stream early ({e:#})");
                 stream.stop();
+                // The usage comes with `response.completed`.
+                drain_for_usage(&mut reader, |data| {
+                    serde_json::from_str::<StreamEvent>(data)
+                        .is_ok_and(|event| stream.drain(&event))
+                })
+                .await;
                 break;
             }
         }

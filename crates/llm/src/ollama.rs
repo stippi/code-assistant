@@ -473,6 +473,18 @@ impl OllamaClient {
                 Ok(()) => {}
                 Err(e) if crate::is_stop_streaming(&e) => {
                     debug!("Stopping the stream early ({e:#})");
+                    // The counts come with the `done` line.
+                    crate::streaming::drain_for_usage(
+                        &mut lines,
+                        |line| match serde_json::from_str::<OllamaResponse>(line) {
+                            Ok(chunk) if chunk.done => {
+                                final_eval_counts = (chunk.prompt_eval_count, chunk.eval_count);
+                                true
+                            }
+                            _ => false,
+                        },
+                    )
+                    .await;
                     break;
                 }
                 Err(e) => return Err(e),

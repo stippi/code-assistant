@@ -257,6 +257,25 @@ impl<'a> ResponseStream<'a> {
         let _ = self.finish();
     }
 
+    /// Take an event that arrives after [`Self::stop`]: only the usage the
+    /// terminal event carries. True once the response has ended.
+    pub(crate) fn drain(&mut self, event: &StreamEvent) -> bool {
+        match event.event_type.as_str() {
+            "response.completed" | "response.incomplete" => {
+                if let Some(usage) = event
+                    .response
+                    .as_ref()
+                    .and_then(ResponsesUsage::in_response)
+                {
+                    self.usage = usage;
+                }
+                true
+            }
+            "response.failed" | "error" => true,
+            _ => false,
+        }
+    }
+
     /// The refusal to report instead of the streamed content, if any.
     pub(crate) fn refusal(&self) -> Option<ProviderRefusal> {
         refusal_error(

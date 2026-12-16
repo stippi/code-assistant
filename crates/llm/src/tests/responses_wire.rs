@@ -713,8 +713,9 @@ async fn both_clients_make_the_same_response_of_the_same_events() {
     assert_eq!(format!("{http_chunks:?}"), format!("{ws_chunks:?}"));
 }
 
-/// Stopped by the callback, the WebSocket client keeps the text so far and
-/// does not chain the next request to the unfinished response.
+/// Stopped by the callback, the WebSocket client keeps the text so far,
+/// reads on to the usage, and does not chain the next request to the
+/// response, part of which the history does not have.
 #[tokio::test]
 async fn ws_client_stops_where_the_callback_says() {
     let events = vec![
@@ -732,11 +733,16 @@ async fn ws_client_stops_where_the_callback_says() {
     ];
     let (url, frames) = ws_server(events).await;
     let mut client = OpenAIResponsesWsClient::new("sk-test".into(), MODEL.into(), url);
-    let (callback, seen) = super::stopping_callback();
+    let (callback, (seen, after)) = super::stopping_callback();
     let response = client
         .send_message(Message::new_user("Hi").into_request(), Some(&callback))
         .await
         .unwrap();
+    super::assert_nothing_forwarded_after_the_stop(&after.lock().unwrap(), "websocket");
+    assert_eq!(
+        (response.usage.input_tokens, response.usage.output_tokens),
+        (10, 5)
+    );
     assert_eq!(
         without_timestamps(&response.content),
         vec![

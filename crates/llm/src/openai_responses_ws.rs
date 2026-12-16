@@ -908,11 +908,10 @@ impl OpenAIResponsesWsClient {
                         }
                         _ => match stream.handle(event) {
                             Err(e) if crate::is_stop_streaming(&e) => {
-                                // The response goes on on the server; the
-                                // connection is retired before it serves the
-                                // next request (`progress.finished` stays false).
                                 debug!("Stopping the stream early ({e:#})");
                                 stream.stop();
+                                Self::drain_stopped_response(rx, bounds, &mut stream, progress)
+                                    .await;
                                 if let Some(cb) = streaming_callback {
                                     cb(&StreamingChunk::StreamingComplete)?;
                                 }
@@ -973,6 +972,54 @@ impl OpenAIResponsesWsClient {
         }
 
         Ok(stream.into_response())
+    }
+
+    /// Read the rest of a response the callback stopped, for the usage
+    /// `response.completed` carries; forwards nothing. Reaching the terminal
+    /// event leaves the socket clean for the next request
+    /// (`progress.finished`). The response id stays unknown, so the next
+    /// request is not chained to this response: the history keeps only the
+    /// part before the stop, and the server would show the model the rest.
+    /// A failure or silence ends the drain without failing the answer, which
+    /// is complete already; the connection is then retired.
+    async fn drain_stopped_response(
+        rx: &mut mpsc::UnboundedReceiver<ReaderFrame>,
+        bounds: StreamBounds,
+        stream: &mut ResponseStream<'_>,
+        progress: &mut ResponseProgress,
+    ) {
+        loop {
+            let frame = match tokio::time::timeout(bounds.idle, rx.recv()).await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    warn!("WebSocket reader ended while reading a stopped response");
+                    return;
+                }
+                Err(_) => {
+                    warn!(
+                        "No data for {}s while reading a stopped response",
+                        bounds.idle.as_secs()
+                    );
+                    return;
+                }
+            };
+            let ReaderFrame::Text(text) = frame else {
+                warn!("WebSocket closed while reading a stopped response");
+                return;
+            };
+            match serde_json::from_str::<StreamEvent>(&text) {
+                Ok(event) => {
+                    if stream.drain(&event) {
+                        progress.finished = event.event_type != "error";
+                        return;
+                    }
+                }
+                Err(e) => {
+                    warn!("Unreadable event in a stopped response: {e}");
+                    return;
+                }
+            }
+        }
     }
 }
 
