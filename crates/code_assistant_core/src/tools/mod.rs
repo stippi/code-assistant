@@ -67,10 +67,49 @@ pub fn default_registry_for(interactive: bool) -> Arc<ToolRegistry> {
     let config = ToolsConfig::load().unwrap_or_default();
     let mut registry = ToolRegistry::new();
     register_default_tools(&mut registry, &config);
-    if interactive {
-        register_interactive_tools(&mut registry);
-    }
+    register_frontend_tools(
+        &mut registry,
+        FrontendTools {
+            interactive,
+            ..FrontendTools::default()
+        },
+    );
     Arc::new(registry)
+}
+
+/// What the frontend running the agents can do, as far as the offered tools
+/// depend on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrontendTools {
+    /// Renders questions for a human at the screen (GPUI): the
+    /// [interactive tools](register_interactive_tools) are offered.
+    pub interactive: bool,
+    /// Turns start only on the client's prompt (ACP): `spawn_agent` is
+    /// offered without `background`, whose result would have to start a turn
+    /// (see [`withhold_background_sub_agents`]).
+    pub prompt_driven: bool,
+}
+
+/// Adjust the [default tools](register_default_tools) to `frontend`.
+pub fn register_frontend_tools(registry: &mut ToolRegistry, frontend: FrontendTools) {
+    if frontend.interactive {
+        register_interactive_tools(registry);
+    }
+    if frontend.prompt_driven {
+        withhold_background_sub_agents(registry);
+    }
+}
+
+/// Offer `spawn_agent` without its `background` parameter, in the same place
+/// and tool group.
+pub fn withhold_background_sub_agents(registry: &mut ToolRegistry) {
+    if registry.get("spawn_agent").is_some() {
+        registry.register(Box::new(impls::ForegroundSpawnAgentTool));
+        registry.add_capability(
+            "spawn_agent",
+            builtin_selection::group_capability("sub_agents"),
+        );
+    }
 }
 
 /// [`default_registry`] plus the tools of the configured MCP servers: the
@@ -85,7 +124,11 @@ pub async fn default_registry_with_mcp(
     pool: &dyn mcp_client::ConnectionProvider,
     interactive: bool,
 ) -> Arc<ToolRegistry> {
-    registry_with_mcp_statuses(local_mcp_dir, pool, interactive)
+    let frontend = FrontendTools {
+        interactive,
+        ..FrontendTools::default()
+    };
+    registry_with_mcp_statuses(local_mcp_dir, pool, frontend)
         .await
         .0
 }
@@ -94,14 +137,12 @@ pub async fn default_registry_with_mcp(
 pub async fn registry_with_mcp_statuses(
     local_mcp_dir: Option<&std::path::Path>,
     pool: &dyn mcp_client::ConnectionProvider,
-    interactive: bool,
+    frontend: FrontendTools,
 ) -> (Arc<ToolRegistry>, Vec<mcp::McpServerStatus>) {
     let config = ToolsConfig::load().unwrap_or_default();
     let mut registry = ToolRegistry::new();
     register_default_tools(&mut registry, &config);
-    if interactive {
-        register_interactive_tools(&mut registry);
-    }
+    register_frontend_tools(&mut registry, frontend);
     let statuses = mcp::register_configured_mcp_tools_in(&mut registry, local_mcp_dir, pool).await;
     (Arc::new(registry), statuses)
 }

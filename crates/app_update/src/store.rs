@@ -46,7 +46,7 @@ impl UpdateStore {
     pub fn write_install_record(&self, record: &InstallRecord) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         let path = self.root.join(INSTALL_RECORD);
-        std::fs::write(&path, serde_json::to_vec(record)?)
+        atomic_file::write(&path, &serde_json::to_vec(record)?)
             .with_context(|| format!("writing {}", path.display()))
     }
 

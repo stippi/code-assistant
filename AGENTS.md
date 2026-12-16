@@ -22,6 +22,7 @@ This is a Rust-based AI coding agent harness with multiple operational modes.
 ```
 Layer 0 (generic):    llm  command_executor  pty_session  fs_explorer  sandbox  web  git  github  terminal  terminal_output  audio
                       process_env       — the login environment every child process starts with
+                      atomic_file       — replaces config/state files in one step (symlinks kept, modes not widened)
                       terminal_view     — GPUI element that paints a `terminal` grid
                       app_update        — self-update manifest, download, swap
 Layer 1 (generic):    tools_core        — tool trait, registry, render, spec, permissions

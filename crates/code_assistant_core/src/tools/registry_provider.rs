@@ -37,6 +37,7 @@ use tokio::sync::Mutex;
 
 use crate::session::event_stream::EventStream;
 use crate::session::manager::{McpServerControl, RegistryRequest, ToolRegistryProvider};
+use crate::tools::FrontendTools;
 use crate::tools::config::ToolsConfig;
 use crate::tools::core::ToolRegistry;
 use crate::tools::mcp_auth::{LoginConsent, LoginRequests};
@@ -82,31 +83,45 @@ pub struct ConfigToolRegistry {
     login_requests: Option<Arc<LoginRequests>>,
     /// Where status changes are published, once wired.
     events: OnceLock<EventStream>,
-    /// Whether built registries include the
-    /// [interactive tools](crate::tools::register_interactive_tools).
-    interactive: bool,
+    /// What the frontend can do; decides the
+    /// [frontend-dependent tools](crate::tools::register_frontend_tools).
+    frontend: FrontendTools,
 }
 
 impl ConfigToolRegistry {
     pub fn new() -> Arc<Self> {
-        Self::build(false)
+        Self::build(FrontendTools::default())
     }
 
     /// Like [`new`](Self::new), but the registries also offer the
     /// [interactive tools](crate::tools::register_interactive_tools) — for
     /// frontends that render them (GPUI).
     pub fn new_interactive() -> Arc<Self> {
-        Self::build(true)
+        Self::build(FrontendTools {
+            interactive: true,
+            ..FrontendTools::default()
+        })
     }
 
-    fn build(interactive: bool) -> Arc<Self> {
+    /// Like [`new`](Self::new), for a frontend whose turns start only on
+    /// its client's prompt (ACP): `spawn_agent` without `background`.
+    pub fn new_prompt_driven() -> Arc<Self> {
+        Self::build(FrontendTools {
+            prompt_driven: true,
+            ..FrontendTools::default()
+        })
+    }
+
+    fn build(frontend: FrontendTools) -> Arc<Self> {
         // Only a frontend that renders the question can answer it.
-        let login_requests = interactive.then(|| Arc::new(LoginRequests::default()));
+        let login_requests = frontend
+            .interactive
+            .then(|| Arc::new(LoginRequests::default()));
         let consent = login_requests
             .clone()
             .map(|requests| requests as Arc<dyn LoginConsent>);
         Self::assemble(
-            interactive,
+            frontend,
             login_requests,
             Box::new(move |name, config| {
                 crate::tools::mcp_auth::reauthorize_in_background(name, config, consent.clone())
@@ -116,11 +131,15 @@ impl ConfigToolRegistry {
 
     #[cfg(test)]
     fn with_login_renewal(interactive: bool, renew_login: RenewLogin) -> Arc<Self> {
-        Self::assemble(interactive, None, renew_login)
+        let frontend = FrontendTools {
+            interactive,
+            ..FrontendTools::default()
+        };
+        Self::assemble(frontend, None, renew_login)
     }
 
     fn assemble(
-        interactive: bool,
+        frontend: FrontendTools,
         login_requests: Option<Arc<LoginRequests>>,
         renew_login: RenewLogin,
     ) -> Arc<Self> {
@@ -132,7 +151,7 @@ impl ConfigToolRegistry {
             renew_login,
             login_requests,
             events: OnceLock::new(),
-            interactive,
+            frontend,
         })
     }
 
@@ -216,12 +235,9 @@ impl ConfigToolRegistry {
                 .map(|dir| dir.display().to_string())
                 .unwrap_or_else(|| "the global configuration".to_string())
         );
-        let (registry, statuses) = crate::tools::registry_with_mcp_statuses(
-            local_mcp_dir.as_deref(),
-            self,
-            self.interactive,
-        )
-        .await;
+        let (registry, statuses) =
+            crate::tools::registry_with_mcp_statuses(local_mcp_dir.as_deref(), self, self.frontend)
+                .await;
         self.record(&statuses);
         cached.insert(
             local_mcp_dir,
