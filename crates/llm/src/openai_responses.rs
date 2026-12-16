@@ -1760,25 +1760,19 @@ fn convert_structured_message(
             ContentBlock::Image {
                 media_type, data, ..
             } => {
-                let image_url = format!("data:{media_type};base64,{data}");
-                pending.push(ResponseContentItem::input_image(image_url), None, result);
-            }
-            ContentBlock::Thinking { thinking, .. } => {
-                if is_assistant {
-                    pending.push(
-                        ResponseContentItem::OutputText {
-                            text: thinking.clone(),
-                        },
-                        fallback_phase,
-                        result,
-                    );
-                } else {
-                    pending.push(
-                        ResponseContentItem::input_text(thinking.clone()),
-                        None,
-                        result,
-                    );
+                // `input_image` is user content; assistant images (none of
+                // the Responses providers produce any) are not round-tripped.
+                if !is_assistant {
+                    let image_url = format!("data:{media_type};base64,{data}");
+                    pending.push(ResponseContentItem::input_image(image_url), None, result);
                 }
+            }
+            ContentBlock::Thinking { .. } => {
+                // Visible reasoning has no input form: replayed as text, the
+                // model would take it for something it said. What carries
+                // reasoning into the next turn is the encrypted content of
+                // `RedactedThinking`.
+                pending.flush(result);
             }
             ContentBlock::ToolResult {
                 tool_use_id,
@@ -1795,6 +1789,12 @@ fn convert_structured_message(
                 id, summary, data, ..
             } => {
                 pending.flush(result);
+                // Without encrypted content the item cannot be resent: the
+                // API would look it up by its id, which it does not keep
+                // (`store: false`).
+                if data.is_empty() {
+                    continue;
+                }
                 // Convert structured summary items back to API format for input
                 let summary_json: Vec<serde_json::Value> = summary
                     .iter()

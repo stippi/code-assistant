@@ -24,7 +24,13 @@ use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
 /// Whether serde_json keeps the insertion order of object keys.
 fn preserves_key_order() -> bool {
     let object = json!({"b": 0, "a": 0});
-    object.as_object().unwrap().keys().next().map(String::as_str) == Some("b")
+    object
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .map(String::as_str)
+        == Some("b")
 }
 
 /// Compare a request body with the expected one: byte for byte when key order
@@ -273,10 +279,10 @@ async fn ws_client_sends_the_ordinary_history_unchanged() {
     assert_body(&ws_body(ordinary_request()).await, &expected);
 }
 
-/// Blocks a Responses session rarely holds, whose rendering differs between
-/// the clients: visible reasoning (from a reasoning item without encrypted
-/// content, or from another provider after a model switch), reasoning
-/// without encrypted content, and an image in an assistant message.
+/// Blocks a Responses session rarely holds: visible reasoning (from a
+/// reasoning item without encrypted content, or from another provider after
+/// the session's model vanished), reasoning without encrypted content, and
+/// an image in an assistant message.
 pub(super) fn unusual_request() -> LLMRequest {
     LLMRequest {
         session_id: "session-1".into(),
@@ -295,47 +301,42 @@ pub(super) fn unusual_request() -> LLMRequest {
     }
 }
 
+/// Visible reasoning is not replayed as text the model said, reasoning
+/// without encrypted content cannot be resent (with `store: false` the API
+/// cannot look it up by its id), and an assistant message takes no
+/// `input_image`. Each still separates the text around it.
+const UNUSUAL_INPUT: &str = concat!(
+    r#""input":["#,
+    r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"Hi"}]},"#,
+    r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Before"}],"phase":"final_answer"},"#,
+    r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"After"}],"phase":"final_answer"},"#,
+    r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"Go on"}]}"#,
+    r#"],"#,
+);
+
 const UNUSUAL_TAIL: &str = concat!(
     r#""parallel_tool_calls":false,"store":false,"stream":true,"#,
     r#""prompt_cache_key":"PROMPT_CACHE_KEY","#,
     r#""reasoning":{"effort":"medium","summary":"auto"},"include":["reasoning.encrypted_content"]}"#,
 );
 
-fn expected_unusual_body(opening: &str, input: &str) -> String {
+fn expected_unusual_body(opening: &str) -> String {
     let key = crate::prompt_caching::prompt_cache_key("session-1");
     format!(
-        "{opening}{input}{}",
+        "{opening}{UNUSUAL_INPUT}{}",
         UNUSUAL_TAIL.replace("PROMPT_CACHE_KEY", &key)
     )
 }
 
 #[tokio::test]
-async fn http_client_renders_unusual_blocks() {
-    let input = concat!(
-        r#""input":["#,
-        r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"Hi"}]},"#,
-        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Raw reasoning"},{"type":"output_text","text":"Before"}],"phase":"final_answer"},"#,
-        r#"{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Summary only"}],"encrypted_content":""},"#,
-        r#"{"type":"message","role":"assistant","content":[{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]},"#,
-        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"After"}],"phase":"final_answer"},"#,
-        r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"Go on"}]}"#,
-        r#"],"#,
-    );
-    let expected = expected_unusual_body(r#"{"model":"gpt-5.6","#, input);
+async fn http_client_leaves_out_what_cannot_be_resent() {
+    let expected = expected_unusual_body(r#"{"model":"gpt-5.6","#);
     assert_body(&http_body(unusual_request()).await, &expected);
 }
 
 #[tokio::test]
-async fn ws_client_renders_unusual_blocks() {
-    let input = concat!(
-        r#""input":["#,
-        r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"Hi"}]},"#,
-        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Before"}],"phase":"final_answer"},"#,
-        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"After"}],"phase":"final_answer"},"#,
-        r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"Go on"}]}"#,
-        r#"],"#,
-    );
-    let expected = expected_unusual_body(r#"{"type":"response.create","model":"gpt-5.6","#, input);
+async fn ws_client_leaves_out_what_cannot_be_resent() {
+    let expected = expected_unusual_body(r#"{"type":"response.create","model":"gpt-5.6","#);
     assert_body(&ws_body(unusual_request()).await, &expected);
 }
 
