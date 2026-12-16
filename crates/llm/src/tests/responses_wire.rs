@@ -713,9 +713,9 @@ async fn both_clients_make_the_same_response_of_the_same_events() {
     assert_eq!(format!("{http_chunks:?}"), format!("{ws_chunks:?}"));
 }
 
-/// Stopped by the callback, the WebSocket client keeps the text so far,
-/// reads on to the usage, and does not chain the next request to the
-/// response, part of which the history does not have.
+/// Stopped by the callback while the model is still writing, the WebSocket
+/// client keeps the text so far, closes the connection, and does not chain
+/// the next request to the unfinished response.
 #[tokio::test]
 async fn ws_client_stops_where_the_callback_says() {
     let events = vec![
@@ -726,23 +726,17 @@ async fn ws_client_stops_where_the_callback_says() {
         json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hello STOP"}),
         json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": " refused"}),
         json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": " never"}),
-        json!({"type": "response.output_item.done",
-            "item": {"type": "message", "id": "msg_1", "role": "assistant",
-                "content": [{"type": "output_text", "text": "Hello STOP refused never"}]}}),
-        completed(),
     ];
     let (url, frames) = ws_server(events).await;
     let mut client = OpenAIResponsesWsClient::new("sk-test".into(), MODEL.into(), url);
-    let (callback, (seen, after)) = super::stopping_callback();
-    let response = client
-        .send_message(Message::new_user("Hi").into_request(), Some(&callback))
-        .await
-        .unwrap();
-    super::assert_nothing_forwarded_after_the_stop(&after.lock().unwrap(), "websocket");
-    assert_eq!(
-        (response.usage.input_tokens, response.usage.output_tokens),
-        (10, 5)
-    );
+    let (callback, seen) = super::stopping_callback();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.send_message(Message::new_user("Hi").into_request(), Some(&callback)),
+    )
+    .await
+    .expect("reads on after the stop")
+    .unwrap();
     assert_eq!(
         without_timestamps(&response.content),
         vec![
@@ -751,7 +745,9 @@ async fn ws_client_stops_where_the_callback_says() {
     );
     assert_eq!(*seen.lock().unwrap(), "Hello STOP");
 
-    let (callback, _) = collecting_callback();
+    assert!(!client.is_connected());
+
+    let (callback, _) = super::stopping_callback();
     client
         .send_message(Message::new_user("Go on").into_request(), Some(&callback))
         .await

@@ -59,6 +59,17 @@ impl Usage {
         }
     }
 
+    /// The tokens of this request that occupy the context window: input and
+    /// cache writes are part of the prompt, cache reads were replayed into
+    /// it, and the output joins it on the next request. Zero when the
+    /// provider reported no usage, e.g. for a stream that was cut short.
+    pub fn context_tokens(&self) -> u32 {
+        self.input_tokens
+            .saturating_add(self.cache_creation_input_tokens)
+            .saturating_add(self.cache_read_input_tokens)
+            .saturating_add(self.output_tokens)
+    }
+
     /// Usage from a provider whose input count includes the tokens read from
     /// and written to the prompt cache (OpenAI, Gemini). `input_tokens`
     /// counts only uncached input, so every token is counted once.

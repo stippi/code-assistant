@@ -1442,8 +1442,9 @@ fn calculate_session_usage(session: &ChatSession) -> (llm::Usage, llm::Usage, Op
             total_usage.cache_creation_input_tokens += usage.cache_creation_input_tokens;
             total_usage.cache_read_input_tokens += usage.cache_read_input_tokens;
 
-            // For assistant messages, update last usage (most recent wins)
-            if matches!(message.role, llm::MessageRole::Assistant) {
+            // The most recent assistant message that reports usage wins; an
+            // answer whose stream was cut short has none.
+            if matches!(message.role, llm::MessageRole::Assistant) && usage.context_tokens() > 0 {
                 last_usage = usage.clone();
             }
         }

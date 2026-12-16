@@ -1506,15 +1506,6 @@ impl VertexClient {
                         state.content_blocks.len()
                     );
                     finish_last_block(&mut state.content_blocks);
-                    // The final counts come with the last chunk.
-                    crate::streaming::drain_for_usage(&mut reader, |data| {
-                        let chunk = serde_json::from_str::<VertexResponse>(data).ok();
-                        if let Some(usage) = chunk.and_then(|chunk| chunk.usage_metadata) {
-                            state.last_usage = Some(usage);
-                        }
-                        false
-                    })
-                    .await;
                     break;
                 }
                 Err(e) => return Err(e),

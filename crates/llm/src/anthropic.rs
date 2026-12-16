@@ -2,9 +2,7 @@ use crate::{
     ApiError, ApiErrorContext, CallbackRef, LLMProvider, RateLimitHandler, StreamingCallback,
     StreamingChunk,
     recording::{APIRecorder, PlaybackState},
-    streaming::{
-        ChunkStream, HttpChunkStream, PlaybackChunkStream, Recorded, SseReader, drain_for_usage,
-    },
+    streaming::{ChunkStream, HttpChunkStream, PlaybackChunkStream, Recorded, SseReader},
     types::*,
     utils,
 };
@@ -510,21 +508,6 @@ impl StopInfo {
 struct MessageState {
     usage: AnthropicUsage,
     stop: StopInfo,
-}
-
-impl AnthropicUsage {
-    /// Take the counts of a `message_delta` event; they never decrease.
-    fn add_delta(&mut self, delta: &AnthropicUsage) {
-        let usage = self;
-        usage.input_tokens = usage.input_tokens.max(delta.input_tokens);
-        usage.output_tokens = delta.output_tokens;
-        usage.cache_creation_input_tokens = usage
-            .cache_creation_input_tokens
-            .max(delta.cache_creation_input_tokens);
-        usage.cache_read_input_tokens = usage
-            .cache_read_input_tokens
-            .max(delta.cache_read_input_tokens);
-    }
 }
 
 /// Parse the content blocks of a (non-streaming) response. Results of tools
@@ -1094,7 +1077,15 @@ impl AnthropicClient {
                         if delta.stop_reason.is_some() {
                             *stop = delta.clone();
                         }
-                        usage.add_delta(delta_usage);
+                        // Use max() to ensure counts never decrease during streaming
+                        usage.input_tokens = usage.input_tokens.max(delta_usage.input_tokens);
+                        usage.output_tokens = delta_usage.output_tokens;
+                        usage.cache_creation_input_tokens = usage
+                            .cache_creation_input_tokens
+                            .max(delta_usage.cache_creation_input_tokens);
+                        usage.cache_read_input_tokens = usage
+                            .cache_read_input_tokens
+                            .max(delta_usage.cache_read_input_tokens);
                         return Ok(());
                     }
                     _ => return Ok(()), // Early return for events without index
@@ -1339,19 +1330,7 @@ impl AnthropicClient {
                         }
                     }
 
-                    // The final output count comes with `message_delta`.
-                    drain_for_usage(&mut reader, |data| {
-                        match serde_json::from_str::<StreamEvent>(data) {
-                            Ok(StreamEvent::MessageDelta { usage, .. }) => {
-                                message.usage.add_delta(&usage);
-                                false
-                            }
-                            Ok(StreamEvent::MessageStop) => true,
-                            _ => false,
-                        }
-                    })
-                    .await;
-                    break;
+                    break; // Exit chunk processing loop early
                 }
                 Err(e) => return Err(e), // Propagate other errors
             }
