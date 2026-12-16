@@ -120,7 +120,8 @@ pub(crate) async fn tabs_create(
     input: &TabsCreateInput,
 ) -> BrowserOutput {
     let profile = input.target.profile();
-    let was_open = manager.get_by_label(profile).is_some();
+    // Asked of the live browser: a dead one is replaced by a fresh one.
+    let was_open = super::live_session(manager, profile).await.is_some();
     let session = match get_or_open(manager, profile).await {
         Ok(s) => s,
         Err(e) => return BrowserOutput::failure(profile, format!("Failed to open browser: {e}")),
@@ -402,6 +403,46 @@ mod tests {
         let manager = fixture.browser_sessions().unwrap();
         let fresh = manager.get_by_label("default").unwrap();
         assert_ne!(fresh.instance(), dead.instance());
+        manager.close_all().await;
+        Ok(())
+    }
+
+    /// Opening a tab right after the browser died opens the new browser's
+    /// first tab, not a second one next to it.
+    #[tokio::test]
+    async fn a_tab_opened_on_a_dead_browser_is_the_new_browsers_first() -> Result<()> {
+        let mut fixture = ToolTestFixture::new().with_browser_sessions();
+        let mut context = fixture.context();
+        let mut create = TabsCreateInput {
+            foreground: false,
+            target: Target::default(),
+        };
+        BrowserTabsCreateTool
+            .execute(&mut context, &mut create)
+            .await?;
+        let dead = fixture
+            .browser_sessions()
+            .unwrap()
+            .get_by_label("default")
+            .unwrap();
+        dead.close().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while dead.is_responsive() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+
+        let mut context = fixture.context();
+        let opened = render(
+            BrowserTabsCreateTool
+                .execute(&mut context, &mut create)
+                .await?,
+        );
+        assert!(opened.ends_with("Opened tab t1 (active)"), "{opened}");
+        let manager = fixture.browser_sessions().unwrap();
+        let fresh = manager.get_by_label("default").unwrap();
+        assert_eq!(fresh.tabs().await.len(), 1);
         manager.close_all().await;
         Ok(())
     }
