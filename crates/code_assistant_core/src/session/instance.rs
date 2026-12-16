@@ -289,10 +289,6 @@ pub struct SessionInstance {
     /// Current activity state of this session (shared with the publisher)
     pub activity: SessionActivity,
 
-    /// Set when a user requests the running agent to stop; checked by the
-    /// agent at streaming checkpoints. Cleared when a new agent starts.
-    pub stop_requested: Arc<std::sync::atomic::AtomicBool>,
-
     /// Whether the user named the session. Shared with running agents, so a
     /// rename while one works withdraws its `name_session` tool at once.
     /// Only ever turns on.
@@ -421,7 +417,6 @@ impl SessionInstance {
             tool_status_buffer: Arc::new(Mutex::new(HashMap::new())),
             in_flight_node_id: Arc::new(Mutex::new(None)),
             activity: SessionActivity::default(),
-            stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_message: Arc::new(Mutex::new(None)),
             pending_notifications: Arc::new(Mutex::new(None)),
             sandbox_context,
@@ -452,16 +447,14 @@ impl SessionInstance {
         self.sub_agent_cancellation_registry.cancel(tool_id)
     }
 
-    /// Ask the running agent to stop at its next streaming checkpoint.
-    /// Pending permission requests resolve as denied and an open target
-    /// question is dropped, so the agent does not stay blocked waiting for
-    /// an answer. Running foreground commands are interrupted; any other
-    /// tool still running after a grace period is abandoned by the run.
+    /// Stop the running agent: cancel the run's token, which the loop
+    /// checks at its checkpoints and wakes on while it waits, and which
+    /// running tools see in their context; a tool still running after a
+    /// grace period is abandoned by the run. Pending permission requests
+    /// resolve as denied and an open target question is dropped, so the
+    /// agent does not stay blocked waiting for an answer.
     pub fn request_stop(&self) {
         self.cancellation.cancel();
-        self.terminal_interrupts.request_all();
-        self.stop_requested
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.pending_permission_requests.deny_all();
         self.pending_new_context_target.cancel();
         self.pending_questions.cancel_all();
@@ -473,7 +466,6 @@ impl SessionInstance {
     pub fn begin_agent_run(&mut self) {
         self.cancellation = tools_core::RunCancellation::default();
         self.activity = SessionActivity::default();
-        self.stop_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Ok(mut buf) = self.tool_status_buffer.lock() {
             buf.clear();
         }
@@ -653,7 +645,6 @@ impl SessionInstance {
             in_flight_node_id: self.in_flight_node_id.clone(),
             tool_status_buffer: self.tool_status_buffer.clone(),
             activity: self.activity.clone(),
-            stop_requested: self.stop_requested.clone(),
             session_id: self.session.id.clone(),
             turn_recorder,
             pending_questions: self.pending_questions.clone(),
@@ -1177,7 +1168,6 @@ struct SessionEventPublisher {
     /// snapshots (persisted results take precedence when merging).
     tool_status_buffer: Arc<Mutex<ToolStatusBuffer>>,
     activity: SessionActivity,
-    stop_requested: Arc<std::sync::atomic::AtomicBool>,
     session_id: String,
     /// Synchronous tee for a controller-started turn (see
     /// [`crate::session::turn`]); `None` for ordinary user turns.
@@ -1393,10 +1383,12 @@ impl UserInterface for SessionEventPublisher {
         );
     }
 
+    /// The run's token stops the agent (and its foreground sub-agents,
+    /// whose tokens are its children). The publisher is no stop signal of
+    /// its own: background sub-agents report through it after the run that
+    /// started them was stopped, and must keep running.
     fn should_streaming_continue(&self) -> bool {
-        !self
-            .stop_requested
-            .load(std::sync::atomic::Ordering::Relaxed)
+        true
     }
 
     fn notify_rate_limit(&self, seconds_remaining: u64) {
@@ -1632,7 +1624,6 @@ mod tests {
             in_flight_node_id: Arc::new(Mutex::new(None)),
             tool_status_buffer: Arc::new(Mutex::new(HashMap::new())),
             activity,
-            stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_id: session_id.to_string(),
             turn_recorder: None,
             pending_questions: Arc::default(),

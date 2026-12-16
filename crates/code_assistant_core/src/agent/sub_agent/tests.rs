@@ -158,6 +158,7 @@ async fn sub_agent_tool_retains_structured_failure_output() {
         permission_handler: None,
         permissions: None,
         extensions: Some(&mut services),
+        cancellation: None,
     };
     let mut input = SpawnAgentInput {
         instructions: "inspect".into(),
@@ -767,6 +768,102 @@ async fn sub_agent_works_in_its_worktree_not_the_parents_tree() {
         "{} is not in the worktrees folder",
         project.display()
     );
+}
+
+/// Parks in the provider until released, then streams its answer.
+#[derive(Clone, Default)]
+struct GatedProvider {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl llm::LLMProvider for GatedProvider {
+    async fn send_message(
+        &mut self,
+        _request: llm::LLMRequest,
+        streaming_callback: Option<&llm::StreamingCallback>,
+    ) -> Result<llm::LLMResponse> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        if let Some(callback) = streaming_callback {
+            callback(&llm::StreamingChunk::Text("done".into()))?;
+            callback(&llm::StreamingChunk::StreamingComplete)?;
+        }
+        Ok(crate::mocks::create_test_response_text("done"))
+    }
+}
+
+/// A session instance whose publisher the sub-agents talk to, as in the app.
+fn session_instance() -> crate::session::instance::SessionInstance {
+    crate::session::instance::SessionInstance::new(
+        crate::persistence::ChatSession::new_empty(
+            "session".into(),
+            String::new(),
+            SessionConfig::default(),
+            Some(SessionModelConfig::new("test".into())),
+        ),
+        crate::tools::test_registry(),
+    )
+}
+
+#[tokio::test]
+async fn background_sub_agent_keeps_streaming_after_the_parent_is_stopped() {
+    let provider = GatedProvider::default();
+    let (entered, release) = (provider.entered.clone(), provider.release.clone());
+    let factory: LlmClientFactory = Arc::new(move |_| Ok(Box::new(provider.clone())));
+    let mut bg = background_runner(factory);
+    let instance = session_instance();
+    let publisher =
+        instance.create_publisher(crate::session::event_stream::EventStream::new(), None);
+    let runner = Arc::get_mut(&mut bg.runner).unwrap();
+    runner.background.as_mut().unwrap().ui = publisher;
+    bg.runner
+        .start_background("tool-1", "inspect".into(), SubAgentOptions::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+
+    // The user stops the turn that started it; the agent streams on.
+    instance.request_stop();
+    release.notify_one();
+
+    let (_, finished) = bg.sink.next().await;
+    assert_eq!(
+        finished.outcome,
+        FinishedOutcome::Completed {
+            answer: "done".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn foreground_sub_agent_stops_with_the_parent_run() {
+    let provider = GatedProvider::default();
+    let (entered, release) = (provider.entered.clone(), provider.release.clone());
+    let factory: LlmClientFactory = Arc::new(move |_| Ok(Box::new(provider.clone())));
+    let (runner, _) = runner(factory);
+    let instance = session_instance();
+    let runner = Arc::new(
+        Arc::unwrap_or_clone(runner).with_parent_cancellation(instance.cancellation.clone()),
+    );
+    let task = parked_child(&runner, &entered).await;
+
+    instance.request_stop();
+    release.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("the foreground sub-agent kept running")
+        .unwrap();
+    let failure = result.expect_err("a stopped sub-agent has no answer");
+    let output = failure
+        .downcast_ref::<SubAgentFailure>()
+        .and_then(|failure| SubAgentOutput::from_json(&failure.ui_output))
+        .expect("structured output");
+    assert_eq!(output.activity, Some(SubAgentActivity::Cancelled));
 }
 
 /// A sub-agent whose final answer was cut off at the output limit tells its

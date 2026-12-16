@@ -3142,8 +3142,8 @@ mod tests {
             .await
             .get_session(&id)
             .unwrap()
-            .stop_requested
-            .load(std::sync::atomic::Ordering::Relaxed);
+            .cancellation
+            .is_cancelled();
         service.terminate_agent(id).await.unwrap();
         assert!(!stopped, "an old turn handle cancelled its successor");
     }

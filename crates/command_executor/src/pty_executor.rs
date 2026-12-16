@@ -42,9 +42,9 @@ const BACKEND_TERMINAL_ID: &str = "backend-pty";
 /// - `on_terminal_attached` fires right after the spawn, **before any
 ///   output** — so a UI can show a live terminal card (with its stop
 ///   button) even for commands that stay silent, like `sleep`.
-/// - `should_continue` is polled between output windows; returning `false`
-///   interrupts the process (Ctrl-C to the process group) and returns what
-///   was collected so far.
+/// - `should_continue` is polled between output windows, and at once when
+///   `stop_signal` resolves; returning `false` interrupts the process
+///   (Ctrl-C to the process group) and returns what was collected so far.
 /// - `on_terminal_exit` fires exactly once on every path (normal exit,
 ///   cancellation, timeout), so a UI card never keeps spinning.
 pub(crate) async fn run_pty_streaming(
@@ -116,12 +116,22 @@ pub(crate) async fn run_pty_streaming(
         let now = tokio::time::Instant::now();
         let window = (deadline - now).min(STREAM_WINDOW);
 
+        // A stop signal ends the window early; the check at the top of the
+        // loop then interrupts the process.
+        let stop = match callback {
+            Some(callback) => callback.stop_signal(),
+            None => Box::pin(std::future::pending()),
+        };
         let collected = session
-            .collect_output_with(window, |bytes| {
-                if let Some(callback) = callback {
-                    let _ = callback.on_terminal_output_chunk(bytes);
-                }
-            })
+            .collect_output_with_until(
+                window,
+                |bytes| {
+                    if let Some(callback) = callback {
+                        let _ = callback.on_terminal_output_chunk(bytes);
+                    }
+                },
+                stop,
+            )
             .await;
 
         if !collected.output.is_empty() {

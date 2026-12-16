@@ -128,6 +128,22 @@ round-trip, a recurring source of stalls, is gone):
   command whose PTY lives in the executor — sets a per-tool cancel flag
   (`TerminalInterrupts`, on the session instance) that the executor polls
   via `StreamingCallback::should_continue` and then interrupts.
-- Stopping the agent interrupts every running blocking command of the
-  session the same way (`TerminalInterrupts::request_all`), so the model
-  sees the output so far. Background commands keep running.
+- The user's **Stop** of the whole run reaches a blocking command the same
+  way: `should_continue` also turns false once the run's token
+  (`ToolContext::cancellation`) is cancelled, and the streamer's
+  `StreamingCallback::stop_signal` wakes the executor mid-window, so it
+  interrupts the process at once (then drains output for up to 0.5 s) and
+  returns what it printed. The card's flag is still polled between the
+  2-second output windows. The result is marked `stopped` and tells the model the user
+  stopped the command. Only executors that poll `should_continue` can be
+  interrupted this way: the backend PTY executor and the sandboxed one on
+  macOS. `DefaultCommandExecutor` and the ACP terminal executor do not react,
+  so the agent loop abandons such a call 3 seconds after the stop
+  (`STOP_GRACE`).
+- A `write_stdin` wait (up to 5 minutes for a poll) ends at the run's
+  Stop with the output that arrived so far
+  (`PtySession::collect_output_until`); the result says the user stopped
+  the wait. The session itself keeps running — it is a background process
+  by design, and only the terminal card's stop button (or a Ctrl-C sent by
+  the agent) interrupts it. Session mode's initial 5-second wait in
+  `execute_command` does not watch the Stop.

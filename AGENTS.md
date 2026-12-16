@@ -336,8 +336,12 @@ Consequences:
 - Multiple agents run concurrently, one per session; `SessionEventPublisher`
   (`session/instance.rs`) implements the agent's `UserInterface` and records
   the in-flight state that snapshots include
-- Cancellation is a core-side per-session flag (`request_stop`), checked by
-  the agent at streaming checkpoints
+- Cancellation is a per-run token (`tools_core::RunCancellation`) that
+  `request_stop` cancels: the agent loop checks it at its checkpoints and
+  wakes on it while it waits, and running tools see it in
+  `ToolContext::cancellation`, so long waits (blocking commands,
+  `write_stdin`, MCP calls) end with what they have; background sub-agents
+  hang off the session's own token and keep running
 - ACP's session/prompt commands intentionally bypass `SessionService` and
   use `SessionManager` directly (protocol-adapter needs don't map onto it)
 - The filesystem `SessionWatcher` still pushes `UiEvent`s directly into
