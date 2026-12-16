@@ -591,3 +591,37 @@ async fn unparsable_function_arguments_stay_as_sent() {
     let (ws, _) = ws_response(events(vec![call]), true).await.unwrap();
     assert_eq!(without_timestamps(&ws.content), expected);
 }
+
+/// A summary streamed for a reasoning item whose final form never arrives
+/// is kept once, also without a callback, and its end is announced once.
+#[tokio::test]
+async fn a_streamed_summary_is_kept_and_completed_once() {
+    let events = events(vec![
+        vec![
+            json!({"type": "response.output_item.added",
+                "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+            json!({"type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_1", "summary_index": 0, "delta": "Sum"}),
+        ],
+        text_message("msg_1", "Hi"),
+    ]);
+    let expected = vec![
+        ContentBlock::new_text("Hi"),
+        ContentBlock::new_redacted_thinking("rs_1", vec!["Sum"], ""),
+    ];
+    let completions = |chunks: &[StreamingChunk]| {
+        chunks
+            .iter()
+            .filter(|c| matches!(c, StreamingChunk::ReasoningComplete))
+            .count()
+    };
+
+    let (http, chunks) = http_response(events.clone()).await.unwrap();
+    assert_eq!(without_timestamps(&http.content), expected);
+    assert_eq!(completions(&chunks), 1);
+    let (ws, chunks) = ws_response(events.clone(), true).await.unwrap();
+    assert_eq!(without_timestamps(&ws.content), expected);
+    assert_eq!(completions(&chunks), 1);
+    let (ws, _) = ws_response(events, false).await.unwrap();
+    assert_eq!(without_timestamps(&ws.content), expected);
+}

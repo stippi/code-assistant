@@ -67,6 +67,8 @@ struct ReasoningState {
     completed_items: Vec<ReasoningSummaryItem>,
     reasoning_block_id: Option<String>, // Track the actual reasoning item ID from OpenAI
     received_completed_reasoning: bool, // Track if we got a completed reasoning item from API
+    /// The streamed reasoning was closed (announced and kept).
+    finished: bool,
 }
 
 /// Trait for providing authentication headers
@@ -1562,6 +1564,24 @@ impl<'a> StreamProcessor<'a> {
     }
 
     fn on_response_completed(&mut self, response: Option<&serde_json::Value>) -> Result<()> {
+        if let Some(response_data) = response
+            && let Ok(usage_data) = serde_json::from_value::<ResponsesUsage>(
+                response_data
+                    .get("usage")
+                    .unwrap_or(&serde_json::Value::Null)
+                    .clone(),
+            )
+        {
+            *self.usage = usage_data.to_usage();
+        }
+
+        // Runs at `response.completed` and again when the stream ends, which
+        // may also end without that event; the reasoning is closed once.
+        if self.reasoning_state.finished {
+            return Ok(());
+        }
+        self.reasoning_state.finished = true;
+
         // Finalize any remaining reasoning item
         if self.reasoning_state.current_part.is_some() {
             self.reasoning_state
@@ -1577,17 +1597,6 @@ impl<'a> StreamProcessor<'a> {
         // Emit reasoning complete if we had any reasoning items
         if !self.reasoning_state.completed_items.is_empty() {
             (self.callback)(&StreamingChunk::ReasoningComplete)?;
-        }
-
-        if let Some(response_data) = response
-            && let Ok(usage_data) = serde_json::from_value::<ResponsesUsage>(
-                response_data
-                    .get("usage")
-                    .unwrap_or(&serde_json::Value::Null)
-                    .clone(),
-            )
-        {
-            *self.usage = usage_data.to_usage();
         }
 
         // Create a RedactedThinking block from collected reasoning items if any

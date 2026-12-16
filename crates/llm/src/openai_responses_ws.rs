@@ -1335,22 +1335,22 @@ impl OpenAIResponsesWsClient {
                                 let item_id =
                                     event.item_id.unwrap_or_else(|| "default".to_string());
                                 let part = (item_id, event.summary_index);
-                                if let Some(cb) = streaming_callback {
-                                    if reasoning_state.current_part.as_ref() != Some(&part) {
-                                        if reasoning_state.current_part.is_some() {
-                                            reasoning_state.completed_items.push(
-                                                ReasoningSummaryItem::SummaryText {
-                                                    text: reasoning_state
-                                                        .current_item_content
-                                                        .clone(),
-                                                },
-                                            );
-                                        }
-                                        reasoning_state.current_part = Some(part);
-                                        reasoning_state.current_item_content.clear();
+                                if reasoning_state.current_part.as_ref() != Some(&part) {
+                                    if reasoning_state.current_part.is_some() {
+                                        reasoning_state.completed_items.push(
+                                            ReasoningSummaryItem::SummaryText {
+                                                text: reasoning_state.current_item_content.clone(),
+                                            },
+                                        );
+                                    }
+                                    reasoning_state.current_part = Some(part);
+                                    reasoning_state.current_item_content.clear();
+                                    if let Some(cb) = streaming_callback {
                                         cb(&StreamingChunk::ReasoningSummaryStart)?;
                                     }
-                                    reasoning_state.current_item_content.push_str(&delta);
+                                }
+                                reasoning_state.current_item_content.push_str(&delta);
+                                if let Some(cb) = streaming_callback {
                                     cb(&StreamingChunk::ReasoningSummaryDelta(delta))?;
                                 }
                             }
