@@ -111,6 +111,36 @@ impl Utf8Decoder {
     }
 }
 
+/// The error a streaming callback returns to end the stream early and keep
+/// the answer so far, for example when a text tool dialect has seen a
+/// complete tool call and wants nothing after it. Every client stops reading
+/// on it and returns what streamed until then; [`is_stop_streaming`]
+/// recognises it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct StopStreaming {
+    /// Why the stream ends, for the log.
+    pub reason: String,
+}
+
+impl StopStreaming {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Whether a streaming callback's `error` asks to end the stream: a
+/// [`StopStreaming`] anywhere in its chain, or the text a callback returned
+/// for it before the type existed ("Tool limit reached", in its message or
+/// any cause).
+pub fn is_stop_streaming(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<StopStreaming>() || cause.to_string().contains("Tool limit reached")
+    })
+}
+
 /// Which part of a stream a recorder keeps. Each client keeps what it
 /// recorded before, so recordings stay as they were and play back alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +325,27 @@ mod tests {
 
         assert_eq!(decoded, "Grüße 👋");
         assert_eq!(decoder.decode(b"").unwrap(), "");
+    }
+
+    #[test]
+    fn stop_streaming_is_recognised_typed_or_by_its_old_text() {
+        let typed = anyhow::Error::from(StopStreaming::new("done"));
+        assert!(is_stop_streaming(&typed));
+        assert!(is_stop_streaming(
+            &typed.context("Failed to process streaming chunk")
+        ));
+
+        let old = anyhow::anyhow!(
+            "Failed to process streaming chunk: IO error: Tool limit reached - no additional \
+             text after complete tool block allowed"
+        );
+        assert!(is_stop_streaming(&old));
+        let cause = std::io::Error::new(std::io::ErrorKind::InvalidData, "Tool limit reached");
+        assert!(is_stop_streaming(
+            &anyhow::Error::from(cause).context("wrapped")
+        ));
+
+        assert!(!is_stop_streaming(&anyhow::anyhow!("Stream error")));
     }
 
     /// A chunk stream handing out `chunks` as they are.

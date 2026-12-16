@@ -1298,9 +1298,9 @@ impl AnthropicClient {
                 callback,
             ) {
                 Ok(()) => continue,
-                Err(e) if e.to_string().contains("Tool limit reached") => {
+                Err(e) if crate::is_stop_streaming(&e) => {
                     debug!(
-                        "Tool limit reached, stopping streaming early. Collected {} blocks so far",
+                        "Stopping the stream early ({e:#}). Collected {} blocks so far",
                         blocks.len()
                     );
 

@@ -1500,9 +1500,9 @@ impl VertexClient {
         while let Some(data) = reader.next_data().await? {
             match process_event(&data, &mut state, callback, request_id) {
                 Ok(()) => {}
-                Err(e) if e.to_string().contains("Tool limit reached") => {
+                Err(e) if crate::is_stop_streaming(&e) => {
                     debug!(
-                        "Tool limit reached, stopping streaming early. Collected {} blocks so far",
+                        "Stopping the stream early ({e:#}). Collected {} blocks so far",
                         state.content_blocks.len()
                     );
                     finish_last_block(&mut state.content_blocks);

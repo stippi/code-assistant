@@ -1064,8 +1064,8 @@ impl OpenAIClient {
                 &mut stop,
             ) {
                 Ok(()) => {}
-                Err(e) if e.to_string().contains("Tool limit reached") => {
-                    debug!("Tool limit reached, stopping streaming early");
+                Err(e) if crate::is_stop_streaming(&e) => {
+                    debug!("Stopping the stream early ({e:#})");
                     break;
                 }
                 Err(e) => return Err(e),

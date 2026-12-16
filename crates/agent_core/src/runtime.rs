@@ -962,9 +962,12 @@ impl AgentRuntime {
             let mut processor_guard = processor
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Stream processor mutex poisoned: {e}"))?;
-            processor_guard
-                .process(chunk)
-                .map_err(|e| anyhow::anyhow!("Failed to process streaming chunk: {e}"))
+            processor_guard.process(chunk).map_err(|e| match e {
+                // Passed on typed: the client stops reading and keeps the
+                // answer so far.
+                UIError::StopStreaming(stop) => anyhow::Error::from(stop),
+                e => anyhow::anyhow!("Failed to process streaming chunk: {e}"),
+            })
         });
 
         // Send message to LLM provider
