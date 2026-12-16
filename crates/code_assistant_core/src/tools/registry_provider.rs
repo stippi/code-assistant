@@ -83,7 +83,9 @@ struct LoginRenewal {
 /// fingerprint of the tool-relevant configuration files, and pooling MCP
 /// connections across builds.
 pub struct ConfigToolRegistry {
-    cached: Mutex<HashMap<CacheKey, Cached>>,
+    /// Per project, the registry built last; each behind its own lock,
+    /// held while that project's registry is built.
+    cached: std::sync::Mutex<HashMap<CacheKey, Arc<Mutex<Option<Cached>>>>>,
     /// Every MCP server's pooled connection, health and login state.
     servers: Arc<ServerStates>,
     renewal: LoginRenewal,
@@ -139,7 +141,7 @@ impl ConfigToolRegistry {
         renewal: LoginRenewal,
     ) -> Arc<Self> {
         Arc::new(Self {
-            cached: Mutex::new(HashMap::new()),
+            cached: Default::default(),
             servers: Arc::default(),
             renewal,
             login_requests,
@@ -208,12 +210,19 @@ impl ConfigToolRegistry {
         let local_mcp_dir: CacheKey = if include_local_mcp { project_dir } else { None };
         self.servers.notice_logins_stored_elsewhere();
         let fingerprint = Self::fingerprint(local_mcp_dir.as_deref());
-        // The lock is held across the (occasional) rebuild so concurrent
-        // callers never build the same registry twice; in practice agent runs
-        // are serialized by the session manager, so there is no contention on
-        // the common path.
-        let mut cached = self.cached.lock().await;
-        if let Some(entry) = cached.get(&local_mcp_dir)
+        // The project's lock is held across the (occasional) rebuild so
+        // concurrent callers never build the same registry twice. Other
+        // projects build meanwhile; a server they share is connected once
+        // (see `get_or_connect`).
+        let slot = self
+            .cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(local_mcp_dir.clone())
+            .or_default()
+            .clone();
+        let mut cached = slot.lock().await;
+        if let Some(entry) = cached.as_ref()
             && entry.fingerprint == fingerprint
             && entry.generation == self.servers.generation()
             && let Some(registry) = entry.registry.upgrade()
@@ -236,14 +245,11 @@ impl ConfigToolRegistry {
             self.interactive,
         )
         .await;
-        cached.insert(
-            local_mcp_dir,
-            Cached {
-                fingerprint,
-                generation,
-                registry: Arc::downgrade(&registry),
-            },
-        );
+        *cached = Some(Cached {
+            fingerprint,
+            generation,
+            registry: Arc::downgrade(&registry),
+        });
         registry
     }
 
@@ -1250,6 +1256,56 @@ mod tests {
         )
         .await;
         server.abort();
+    }
+
+    /// A project whose server is slow to connect does not hold up building
+    /// another project's registry.
+    #[tokio::test]
+    async fn a_slow_server_does_not_hold_up_another_project() {
+        // Accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hanging = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let config = tempfile::tempdir().unwrap();
+        let slow = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(
+            slow.path().join(".mcp.json"),
+            format!(r#"{{ "mcpServers": {{ "slow": {{ "type": "http", "url": "http://{addr}/mcp" }} }} }}"#),
+        )
+        .unwrap();
+        std::fs::write(other.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let provider = ConfigToolRegistry::new();
+                let slow_build = tokio::spawn({
+                    let provider = provider.clone();
+                    let req = project_request(slow.path());
+                    async move { provider.current_for(req).await }
+                });
+                while provider.statuses().get("slow") != Some(&McpServerHealth::Connecting) {
+                    tokio::task::yield_now().await;
+                }
+                let other_build = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    provider.current_for(project_request(other.path())),
+                )
+                .await;
+                assert!(
+                    other_build.is_ok(),
+                    "the other project waited for the slow one"
+                );
+                slow_build.abort();
+            },
+        )
+        .await;
+        hanging.abort();
     }
 
     /// A project server that shares a global server's name is another
