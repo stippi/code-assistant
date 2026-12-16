@@ -102,17 +102,18 @@ pub trait StreamingCallback: Send + Sync {
         None
     }
 
-    /// Whether the command should keep running. A streaming executor polls
-    /// this between output windows; returning `false` makes it interrupt the
-    /// process (used by the UI's terminal-card stop button). Default `true`.
+    /// Whether the command should keep running. Executors poll this (see
+    /// [`wait_for_interruption`]); returning `false` makes them end the
+    /// command and return its output so far with [`Interruption::Stop`]
+    /// (used by the UI's terminal-card stop button and the run's Stop).
+    /// Default `true`.
     fn should_continue(&self) -> bool {
         true
     }
 
     /// Resolves when `should_continue` may have turned `false`, so an
-    /// executor waiting for output can poll it at once instead of at the
-    /// end of its window. Default: never; `should_continue` is still polled
-    /// between windows.
+    /// executor checks it at once instead of at its next poll. Default:
+    /// never; `should_continue` is still polled.
     fn stop_signal(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(std::future::pending())
     }
