@@ -49,6 +49,9 @@ pub struct CaretStreamProcessor {
     current_tool_id: String,
     current_tool_name: String,
     current_tool_hidden: bool,
+    /// Whitespace at the end of the plain text so far, shown once more
+    /// text follows; dropped before a tool block and at the end
+    held_whitespace: String,
     hidden_tools: HiddenTools,
     registry: Arc<ToolRegistry>,
     streaming_state: StreamingState,
@@ -73,6 +76,7 @@ impl CaretStreamProcessor {
             current_tool_id: String::new(),
             current_tool_name: String::new(),
             current_tool_hidden: false,
+            held_whitespace: String::new(),
             hidden_tools,
             registry,
             streaming_state: StreamingState::PreFirstTool,
@@ -93,6 +97,7 @@ impl StreamProcessorTrait for CaretStreamProcessor {
                 self.process_buffer()?;
             }
             StreamingChunk::StreamingComplete => {
+                self.finish_buffer()?;
                 // Emit any remaining buffered fragments since no more content is coming
                 self.flush_buffered_content()?;
             }
@@ -436,6 +441,22 @@ impl CaretStreamProcessor {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Process what is left in the buffer when the stream ends: the last
+    /// line, which no newline completes, and text that could have started a
+    /// tool fence.
+    fn finish_buffer(&mut self) -> Result<(), UIError> {
+        let rest = std::mem::take(&mut self.buffer);
+        match self.state {
+            ParserState::OutsideTool if !self.tool_regex.is_match(rest.trim_end()) => {
+                self.send_plain_text(&rest)?;
+            }
+            _ if !rest.trim().is_empty() => self.process_line(rest.trim_end())?,
+            _ => {}
+        }
+        self.held_whitespace.clear();
         Ok(())
     }
 
@@ -954,13 +975,19 @@ impl CaretStreamProcessor {
     }
 
     fn send_plain_text(&mut self, text: &str) -> Result<(), UIError> {
-        if !text.is_empty() {
-            self.emit_fragment(DisplayFragment::PlainText(text.to_string()))?;
+        let body = text.trim_end();
+        if body.is_empty() {
+            self.held_whitespace.push_str(text);
+            return Ok(());
         }
-        Ok(())
+        let mut shown = std::mem::take(&mut self.held_whitespace);
+        shown.push_str(body);
+        self.held_whitespace.push_str(&text[body.len()..]);
+        self.emit_fragment(DisplayFragment::PlainText(shown))
     }
 
     fn send_tool_start(&mut self, name: &str, id: &str) -> Result<(), UIError> {
+        self.held_whitespace.clear();
         self.emit_fragment(DisplayFragment::tool_name(name, id))
     }
 

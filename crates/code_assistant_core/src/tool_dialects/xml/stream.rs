@@ -145,12 +145,16 @@ impl StreamProcessorTrait for XmlStreamProcessor {
             }
 
             StreamingChunk::StreamingComplete => {
+                // What could have started a tag is text now
+                if !self.state.buffer.is_empty() {
+                    self.process_text_with_tags("", true)?;
+                }
                 // Emit any remaining buffered fragments since no more content is coming
                 self.flush_buffered_content()
             }
 
             // For text chunks, we need to parse for tags
-            StreamingChunk::Text(text) => self.process_text_with_tags(text),
+            StreamingChunk::Text(text) => self.process_text_with_tags(text, false),
 
             StreamingChunk::ReasoningStarted => {
                 self.emit_fragment(DisplayFragment::ReasoningStarted)
@@ -315,18 +319,23 @@ impl StreamProcessorTrait for XmlStreamProcessor {
 }
 
 impl XmlStreamProcessor {
-    /// Process text that may contain <thinking>, <tool:>, and <param:> tags
-    fn process_text_with_tags(&mut self, text: &str) -> Result<(), UIError> {
+    /// Process text that may contain <thinking>, <tool:>, and <param:> tags.
+    /// `at_end`: the text ends here, a tag start it ends in is text.
+    fn process_text_with_tags(&mut self, text: &str, at_end: bool) -> Result<(), UIError> {
         // Combine buffer with new text
         let current_text = format!("{}{}", self.state.buffer, text);
+        if at_end {
+            self.state.buffer.clear();
+        }
 
         // Check if the end of text could be a partial tag
         // If so, save it to buffer and only process the rest
         let mut processing_text = current_text.clone();
         let mut safe_length = processing_text.len();
+        let lookback = if at_end { 0 } else { 120 };
 
         // Check backwards for potential tag starts
-        for j in (1..=processing_text.len().min(120)).rev() {
+        for j in (1..=processing_text.len().min(lookback)).rev() {
             // Check at most last 120 chars
             // Make sure we're at a valid char boundary
             if !processing_text.is_char_boundary(processing_text.len() - j) {
@@ -409,6 +418,12 @@ impl XmlStreamProcessor {
                 let (tag_type, tag_len, tag_info) = self.detect_tag(tag_slice);
 
                 // Check if we have a complete tag
+                // At the end, a tag that never closed is text
+                let tag_type = if at_end && tag_len == 0 {
+                    TagType::None
+                } else {
+                    tag_type
+                };
                 match tag_type {
                     TagType::None => {}
                     _ => {

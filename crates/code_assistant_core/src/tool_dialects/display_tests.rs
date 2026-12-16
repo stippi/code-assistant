@@ -74,3 +74,131 @@ fn native_thinking_is_shown() {
         );
     }
 }
+
+/// Stream `chunks` of text through a processor for `syntax`, end the
+/// stream, and return the fragments the UI shows.
+fn stream_text(syntax: ToolSyntax, chunks: &[&str]) -> Vec<DisplayFragment> {
+    let (mut processor, ui) = processor(syntax);
+    for chunk in chunks {
+        processor
+            .process(&StreamingChunk::Text(chunk.to_string()))
+            .unwrap();
+    }
+    processor
+        .process(&StreamingChunk::StreamingComplete)
+        .unwrap();
+    ui.get_fragments()
+}
+
+fn plain(text: &str) -> DisplayFragment {
+    DisplayFragment::PlainText(text.into())
+}
+
+#[test]
+fn text_that_could_start_a_tag_is_shown_when_the_stream_ends() {
+    for syntax in ALL_SYNTAXES {
+        for chunks in [&["Ends with <"][..], &["Ends with ", "<"]] {
+            assert_eq!(
+                stream_text(syntax, chunks),
+                [plain("Ends with <")],
+                "{syntax:?} {chunks:?}"
+            );
+        }
+    }
+    for syntax in [ToolSyntax::Native, ToolSyntax::Xml] {
+        assert_eq!(
+            stream_text(syntax, &["See a <thinking"]),
+            [plain("See a <thinking")],
+            "{syntax:?}"
+        );
+        assert_eq!(
+            stream_text(syntax, &["<thinking>Is a < b"]),
+            [DisplayFragment::thinking_text("Is a < b")],
+            "{syntax:?}"
+        );
+    }
+}
+
+#[test]
+fn text_that_could_start_a_caret_fence_is_shown_when_the_stream_ends() {
+    for chunks in [&["Ends with ^^"][..], &["Ends with ", "^^"], &["^^"]] {
+        let expected = chunks.concat();
+        assert_eq!(
+            stream_text(ToolSyntax::Caret, chunks),
+            [plain(&expected)],
+            "{chunks:?}"
+        );
+    }
+}
+
+#[test]
+fn the_last_line_of_a_caret_block_cut_off_is_shown() {
+    let fragments = stream_text(
+        ToolSyntax::Caret,
+        &["Cut:\n^^^execute_command\nproject: test\ncommand_line: rm -rf bu"],
+    );
+    assert_eq!(
+        fragments.last(),
+        Some(&DisplayFragment::ToolParameter {
+            name: "command_line".into(),
+            value: "rm -rf bu".into(),
+            tool_id: "tool-42-1".into(),
+        }),
+        "{fragments:?}"
+    );
+
+    let fragments = stream_text(
+        ToolSyntax::Caret,
+        &["^^^write_file\nproject: test\npath: a.txt\ncontent ---\nfirst\nsecond li"],
+    );
+    assert_eq!(
+        fragments.last(),
+        Some(&DisplayFragment::ToolParameter {
+            name: "content".into(),
+            value: "first\nsecond li".into(),
+            tool_id: "tool-42-1".into(),
+        }),
+        "{fragments:?}"
+    );
+}
+
+#[test]
+fn trailing_whitespace_is_not_shown_when_the_stream_ends() {
+    for syntax in ALL_SYNTAXES {
+        assert_eq!(
+            stream_text(syntax, &["Done.", "\n"]),
+            [plain("Done.")],
+            "{syntax:?}"
+        );
+    }
+}
+
+#[test]
+fn a_native_tool_value_cut_off_is_shown() {
+    let (mut processor, ui) = processor(ToolSyntax::Native);
+    for chunk in [
+        StreamingChunk::InputJson {
+            content: String::new(),
+            tool_name: Some("read_files".into()),
+            tool_id: Some("toolu_1".into()),
+        },
+        StreamingChunk::InputJson {
+            content: r#"{"project": "p", "paths": ["a.rs", "b"#.into(),
+            tool_name: None,
+            tool_id: None,
+        },
+        StreamingChunk::StreamingComplete,
+    ] {
+        processor.process(&chunk).unwrap();
+    }
+    let fragments = ui.get_fragments();
+    assert_eq!(
+        fragments.last(),
+        Some(&DisplayFragment::ToolParameter {
+            name: "paths".into(),
+            value: r#"["a.rs", "b"#.into(),
+            tool_id: "toolu_1".into(),
+        }),
+        "{fragments:?}"
+    );
+}

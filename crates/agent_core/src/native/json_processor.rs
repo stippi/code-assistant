@@ -150,18 +150,10 @@ impl StreamProcessorTrait for JsonStreamProcessor {
                 tool_id,
             } => {
                 // If there's text in the buffer from previous Text chunks, process it first.
-                if !self.state.buffer.is_empty() {
-                    debug!(
-                        "Flushing text buffer before processing InputJson. Buffer content: '{}'",
-                        self.state.buffer
-                    );
-                    // Call process_text_with_thinking_tags with an empty string
-                    // to make it process its current buffer contents.
-                    self.process_text_with_thinking_tags("")?;
-                    // After this, self.state.buffer should ideally be empty or contain
-                    // a genuinely incomplete tag part that process_text_with_thinking_tags decided to keep.
-                    // The JSON processing logic, especially for a new tool invocation, typically
-                    // clears self.state.buffer. This flush ensures text finalization.
+                // Text held back at the end of the text before the call (a
+                // possible tag start) is text: no tag continues across a call.
+                if self.state.json_parsing_state == JsonParsingState::ExpectOpenBrace {
+                    self.finish_text()?;
                 }
 
                 debug!(
@@ -232,12 +224,14 @@ impl StreamProcessorTrait for JsonStreamProcessor {
             }
 
             StreamingChunk::StreamingComplete => {
-                // JSON processor doesn't need buffering like XML/Caret processors
-                // Just acknowledge the completion
-                Ok(())
+                if self.state.json_parsing_state == JsonParsingState::ExpectOpenBrace {
+                    self.finish_text()
+                } else {
+                    self.finish_tool_value()
+                }
             }
 
-            StreamingChunk::Text(text) => self.process_text_with_thinking_tags(text),
+            StreamingChunk::Text(text) => self.process_text_with_thinking_tags(text, false),
 
             StreamingChunk::ReasoningStarted => {
                 self.ui.display_fragment(&DisplayFragment::ReasoningStarted)
@@ -851,9 +845,42 @@ impl JsonStreamProcessor {
         Ok(())
     }
 
-    /// Process text chunks and extract <thinking> blocks
-    fn process_text_with_thinking_tags(&mut self, text: &str) -> Result<(), UIError> {
-        let is_flushing_call = text.is_empty() && !self.state.buffer.is_empty();
+    /// Show the text held back at the end of the text so far: the text
+    /// ended, so what could have started a tag is text. Trailing whitespace
+    /// stays hidden.
+    fn finish_text(&mut self) -> Result<(), UIError> {
+        if self.state.buffer.is_empty() {
+            return Ok(());
+        }
+        self.process_text_with_thinking_tags("", true)
+    }
+
+    /// Show the number, literal, object or array value the answer ended in
+    /// (cut off at the output limit), which waits for its end otherwise.
+    fn finish_tool_value(&mut self) -> Result<(), UIError> {
+        let in_value = matches!(
+            self.state.json_parsing_state,
+            JsonParsingState::InValueSimple | JsonParsingState::InValueComplex
+        );
+        if !in_value || self.state.temp_chars_for_value.is_empty() || self.state.tool_id.is_empty()
+        {
+            return Ok(());
+        }
+        let Some(name) = self.state.current_key.clone() else {
+            return Ok(());
+        };
+        let value = std::mem::take(&mut self.state.temp_chars_for_value);
+        self.emit_fragment(DisplayFragment::ToolParameter {
+            name,
+            value,
+            tool_id: self.state.tool_id.clone(),
+        })
+    }
+
+    /// Process text chunks and extract <thinking> blocks. `at_end`: the text
+    /// ends here, a tag start it ends in is text.
+    fn process_text_with_thinking_tags(&mut self, text: &str, at_end: bool) -> Result<(), UIError> {
+        let is_flushing_call = at_end && !self.state.buffer.is_empty();
 
         // Combine old buffer with new text
         let mut combined_text = self.state.buffer.clone();
@@ -934,7 +961,11 @@ impl JsonStreamProcessor {
                 let pre_tag_slice = &processing_text[current_pos..absolute_tag_pos];
 
                 let after_lt_slice = &processing_text[absolute_tag_pos..];
-                let (tag_type, tag_len) = self.detect_thinking_tag(after_lt_slice);
+                let (tag_type, tag_len) = match self.detect_thinking_tag(after_lt_slice) {
+                    // At the end, a tag that never closed is text
+                    (_, 0) if at_end => (ThinkingTagType::None, 0),
+                    detected => detected,
+                };
 
                 // Process pre_tag_slice
                 if !pre_tag_slice.is_empty() {
@@ -974,7 +1005,7 @@ impl JsonStreamProcessor {
                 let is_incomplete_stream =
                     tag_len > 0 && (absolute_tag_pos + tag_len > processing_text.len());
 
-                if is_incomplete_definition || is_incomplete_stream {
+                if !at_end && (is_incomplete_definition || is_incomplete_stream) {
                     self.state.buffer = processing_text[absolute_tag_pos..].to_string();
                     break;
                 }
