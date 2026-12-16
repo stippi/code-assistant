@@ -160,6 +160,7 @@ async fn a_stop_during_a_permission_prompt_does_not_open_the_next_one() {
             .collect(),
         usage: llm::Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
     let tmp = tempfile::tempdir().unwrap();
     let (service, manager) = test_service_with_llm(

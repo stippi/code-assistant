@@ -610,6 +610,13 @@ impl TerminalUI {
             }
             // Handled by the event bridge, which can switch sessions.
             UiEvent::SessionHandedOff { .. } => {}
+            UiEvent::AnswerCutOff { message } => {
+                // Shown in the error strip until the next request starts.
+                if let Some(renderer) = self.renderer.lock().await.as_ref() {
+                    let mut renderer_guard = renderer.lock().await;
+                    renderer_guard.set_error(message);
+                }
+            }
             UiEvent::ShowTransientStatus { message } => {
                 debug!("Transient status: {}", message);
                 // In the terminal UI, show as a brief info message via the error strip

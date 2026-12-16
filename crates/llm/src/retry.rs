@@ -90,6 +90,15 @@ pub struct RetriesExhausted {
     pub retries: u32,
 }
 
+/// Context on an error the client could have retried but did not, because
+/// part of the answer had already reached the streaming callback: sending
+/// the request again would stream the answer a second time into the same
+/// view. Whoever receives it may send the request again after discarding
+/// the partial output, as often as the policy allows.
+#[derive(Debug, thiserror::Error)]
+#[error("failed after part of the answer was streamed")]
+pub struct FailedAfterOutput;
+
 #[cfg(test)]
 mod tests {
     use super::*;
