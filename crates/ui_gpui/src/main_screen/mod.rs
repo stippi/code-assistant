@@ -6,6 +6,7 @@ mod question_prompt;
 pub mod right_panel;
 pub mod session_title;
 mod status_popover;
+mod titlebar_drag;
 mod update_control;
 mod voice_control;
 
@@ -143,6 +144,8 @@ pub struct MainScreen {
     /// Drag anchor: pointer x and sidebar width captured at mouse-down.
     resize_start_x: f32,
     resize_start_width: f32,
+    /// A held press on empty title bar space, which may move the window.
+    titlebar_press: titlebar_drag::Press,
     /// Cached context token limit for the current model (model_name, limit).
     /// Reloaded when the model changes.
     context_limit_cache: Option<(String, u32)>,
@@ -290,6 +293,7 @@ impl MainScreen {
             sidebar_sessions_synced: false,
             resize_start_x: 0.0,
             resize_start_width: 0.0,
+            titlebar_press: Default::default(),
             context_limit_cache: None,
             _input_area_subscription: input_area_subscription,
             _right_panel_subscription: right_panel_subscription,
@@ -2001,6 +2005,20 @@ impl Render for MainScreen {
             .child(
                 div()
                     .id("custom-titlebar")
+                    // Empty space moves the window; see `titlebar_drag`.
+                    .on_mouse_down(gpui_kit::MouseButton::Left, {
+                        let press = self.titlebar_press.clone();
+                        move |event, window, _| titlebar_drag::on_press(&press, event, window)
+                    })
+                    .child({
+                        let press = self.titlebar_press.clone();
+                        gpui_kit::canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| titlebar_drag::track(press.clone(), window),
+                        )
+                        .absolute()
+                        .size_0()
+                    })
                     .flex_none()
                     .h(px(48.))
                     .w_full()
