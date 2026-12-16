@@ -2928,6 +2928,29 @@ impl SessionManager {
         Ok(true)
     }
 
+    /// Drop the queued notifications whose text `stale` matches; the others
+    /// stay in order.
+    pub fn withdraw_notifications(
+        &self,
+        session_id: &str,
+        stale: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let session_instance = self
+            .active_sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
+
+        let mut pending = session_instance.pending_notifications.lock().unwrap();
+        if let Some(blocks) = pending.as_mut() {
+            blocks.retain(|block| !matches!(block, ContentBlock::Text { text, .. } if stale(text)));
+            // An empty queue would still count as something to answer.
+            if blocks.is_empty() {
+                *pending = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Queue a background notification if an agent runs in the session; it
     /// joins the notifications already waiting, apart from the user's
     /// pending message. Returns `false` for an idle session, which the

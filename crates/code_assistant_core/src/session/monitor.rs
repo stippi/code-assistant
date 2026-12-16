@@ -131,6 +131,13 @@ pub fn browser_handed_back_message(profile: &str, tab: Option<(&str, &str, &str)
     )
 }
 
+/// Whether `message` is a browser-control notice of `kind` (taken over or
+/// handed back) for the browser `profile`.
+pub fn is_browser_notice(message: &str, kind: NotificationKind, profile: &str) -> bool {
+    parse_notification_message(message)
+        .is_some_and(|notice| notice.kind == kind && notice.title == single_line(profile))
+}
+
 fn push_lines(message: &mut String, lines: &[String], omitted: usize) {
     for line in lines {
         message.push('\n');
