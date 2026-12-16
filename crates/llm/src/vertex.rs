@@ -1173,7 +1173,7 @@ impl VertexClient {
                         thought_signature: thought_signature.clone(),
                         function_call: Some(VertexFunctionCall {
                             name: Some(name.clone()),
-                            args: Some(input.clone()),
+                            args: Some(tool_input_object(input)),
                             partial_args: Vec::new(),
                             will_continue: None,
                         }),

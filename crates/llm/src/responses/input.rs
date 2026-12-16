@@ -432,7 +432,7 @@ pub(crate) fn convert_structured_message(
                 result.push(InputItem::FunctionCall {
                     call_id: id.clone(),
                     name: name.clone(),
-                    arguments: serde_json::to_string(input).unwrap_or_else(|_| input.to_string()),
+                    arguments: tool_arguments_text(input),
                 });
             }
         }

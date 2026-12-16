@@ -140,7 +140,11 @@ impl DefaultMessageConverter {
                                         id, name, input, ..
                                     } => (
                                         "tool_use".to_string(),
-                                        AnthropicBlockContent::ToolUse { id, name, input },
+                                        AnthropicBlockContent::ToolUse {
+                                            id,
+                                            name,
+                                            input: tool_input_object(&input),
+                                        },
                                         true,
                                     ),
                                     ContentBlock::ToolResult {

@@ -2067,3 +2067,53 @@ async fn test_every_client_reports_the_output_limit() -> Result<()> {
     }
     Ok(())
 }
+
+/// The first value of `key` in `value`, depth first.
+fn first_value<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|value| first_value(value, key))),
+        serde_json::Value::Array(items) => items.iter().find_map(|item| first_value(item, key)),
+        _ => None,
+    }
+}
+
+/// A tool call whose arguments did not parse (it was cut off at the output
+/// limit) goes back in a form each API takes: as the text the model wrote
+/// where arguments are text, as an empty object where the input must be an
+/// object, since a session can carry the call over to another provider.
+#[tokio::test]
+async fn test_every_client_resends_a_call_whose_arguments_did_not_parse() -> Result<()> {
+    const CUT: &str = r#"{"path": "a.txt", "content": "hel"#;
+    let request = LLMRequest {
+        messages: vec![
+            Message::new_user("Hi"),
+            Message::new_assistant_content(vec![ContentBlock::new_tool_use(
+                "call_1",
+                "write_file",
+                serde_json::Value::String(CUT.into()),
+            )]),
+            Message::new_user_content(vec![ContentBlock::new_tool_result("call_1", "Not run.")]),
+        ],
+        ..LLMRequest::default()
+    };
+    let expected = [
+        ("anthropic", "input", json!({})),
+        ("chat completions", "arguments", json!(CUT)),
+        ("vertex", "args", json!({})),
+        ("responses", "arguments", json!(CUT)),
+        ("ollama", "arguments", json!({})),
+    ];
+    for (case, (name, key, input)) in cut_off_answers().into_iter().zip(expected) {
+        assert_eq!(case.name, name);
+        let (url, requests) =
+            create_scripted_server(vec![vec![case.body]], |body| body.to_string()).await;
+        (case.client)(url)
+            .send_message(request.clone(), None)
+            .await?;
+        let body = requests.lock().unwrap()[0].clone();
+        assert_eq!(first_value(&body, key), Some(&input), "{name}: {body}");
+    }
+    Ok(())
+}

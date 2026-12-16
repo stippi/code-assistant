@@ -538,7 +538,7 @@ impl OpenAIClient {
                         call_type: "function".to_string(),
                         function: OpenAIFunction {
                             name: name.clone(),
-                            arguments: serde_json::to_string(input).unwrap_or_default(),
+                            arguments: tool_arguments_text(input),
                         },
                     });
                 }

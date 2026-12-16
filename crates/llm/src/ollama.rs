@@ -148,7 +148,7 @@ impl OllamaClient {
                     tool_calls.push(OllamaToolCall {
                         function: OllamaFunction {
                             name: name.clone(),
-                            arguments: input.clone(),
+                            arguments: tool_input_object(input),
                         },
                     });
                 }

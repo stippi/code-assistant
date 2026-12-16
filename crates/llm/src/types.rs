@@ -118,6 +118,24 @@ impl Default for LLMRequest {
     }
 }
 
+/// The arguments of a tool call as text, for APIs that take them as text:
+/// the input as JSON, or the text the model wrote when that did not parse
+/// (a string input, for example a call cut off at the output limit).
+pub fn tool_arguments_text(input: &serde_json::Value) -> String {
+    match input {
+        serde_json::Value::String(text) => text.clone(),
+        input => input.to_string(),
+    }
+}
+
+/// The input of a tool call for APIs that take only an object: an input
+/// that is not one (arguments that did not parse) goes as an empty object.
+pub fn tool_input_object(input: &serde_json::Value) -> serde_json::Value {
+    match input {
+        serde_json::Value::Object(_) => input.clone(),
+        _ => serde_json::Value::Object(serde_json::Map::new()),
+    }
+}
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Message {
     pub role: MessageRole,
