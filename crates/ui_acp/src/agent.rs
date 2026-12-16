@@ -1243,6 +1243,11 @@ impl AgentState {
             return Err(to_acp_error(&anyhow::anyhow!(message)));
         }
 
+        // The client shows why the answer stops where it does.
+        if acp_ui.take_answer_cut_off() {
+            return Ok(acp::PromptResponse::new(acp::StopReason::MaxTokens));
+        }
+
         Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
     }
 

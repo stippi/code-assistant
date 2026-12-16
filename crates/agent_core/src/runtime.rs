@@ -129,6 +129,8 @@ pub struct AgentRuntime {
 
     /// Every tool call of the conversation with its outcome.
     journal: ToolJournal,
+    /// Why the last answer of the current or last run ended. Run-local.
+    last_stop_reason: Option<llm::StopReason>,
     // Cached system prompts keyed by model hint
     cached_system_prompts: HashMap<String, String>,
     // Optional model identifier used for prompt selection
@@ -208,6 +210,7 @@ impl AgentRuntime {
             prompt_projection: PromptProjection::default(),
             rejected_image_limit: None,
             journal: ToolJournal::default(),
+            last_stop_reason: None,
             cached_system_prompts: HashMap::new(),
             next_request_id: 1, // Start from 1
             session_id: None,
@@ -447,6 +450,14 @@ impl AgentRuntime {
         }
     }
 
+    /// Why the last answer of the last run ended, as the provider reported
+    /// it; `None` before the first answer or when the provider did not say.
+    /// An answer the run ends with that was cut off at a token limit
+    /// (`StopReason::is_cut_off`) is incomplete.
+    pub fn last_stop_reason(&self) -> Option<&llm::StopReason> {
+        self.last_stop_reason.as_ref()
+    }
+
     /// The messages on the active path, in order.
     pub fn message_history(&self) -> Vec<Message> {
         self.conversation.history()
@@ -566,6 +577,7 @@ impl AgentRuntime {
         // The offer changes only here, between runs: never while the model
         // works with it.
         self.settle_tool_offer();
+        self.last_stop_reason = None;
 
         loop {
             self.cancellation.check()?;
@@ -661,6 +673,7 @@ impl AgentRuntime {
             };
 
             self.cancellation.check()?;
+            self.last_stop_reason = llm_response.stop_reason.clone();
             // 2. Add original LLM response to message history using the pre-allocated node_id
             self.append_message_with_node_id(
                 Message::new_assistant_content(llm_response.content.clone())
@@ -763,6 +776,18 @@ impl AgentRuntime {
             self.registry.as_ref(),
         ) {
             Ok((requests, truncated_response)) => {
+                if requests.is_empty()
+                    && let Some(limit) = llm_response
+                        .stop_reason
+                        .as_ref()
+                        .and_then(llm::StopReason::limit_name)
+                {
+                    warn!("The answer was cut off at {limit}");
+                    self.send_ui(AgentUiEvent::AnswerCutOff {
+                        message: answer_cut_off_notice(limit),
+                    })
+                    .await?;
+                }
                 if requests.is_empty() && !self.has_pending_message() {
                     Ok((requests, LoopFlow::GetUserInput, truncated_response))
                 } else {
@@ -1996,6 +2021,17 @@ fn append_text(message: &mut Message, text: &str) {
         }
         MessageContent::Structured(blocks) => blocks.push(ContentBlock::new_text(text)),
     }
+}
+
+/// What the user is told when the turn ends with an answer cut off at
+/// `limit` ("the output limit", "the context window").
+fn answer_cut_off_notice(limit: &str) -> String {
+    let advice = if limit == "the output limit" {
+        " If this happens often, a lower effort leaves more of the limit for the answer."
+    } else {
+        ""
+    };
+    format!("The model's answer was cut off: it reached {limit}. Ask it to continue.{advice}")
 }
 
 /// What the model sees in place of a tool result the provider refused to

@@ -41,6 +41,20 @@ fn answer(content: Vec<ContentBlock>, stop_reason: StopReason) -> llm::LLMRespon
 #[derive(Clone, Default)]
 struct Recorder(Arc<Mutex<Vec<AgentUiEvent>>>);
 
+impl Recorder {
+    fn notices(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                AgentUiEvent::AnswerCutOff { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 #[async_trait::async_trait]
 impl AgentUi for Recorder {
     async fn send_event(&self, event: AgentUiEvent) -> Result<(), UIError> {
@@ -160,7 +174,7 @@ async fn a_tool_call_cut_off_at_the_output_limit_is_not_run() {
 
 #[tokio::test]
 async fn a_tool_call_followed_by_text_cut_off_at_the_limit_runs() {
-    let (mut f, _, _) = agent(vec![
+    let (mut f, _, ui) = agent(vec![
         answer(
             vec![
                 tool_use("complete"),
@@ -174,4 +188,40 @@ async fn a_tool_call_followed_by_text_cut_off_at_the_limit_runs() {
     f.agent.run_single_iteration().await.unwrap();
 
     assert_eq!(*f.calls.lock().unwrap(), vec!["complete".to_string()]);
+    assert!(ui.notices().is_empty(), "the turn went on");
+}
+
+#[tokio::test]
+async fn text_cut_off_at_the_output_limit_ends_the_turn_with_a_notice() {
+    let (mut f, llm, ui) = agent(vec![answer(
+        vec![ContentBlock::new_text("The answer is a long sen")],
+        StopReason::OutputLimit,
+    )]);
+
+    f.agent.run_single_iteration().await.unwrap();
+
+    assert_eq!(llm.requests.lock().unwrap().len(), 1, "no continuation");
+    let last = f.agent.message_history().pop().unwrap();
+    assert!(
+        matches!(&last.content, MessageContent::Structured(blocks)
+            if matches!(&blocks[..], [ContentBlock::Text { text, .. }] if text == "The answer is a long sen")),
+        "the answer so far is kept: {last:?}"
+    );
+    let notices = ui.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("output limit"), "{}", notices[0]);
+    assert_eq!(f.agent.last_stop_reason(), Some(&StopReason::OutputLimit));
+}
+
+#[tokio::test]
+async fn a_finished_answer_has_no_notice() {
+    let (mut f, _, ui) = agent(vec![answer(
+        vec![ContentBlock::new_text("All done.")],
+        StopReason::Finished,
+    )]);
+
+    f.agent.run_single_iteration().await.unwrap();
+
+    assert!(ui.notices().is_empty());
+    assert_eq!(f.agent.last_stop_reason(), Some(&StopReason::Finished));
 }

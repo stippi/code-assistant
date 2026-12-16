@@ -768,3 +768,30 @@ async fn sub_agent_works_in_its_worktree_not_the_parents_tree() {
         project.display()
     );
 }
+
+/// A sub-agent whose final answer was cut off at the output limit tells its
+/// parent, which would otherwise take the fragment for the whole answer.
+#[tokio::test]
+async fn a_sub_agent_answer_cut_off_at_the_limit_says_so() {
+    let factory: LlmClientFactory = Arc::new(|_| {
+        Ok(Box::new(MockLLMProvider::new(vec![Ok(llm::LLMResponse {
+            stop_reason: Some(llm::StopReason::OutputLimit),
+            ..crate::mocks::create_test_response_text("The parser lives in")
+        })])))
+    });
+    let (runner, _) = runner(factory);
+    let result = runner
+        .run(
+            "tool-1",
+            "Find the parser".into(),
+            SubAgentOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.answer.starts_with("The parser lives in"),
+        "{}",
+        result.answer
+    );
+    assert!(result.answer.contains("output limit"), "{}", result.answer);
+}
