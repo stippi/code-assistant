@@ -64,11 +64,6 @@ pub async fn run(verbose: bool, config: AgentRunConfig) -> Result<()> {
         ..SessionConfig::default()
     };
 
-    // Model name has already been validated during CLI parsing
-    let model_name = config.model.clone();
-
-    // Create session manager
-    let persistence = FileSessionPersistence::new();
     let persistence_for_watcher = FileSessionPersistence::new();
     // The registry provider rebuilds the tool set from the current
     // configuration at the start of every agent run, so settings edits
@@ -77,17 +72,17 @@ pub async fn run(verbose: bool, config: AgentRunConfig) -> Result<()> {
     let registry_provider = code_assistant_core::tools::ConfigToolRegistry::new_prompt_driven();
     let tool_registry = registry_provider.current().await;
     let events = code_assistant_core::session::event_stream::EventStream::new();
-    let mut manager = SessionManager::new(
-        persistence,
+    // Turns run only on the client's prompt and without the session
+    // service, so there is nothing to install for turns a session would
+    // start on its own (wakeups, monitors, background sub-agents, goals).
+    let manager = code_assistant_core::backend::session_manager(
+        &config,
+        FileSessionPersistence::new(),
         session_config_template,
-        model_name.clone(),
+        &registry_provider,
         tool_registry.clone(),
         events.clone(),
     );
-    manager.set_tool_registry_provider(registry_provider.as_provider());
-    if !config.model_pinned {
-        manager.follow_configured_default_model();
-    }
     let session_manager = Arc::new(Mutex::new(manager));
 
     // Channel for session notifications: `ACPUserUI` instances push into the

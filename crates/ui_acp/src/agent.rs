@@ -946,15 +946,11 @@ impl AgentState {
                  <completion criteria> or /goal cancel."
                     .to_string()
             } else {
-                code_assistant_core::goal_commands::GoalCommand::parse(&args)
-                    .and_then(|command| {
-                        code_assistant_core::goal_commands::run_goal_command_now(
-                            &code_assistant_core::goals::default_goals_path(),
-                            &arguments.session_id.0,
-                            &command,
-                        )
-                    })
-                    .unwrap_or_else(|error| format!("/goal: {error:#}"))
+                code_assistant_core::goal_commands::goal_command_reply(
+                    &code_assistant_core::goals::default_goals_path(),
+                    &arguments.session_id.0,
+                    &args,
+                )
             };
             self.send_agent_message(&arguments.session_id, message);
             return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));

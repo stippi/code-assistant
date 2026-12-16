@@ -65,9 +65,9 @@ session re-anchors at the top of the inbox.
 The rules are evaluated in two steps. `SessionManager::settle_inactive`
 applies what needs no lookup — inactivity, and a pull request already known
 to be merged — to every candidate in one write and asks the views to reload
-their list once. The wiring layers run it before the first listing, so a
-long-unused store does not paint a thousand rows that then settle one by
-one. `SessionService::sweep_lifecycle`, run by
+their list once. `backend::SessionBackend::start` runs it before the
+service handles its first command, so a long-unused store does not paint a
+thousand rows that then settle one by one. `SessionService::sweep_lifecycle`, run by
 `lifecycle::run_lifecycle_sweeper` at startup and every ten minutes while a
 frontend is open, calls it again and then handles the rest: it refreshes
 pull requests and runs the git merge checks outside the session lock and

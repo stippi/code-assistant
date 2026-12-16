@@ -181,15 +181,14 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   the attempt ledger, the `GoalEvaluator` seam (`LlmGoalEvaluator`), JSON
   stores, and the `/goal` command language (`goal_commands`); shared with pal
 - `code_assistant_core::goal_commands` binds the command to a session
-  (`GoalCommand::parse`, `run_goal_command_now`); GPUI, terminal and ACP
+  (`goal_command_reply`: parse, run, text to show); GPUI, terminal and ACP
   frontends run it on `/goal`
 - `code_assistant_core::goals`: `goals.json` / `waits.json` in the data
   directory; `GoalController` drives each `Running` goal one bounded turn at
   a time through `SessionService::start_turn_if_idle` and folds the verdict
-  back into the store; the binary's GPUI wiring (`app/gpui.rs`) and the
-  terminal frontend start it with `spawn_goal_controller` (every 30 s) when
-  a client for the configured model can be built; ACP runs `/goal` but
-  starts no controller
+  back into the store; `backend::SessionBackend::start` (GPUI, terminal)
+  starts it with `spawn_goal_controller` (every 30 s) when a client for the
+  configured model can be built; ACP runs `/goal` but starts no controller
 - Continuation lives only while the app is open: no crash recovery or
   adoption of in-flight claims; see ROADMAP.md
 
@@ -326,6 +325,18 @@ Two directions across one seam (`code_assistant_core::session`):
    filter by the session they view. A lagged subscriber gets
    `StreamError::Lagged` and resyncs via a fresh snapshot. The core does not
    know which session is "connected" or how many views exist.
+
+Starting the core (`code_assistant_core::backend`):
+- `backend::session_manager` builds the `SessionManager` every frontend
+  starts from (registry provider, configured default model unless pinned)
+- `backend::SessionBackend::new` creates the `SessionService` without a
+  runtime (GPUI hands it to the UI before the backend thread runs);
+  `start` on the backend runtime installs the wakeup scheduler, monitors,
+  sub-agent sink and idle handoff, settles long-unused sessions, then
+  spawns the worker, the lifecycle sweeper and the goal controller
+- ACP uses the manager only (turns only on the client's prompt); voice,
+  self-update, registry pre-warm and MCP status/control stay in the GPUI
+  wiring (`crates/code_assistant/src/app/gpui.rs`)
 
 Consequences:
 - Multiple agents run concurrently, one per session; `SessionEventPublisher`

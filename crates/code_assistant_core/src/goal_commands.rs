@@ -4,8 +4,8 @@
 //! [`agent_orchestration::goal_commands`] (shared with other hosts, e.g.
 //! PAL's lanes); this module binds them to a session id and the bundled
 //! JSON [`GoalStore`](agent_orchestration::goals::GoalStore). Frontends
-//! pass the raw text after `/goal` to [`GoalCommand::parse`] and display
-//! whatever [`run_goal_command`] returns.
+//! pass the raw text after `/goal` to [`goal_command_reply`] and display
+//! what it returns.
 
 use crate::goals::session_owner;
 use agent_orchestration::goals::GoalStore;
@@ -16,6 +16,15 @@ use std::path::Path;
 pub use agent_orchestration::goal_commands::{
     GOAL_USAGE, GoalCommand, USER_GOAL_MAX_TURNS, run_goal_command_on,
 };
+
+/// Parse and run the text after `/goal` for `session_id` against the store
+/// at `goals_path`, at the local wall clock. Returns the text the frontend
+/// shows: the command's message, or why it failed as `/goal: <reason>`.
+pub fn goal_command_reply(goals_path: &Path, session_id: &str, args: &str) -> String {
+    GoalCommand::parse(args)
+        .and_then(|command| run_goal_command_now(goals_path, session_id, &command))
+        .unwrap_or_else(|error| format!("/goal: {error:#}"))
+}
 
 /// [`run_goal_command`] at the local wall clock.
 pub fn run_goal_command_now(
@@ -73,6 +82,22 @@ mod tests {
         assert_eq!(
             run_goal_command(&path, "sess-1", &cancel, now).unwrap(),
             "Goal cancelled and removed."
+        );
+    }
+
+    #[test]
+    fn a_reply_is_the_commands_message_or_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("goals.json");
+
+        assert!(goal_command_reply(&path, "sess-1", "the CI badge is green").contains("Goal set"));
+        assert_eq!(
+            goal_command_reply(&path, "sess-1", " cancel "),
+            "Goal cancelled and removed."
+        );
+        assert_eq!(
+            goal_command_reply(&path, "sess-1", ""),
+            format!("/goal: {GOAL_USAGE}")
         );
     }
 }
