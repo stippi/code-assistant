@@ -1452,3 +1452,165 @@ async fn test_openai_content_filter_rejection_is_a_refusal_without_retry() -> Re
     assert_eq!(*attempts.lock().unwrap(), 1);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// A transient failure after streamed output is left to the agent loop
+// ---------------------------------------------------------------------------
+
+/// An SSE endpoint that answers the n-th request with `replies[n]` and
+/// records every request body.
+async fn create_scripted_sse_server(
+    replies: Vec<Vec<serde_json::Value>>,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let replies = Arc::new(replies);
+    let app = Router::new().route(
+        "/*path",
+        post(move |req: axum::extract::Json<serde_json::Value>| {
+            let recorded = recorded.clone();
+            let replies = replies.clone();
+            async move {
+                let index = {
+                    let mut recorded = recorded.lock().unwrap();
+                    recorded.push(req.0);
+                    recorded.len() - 1
+                };
+                let sse: String = replies
+                    .get(index)
+                    .into_iter()
+                    .flatten()
+                    .map(|event| {
+                        format!(
+                            "event: {}\ndata: {event}\n\n",
+                            event["type"].as_str().unwrap()
+                        )
+                    })
+                    .collect();
+                axum::response::Response::builder()
+                    .status(axum::http::StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{server_addr}"), requests)
+}
+
+fn quick_retries() -> crate::RetryPolicy {
+    crate::RetryPolicy {
+        max_retries: 2,
+        max_delay_secs: 0,
+    }
+}
+
+fn hello_request() -> LLMRequest {
+    LLMRequest {
+        messages: vec![Message::new_user("Hi")],
+        ..LLMRequest::default()
+    }
+}
+
+fn responses_answer(text: &str) -> Vec<serde_json::Value> {
+    vec![
+        json!({"type": "response.created", "response": {"id": "resp_2"}}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": text}),
+        json!({"type": "response.output_item.done",
+            "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                "content": [{"type": "output_text", "text": text}]}}),
+        json!({"type": "response.completed",
+            "response": {"id": "resp_2", "status": "completed", "output": []}}),
+    ]
+}
+
+#[tokio::test]
+async fn test_responses_failure_after_output_is_handed_over() -> Result<()> {
+    for failure in [
+        json!({"type": "error",
+            "error": {"type": "server_error", "code": "server_error", "message": "boom"}}),
+        json!({"type": "response.failed", "response": {"id": "resp_1", "status": "failed",
+            "output": [], "error": {"code": "rate_limit_exceeded", "message": "Slow down."}}}),
+    ] {
+        let (url, requests) = create_scripted_sse_server(vec![
+            vec![
+                json!({"type": "response.created", "response": {"id": "resp_1"}}),
+                json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hel"}),
+                failure.clone(),
+            ],
+            responses_answer("Hello"),
+        ])
+        .await;
+        let mut client =
+            crate::OpenAIResponsesClient::new("sk-test".into(), "gpt-5".into(), url.clone());
+        client.set_retry_policy(quick_retries());
+
+        let error = client
+            .send_message(hello_request(), Some(&ignore_chunks()))
+            .await
+            .expect_err("left to the caller");
+        assert_eq!(requests.lock().unwrap().len(), 1, "{failure}");
+        assert!(error.is::<crate::retry::FailedAfterOutput>(), "{error:#}");
+
+        // Before any output the client retries it itself.
+        let (url, requests) = create_scripted_sse_server(vec![
+            vec![
+                json!({"type": "response.created", "response": {"id": "resp_1"}}),
+                failure,
+            ],
+            responses_answer("Hello"),
+        ])
+        .await;
+        let mut client = crate::OpenAIResponsesClient::new("sk-test".into(), "gpt-5".into(), url);
+        client.set_retry_policy(quick_retries());
+        client
+            .send_message(hello_request(), Some(&ignore_chunks()))
+            .await?;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_anthropic_failure_after_output_is_handed_over() -> Result<()> {
+    let overloaded = json!({"type": "error",
+        "error": {"type": "overloaded_error", "message": "Overloaded"}});
+    let (url, requests) = create_scripted_sse_server(vec![
+        vec![
+            message_start(),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hel"}}),
+            overloaded.clone(),
+        ],
+        text_reply("Hello"),
+    ])
+    .await;
+    let mut client = AnthropicClient::new("sk-test".into(), "claude-test".into(), url);
+    client.set_retry_policy(quick_retries());
+
+    let error = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await
+        .expect_err("left to the caller");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(error.is::<crate::retry::FailedAfterOutput>(), "{error:#}");
+
+    // Before any output the client retries it itself.
+    let (url, requests) =
+        create_scripted_sse_server(vec![vec![message_start(), overloaded], text_reply("Hello")])
+            .await;
+    let mut client = AnthropicClient::new("sk-test".into(), "claude-test".into(), url);
+    client.set_retry_policy(quick_retries());
+    client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await?;
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    Ok(())
+}

@@ -1,15 +1,19 @@
 use crate::{
-    ApiError, ApiErrorContext, ProviderRefusal, RateLimitHandler, RetryPolicy, StreamingCallback,
-    StreamingChunk, retry::RetriesExhausted,
+    ApiError, ApiErrorContext, CallbackRef, ProviderRefusal, RateLimitHandler, RetryPolicy,
+    StreamingCallback, StreamingChunk,
+    retry::{FailedAfterOutput, RetriesExhausted},
 };
 use anyhow::Result;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::sleep;
 use tracing::warn;
 
-/// How long establishing a connection to an LLM endpoint may take.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long establishing a connection to an LLM endpoint may take; for a
+/// WebSocket, including the TLS and upgrade handshakes.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a streaming request may wait for its response to start: the
 /// response headers, and then the first chunk. Streaming servers answer right
@@ -69,7 +73,40 @@ pub(crate) type WebSocket =
 /// The roots are the ones tokio-tungstenite would load: the OS-native ones
 /// with `tls-native-roots`, the embedded Mozilla ones with `tls-webpki-roots`.
 /// Without either feature there is no TLS, and `wss://` URLs fail to connect.
+///
+/// Connecting and both handshakes together may take [`CONNECT_TIMEOUT`];
+/// a server that accepts the connection but never answers the upgrade would
+/// otherwise keep the caller waiting forever.
 pub(crate) async fn connect_websocket(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<(
+    WebSocket,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    connect_websocket_within(request, CONNECT_TIMEOUT).await
+}
+
+/// [`connect_websocket`] with another bound than [`CONNECT_TIMEOUT`]. Running
+/// out of time is an `ApiError::NetworkError`.
+pub(crate) async fn connect_websocket_within(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    timeout: Duration,
+) -> Result<(
+    WebSocket,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    let url = request.uri().to_string();
+    tokio::time::timeout(timeout, connect_websocket_unbounded(request))
+        .await
+        .map_err(|_| {
+            ApiError::NetworkError(format!(
+                "WebSocket connection to {url} not established within {}s",
+                timeout.as_secs_f32()
+            ))
+        })?
+}
+
+async fn connect_websocket_unbounded(
     request: tokio_tungstenite::tungstenite::handshake::client::Request,
 ) -> Result<(
     WebSocket,
@@ -115,12 +152,29 @@ fn websocket_tls() -> Result<tokio_tungstenite::Connector> {
     Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
 
+/// Upper bound for a whole non-streaming request, from connecting until the
+/// last byte of the answer.
+///
+/// Such a request shows nothing until the model has generated the entire
+/// answer, so silence says nothing about its health and only a total bound
+/// is possible. It must not cut off legitimate work: a reasoning model at
+/// high effort that writes a long answer (a compaction summary of a large
+/// session) can take many minutes, and the providers' own SDKs allow ten
+/// minutes by default. Three times that leaves room for slow models and
+/// queueing, and still ends a request whose connection died without the OS
+/// noticing (a proxy keeping the TCP connection alive), which would otherwise
+/// hang the session forever. The timeout is a network error and is retried
+/// under the retry policy.
+pub(crate) const NON_STREAMING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 /// Send a request, mapping transport failures to `ApiError::NetworkError` so
 /// the retry logic picks them up. For streaming requests the wait for the
-/// response headers is bounded by [`RESPONSE_START_TIMEOUT`]; non-streaming
-/// requests only get their headers once the whole answer is generated, so they
-/// are not bounded here.
+/// response headers is bounded by [`RESPONSE_START_TIMEOUT`] (later chunks
+/// by [`crate::streaming::HttpChunkStream`]); a non-streaming request only
+/// gets its headers once the whole answer is generated, so it is bounded as a
+/// whole by [`NON_STREAMING_TIMEOUT`].
 pub(crate) async fn send_request(request: RequestBuilder, streaming: bool) -> Result<Response> {
+    let request = bound_request(request, streaming);
     let response = if streaming {
         tokio::time::timeout(RESPONSE_START_TIMEOUT, request.send())
             .await
@@ -133,6 +187,26 @@ pub(crate) async fn send_request(request: RequestBuilder, streaming: bool) -> Re
     } else {
         request.send().await
     };
+    map_send_error(response)
+}
+
+/// Send a request without any bound on the answer, for a local server that
+/// may first have to load the model and then generate slowly (Ollama).
+pub(crate) async fn send_request_unbounded(request: RequestBuilder) -> Result<Response> {
+    map_send_error(request.send().await)
+}
+
+/// The overall timeout of a non-streaming request; streams are bounded per
+/// chunk instead, since a total timeout would cut off long but healthy ones.
+fn bound_request(request: RequestBuilder, streaming: bool) -> RequestBuilder {
+    if streaming {
+        request
+    } else {
+        request.timeout(NON_STREAMING_TIMEOUT)
+    }
+}
+
+fn map_send_error(response: reqwest::Result<Response>) -> Result<Response> {
     // reqwest's top-level message alone ("error sending request") hides the
     // cause, e.g. a connect timeout or DNS failure.
     response.map_err(|e| ApiError::NetworkError(error_chain(&e)).into())
@@ -253,6 +327,74 @@ pub async fn handle_retryable_error<
         return Err(error.context(RetriesExhausted { retries: attempts }));
     }
     Err(error)
+}
+
+/// What a client's retry loop does with a failed attempt: before any model
+/// output reached the callback, the same as [`handle_retryable_error`];
+/// after, it never sends the request again itself (the answer would stream
+/// a second time into the same view) and hands the error to the caller,
+/// marked [`FailedAfterOutput`] when it was worth retrying, so the agent loop
+/// discards the partial output and retries.
+pub(crate) async fn retry_unless_streamed<
+    T: RateLimitHandler + std::fmt::Debug + Send + Sync + 'static,
+>(
+    error: anyhow::Error,
+    streamed_output: bool,
+    attempts: u32,
+    policy: &RetryPolicy,
+    streaming_callback: Option<&StreamingCallback>,
+) -> anyhow::Result<()> {
+    if !streamed_output {
+        return handle_retryable_error::<T>(error, attempts, policy, streaming_callback).await;
+    }
+    warn!("Request failed after streaming output, not retrying it here: {error:#}");
+    if is_retryable::<T>(&error) {
+        return Err(error.context(FailedAfterOutput));
+    }
+    Err(error)
+}
+
+/// Notes whether model output (text, thinking, tool input) reached a
+/// streaming callback during one attempt, for [`retry_unless_streamed`].
+#[derive(Debug, Default, Clone)]
+pub(crate) struct OutputTracker(Arc<AtomicBool>);
+
+impl OutputTracker {
+    /// `callback`, noting each chunk of model output that passes.
+    pub(crate) fn track<'a>(
+        &self,
+        callback: CallbackRef<'a>,
+    ) -> impl Fn(&StreamingChunk) -> anyhow::Result<()> + Send + Sync + 'a {
+        let streamed = Arc::clone(&self.0);
+        move |chunk: &StreamingChunk| {
+            if is_model_output(chunk) {
+                streamed.store(true, Ordering::Relaxed);
+            }
+            callback(chunk)
+        }
+    }
+
+    /// Start a new attempt.
+    pub(crate) fn reset(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the current attempt forwarded model output.
+    pub(crate) fn streamed_output(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Chunks that carry model output the caller may already have shown or acted
+/// on (as opposed to rate-limit notices and lifecycle markers).
+fn is_model_output(chunk: &StreamingChunk) -> bool {
+    matches!(
+        chunk,
+        StreamingChunk::Text(_)
+            | StreamingChunk::Thinking(_)
+            | StreamingChunk::InputJson { .. }
+            | StreamingChunk::ReasoningSummaryDelta(_)
+    )
 }
 
 /// The provider error behind `error`, with its rate limit context.
@@ -564,6 +706,33 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn only_non_streaming_requests_get_an_overall_bound() {
+        let client = Client::new();
+        let bounded = bound_request(client.post("http://localhost/"), false)
+            .build()
+            .unwrap();
+        assert_eq!(bounded.timeout(), Some(&NON_STREAMING_TIMEOUT));
+        // Streams are bounded per chunk instead; a total timeout would cut
+        // off long but healthy ones.
+        let streaming = bound_request(client.post("http://localhost/"), true)
+            .build()
+            .unwrap();
+        assert_eq!(streaming.timeout(), None);
+    }
+
+    #[test]
+    fn model_output_chunks_are_the_ones_a_consumer_acts_on() {
+        assert!(is_model_output(&StreamingChunk::Text("a".into())));
+        assert!(is_model_output(&StreamingChunk::InputJson {
+            content: "{".into(),
+            tool_name: None,
+            tool_id: None,
+        }));
+        assert!(!is_model_output(&StreamingChunk::RateLimitClear));
+        assert!(!is_model_output(&StreamingChunk::StreamingComplete));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::{
-    ApiError, ApiErrorContext, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
+    ApiError, ApiErrorContext, CallbackRef, LLMProvider, RateLimitHandler, StreamingCallback,
+    StreamingChunk,
     recording::{APIRecorder, PlaybackState},
     streaming::{ChunkStream, HttpChunkStream, PlaybackChunkStream},
     types::*,
@@ -801,17 +802,23 @@ impl AnthropicClient {
 
         let policy = self.retry_policy;
         let mut attempts = 0;
+        let output = utils::OutputTracker::default();
+        let tracking_callback = streaming_callback.map(|cb| output.track(cb.as_ref()));
+        let callback_ref: Option<CallbackRef<'_>> =
+            tracking_callback.as_ref().map(|cb| cb as CallbackRef<'_>);
 
         loop {
-            match self.try_send_request(request, streaming_callback).await {
+            output.reset();
+            match self.try_send_request(request, callback_ref).await {
                 Ok((response, rate_limits)) => {
                     // Log rate limit status on successful response
                     rate_limits.log_status();
                     return Ok(response);
                 }
                 Err(e) => {
-                    utils::handle_retryable_error::<AnthropicRateLimitInfo>(
+                    utils::retry_unless_streamed::<AnthropicRateLimitInfo>(
                         e,
+                        output.streamed_output(),
                         attempts,
                         &policy,
                         streaming_callback,
@@ -873,7 +880,7 @@ impl AnthropicClient {
     async fn try_send_request(
         &mut self,
         request: &serde_json::Value,
-        streaming_callback: Option<&StreamingCallback>,
+        streaming_callback: Option<CallbackRef<'_>>,
     ) -> Result<(LLMResponse, AnthropicRateLimitInfo)> {
         let accept_value = if streaming_callback.is_some() {
             "text/event-stream"
@@ -973,7 +980,7 @@ impl AnthropicClient {
     async fn process_chunk_stream(
         &self,
         chunk_stream: &mut dyn ChunkStream,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
         rate_limits: AnthropicRateLimitInfo,
     ) -> Result<(LLMResponse, AnthropicRateLimitInfo)> {
         self.process_chunk_stream_with_recorder(chunk_stream, callback, rate_limits, &self.recorder)
@@ -983,7 +990,7 @@ impl AnthropicClient {
     async fn process_chunk_stream_without_recording(
         &self,
         chunk_stream: &mut dyn ChunkStream,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
         rate_limits: AnthropicRateLimitInfo,
     ) -> Result<(LLMResponse, AnthropicRateLimitInfo)> {
         self.process_chunk_stream_with_recorder(chunk_stream, callback, rate_limits, &None)
@@ -993,7 +1000,7 @@ impl AnthropicClient {
     async fn process_chunk_stream_with_recorder(
         &self,
         chunk_stream: &mut dyn ChunkStream,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
         rate_limits: AnthropicRateLimitInfo,
         recorder: &Option<APIRecorder>,
     ) -> Result<(LLMResponse, AnthropicRateLimitInfo)> {
@@ -1009,7 +1016,7 @@ impl AnthropicClient {
             blocks: &mut Vec<ContentBlock>,
             message: &mut MessageState,
             current_content: &mut String,
-            callback: &StreamingCallback,
+            callback: CallbackRef<'_>,
             recorder: &Option<APIRecorder>,
         ) -> Result<()> {
             let chunk_str = str::from_utf8(chunk)?;
@@ -1039,7 +1046,7 @@ impl AnthropicClient {
             blocks: &mut Vec<ContentBlock>,
             message: &mut MessageState,
             current_content: &mut String,
-            callback: &StreamingCallback,
+            callback: CallbackRef<'_>,
             recorder: &Option<APIRecorder>,
         ) -> Result<()> {
             if let Some(data) = line.strip_prefix("data: ") {
