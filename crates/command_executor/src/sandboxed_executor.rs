@@ -14,32 +14,30 @@ use crate::{CommandExecutor, CommandOutput, SandboxCommandRequest, StreamingCall
 #[cfg(target_os = "macos")]
 use sandbox::SeatbeltInvocation;
 
-/// Wraps a command executor with sandbox policy metadata. Actual enforcement will be
-/// introduced per-platform; for now this records intent and keeps the policy accessible.
+/// Wraps a command executor with a sandbox policy. On macOS restricted
+/// policies are enforced with seatbelt (`sandbox-exec`); on other platforms
+/// commands run unrestricted with a warning.
 pub struct SandboxedCommandExecutor {
     inner: Box<dyn CommandExecutor>,
     policy: SandboxPolicy,
     sandbox_context: Option<Arc<SandboxContext>>,
-    #[allow(dead_code)]
-    session_id: Option<String>,
 }
 
 impl SandboxedCommandExecutor {
+    /// `_session_id` is not used; the parameter stays for API compatibility.
     pub fn new(
         inner: Box<dyn CommandExecutor>,
         policy: SandboxPolicy,
         sandbox_context: Option<Arc<SandboxContext>>,
-        session_id: Option<String>,
+        _session_id: Option<String>,
     ) -> Self {
         Self {
             inner,
             policy,
             sandbox_context,
-            session_id,
         }
     }
 
-    #[allow(dead_code)]
     pub fn policy(&self) -> &SandboxPolicy {
         &self.policy
     }

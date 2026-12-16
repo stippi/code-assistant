@@ -42,10 +42,8 @@ impl ExecuteCommandInput {
 // Output type
 #[derive(Serialize, Deserialize)]
 pub struct ExecuteCommandOutput {
-    #[allow(dead_code)]
     pub project: String,
     pub command_line: String,
-    #[allow(dead_code)]
     pub working_dir: Option<PathBuf>,
     pub output: String,
     pub success: bool,

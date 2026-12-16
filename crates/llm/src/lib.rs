@@ -37,6 +37,7 @@ pub mod prompt_caching;
 pub mod provider_config;
 pub mod realtime;
 pub mod recording;
+mod responses;
 pub mod retry;
 pub mod streaming;
 pub mod tool_search;
@@ -60,6 +61,7 @@ pub use openai_responses::OpenAIResponsesClient;
 pub use openai_responses_ws::OpenAIResponsesWsClient;
 pub use openrouter::OpenRouterClient;
 pub use retry::RetryPolicy;
+pub use streaming::{StopStreaming, is_stop_streaming};
 pub use types::*;
 pub use vertex::{VertexClient, sanitize_google_schema};
 pub use zai::ZaiClient;
@@ -108,6 +110,10 @@ pub enum StreamingChunk {
 
 pub type StreamingCallback = Box<dyn Fn(&StreamingChunk) -> Result<()> + Send + Sync>;
 
+/// A borrowed streaming callback, so a wrapper closure (see
+/// `utils::OutputTracker`) can stand in for the caller's boxed one.
+pub(crate) type CallbackRef<'a> = &'a (dyn Fn(&StreamingChunk) -> Result<()> + Send + Sync);
+
 /// Trait for different LLM provider implementations
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
@@ -119,8 +125,8 @@ pub trait LLMProvider: Send + Sync {
     ) -> Result<LLMResponse>;
 
     /// How often and how patiently failed requests are sent again. Clients
-    /// that never retry (Ollama runs locally; the WebSocket client only
-    /// reconnects) ignore it, the agent loop still retries under it.
+    /// that never retry (Ollama runs locally) ignore it, the agent loop still
+    /// retries under it.
     fn set_retry_policy(&mut self, _policy: RetryPolicy) {}
 
     /// Whether the provider loads tools marked

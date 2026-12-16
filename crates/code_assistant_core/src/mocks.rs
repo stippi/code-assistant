@@ -79,7 +79,6 @@ impl MockLLMProvider {
         self.requests.lock().unwrap().clone()
     }
 
-    #[allow(dead_code)]
     pub fn print_requests(&self) {
         let requests = self.requests.lock().unwrap();
         println!("\nTotal number of requests: {}", requests.len());
@@ -163,6 +162,7 @@ pub fn create_test_response(
         ],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     }
 }
 
@@ -171,6 +171,7 @@ pub fn create_test_response_text(text: &str) -> LLMResponse {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     }
 }
 
@@ -179,7 +180,6 @@ pub fn create_test_response_text(text: &str) -> LLMResponse {
 pub struct CapturedCommand {
     pub command_line: String,
     pub working_dir: Option<PathBuf>,
-    #[allow(dead_code)]
     pub sandbox_request: Option<SandboxCommandRequest>,
 }
 
@@ -259,7 +259,6 @@ pub fn create_command_executor_mock() -> MockCommandExecutor {
 }
 
 // Create a mock with failed execution
-#[allow(dead_code)]
 pub fn create_failed_command_executor_mock() -> MockCommandExecutor {
     MockCommandExecutor::new(vec![Ok(CommandOutput::exited(
         Some(1),
@@ -456,7 +455,6 @@ impl MockExplorer {
         }
     }
 
-    #[allow(dead_code)]
     pub fn print_files(&self) {
         let files = self.files.lock().unwrap();
         println!("\nMock files contents:");
@@ -1224,7 +1222,6 @@ impl ToolTestFixture {
     }
 
     /// Create a test fixture with both files and command responses
-    #[allow(dead_code)]
     pub fn with_files_and_commands(
         files: Vec<(String, String)>,
         responses: Vec<Result<CommandOutput, anyhow::Error>>,
@@ -1358,7 +1355,6 @@ impl ToolTestFixture {
     }
 
     /// Get a reference to the project manager for assertions
-    #[allow(dead_code)]
     pub fn project_manager(&self) -> &MockProjectManager {
         &self.project_manager
     }

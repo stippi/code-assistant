@@ -18,7 +18,6 @@ pub struct DeleteFilesInput {
 // Output type
 #[derive(Serialize, Deserialize)]
 pub struct DeleteFilesOutput {
-    #[allow(dead_code)]
     pub project: String,
     pub deleted: Vec<PathBuf>,
     pub failed: Vec<(PathBuf, String)>,

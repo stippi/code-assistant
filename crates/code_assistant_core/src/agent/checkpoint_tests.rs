@@ -85,6 +85,7 @@ async fn formatted_roundtrip(syntax: ToolSyntax) -> Result<()> {
             content,
             usage: Usage::zero(),
             rate_limit_info: None,
+            stop_reason: None,
         }),
     ]);
     let config = SessionConfig {
@@ -150,6 +151,7 @@ async fn formatted_roundtrip(syntax: ToolSyntax) -> Result<()> {
         content: blocks.clone(),
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
     let (parsed, _) =
         dialect.extract_requests(&response, tool_message.request_id.unwrap(), 0, &registry)?;

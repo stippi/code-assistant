@@ -7,8 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
-// Smooth-scroll configuration (spring-damper model, same tuning as the old
-// AutoScrollContainer).
+// Smooth-scroll configuration (spring-damper model).
 // ---------------------------------------------------------------------------
 
 /// How often the animation loop ticks (~120 FPS).

@@ -281,18 +281,6 @@ impl ThinkingBlock {
             start_time: std::time::Instant::now(),
         }
     }
-
-    #[allow(dead_code)]
-    pub fn formatted_duration(&self) -> String {
-        let duration = self.start_time.elapsed();
-        if duration.as_secs() < 60 {
-            format!("{}s", duration.as_secs())
-        } else {
-            let minutes = duration.as_secs() / 60;
-            let seconds = duration.as_secs() % 60;
-            format!("{minutes}m{seconds}s")
-        }
-    }
 }
 
 /// Tool use block with parameters

@@ -137,7 +137,6 @@ impl MessageContainer {
     }
 
     /// Get the session ID for this container.
-    #[allow(dead_code)]
     pub fn session_id(&self) -> Option<String> {
         self.session_id.lock().unwrap().clone()
     }
@@ -436,12 +435,6 @@ impl MessageContainer {
         self.role == MessageRole::User
     }
 
-    /// Check if this is a system message (e.g. compaction dividers)
-    #[allow(dead_code)]
-    pub fn is_system_message(&self) -> bool {
-        self.role == MessageRole::System
-    }
-
     pub fn elements(&self) -> Vec<Entity<BlockView>> {
         let elements = self.elements.lock().unwrap();
         elements.clone()
@@ -503,29 +496,6 @@ impl MessageContainer {
             images: Vec::new(),
             is_expanded: false,
         });
-        let view = cx.new(|cx| {
-            BlockView::new(
-                block,
-                block_id,
-                request_id,
-                self.current_project.clone(),
-                None,
-                cx,
-            )
-        });
-        elements.push(view);
-        cx.notify();
-    }
-
-    // Add a new thinking block
-    #[allow(dead_code)]
-    pub fn add_thinking_block(&self, content: impl Into<String>, cx: &mut Context<Self>) {
-        self.finish_any_thinking_blocks(cx);
-
-        let request_id = *self.current_request_id.lock().unwrap();
-        let block_id = self.allocate_block_id();
-        let mut elements = self.elements.lock().unwrap();
-        let block = BlockData::ThinkingBlock(ThinkingBlock::new(content.into()));
         let view = cx.new(|cx| {
             BlockView::new(
                 block,

@@ -1,16 +1,16 @@
 //! Browser launching with selectable profiles.
 //!
-//! The `web` crate historically launched a throwaway headless Chromium per
-//! [`WebClient`](crate::WebClient). Browser *agency* — an agent that logs in
-//! and acts across many steps — needs two more things:
+//! The default is a throwaway headless Chromium, as
+//! [`fetch_page`](crate::fetch_page) uses. Browser *agency* — an agent that
+//! logs in and acts across many steps — needs two more things:
 //!
 //! - a **persistent** profile, so an authenticated login survives between
 //!   launches and can be reused ("act as me"), and
 //! - a **headful** window, so a human can perform the login the model must
 //!   never do itself.
 //!
-//! Both live behind one [`BrowserLaunchConfig`]; the ephemeral + headless
-//! default preserves the old behavior.
+//! Both live behind one [`BrowserLaunchConfig`]; its default is ephemeral and
+//! headless.
 
 use crate::profile_lock::ProfileClaim;
 use anyhow::Result;

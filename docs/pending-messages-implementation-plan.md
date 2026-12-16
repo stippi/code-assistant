@@ -269,3 +269,27 @@ The feature will be implemented in phases, with each phase building on the previ
 
 This is a complex feature that requires careful coordination between multiple components. The phased approach allows for incremental progress while directly modifying existing code paths for cleaner implementation.
 ---
+
+## Sending a queued message now
+
+A queued message normally waits until the agent's run ends. The pending card's
+**Send now** button answers it right away instead
+(`SessionService::send_queued_message_now`):
+
+1. It stops the run, like the stop button.
+2. It waits until the run has ended, for at most 30 seconds. If the run is
+   still going after that, the message stays queued and the user sees an
+   error.
+3. It starts the agent again. The agent takes the queued message at the start
+   of its first step, as it does during a run. If the run answered the message
+   before it stopped, nothing is queued anymore and no new run starts.
+
+Stopping must not wait for a stuck tool, or the queued message would wait with
+it. So a stop does two things to tools that are still running:
+
+- Blocking `execute_command` calls are interrupted, like with the terminal
+  card's stop button, and return their output so far.
+- Any tool still running 3 seconds after the stop (`STOP_GRACE` in
+  `agent_core`) is abandoned. Its result tells the model that the outcome is
+  unknown, and that it should check the state before it retries anything with
+  side effects.
