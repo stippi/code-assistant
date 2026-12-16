@@ -55,7 +55,7 @@ use crate::{
         output::{ResponsesResponse, convert_response},
         stream::{ResponseStream, StreamEvent},
     },
-    streaming::{ChunkStream, HttpChunkStream, PlaybackChunkStream},
+    streaming::{ChunkStream, HttpChunkStream, PlaybackChunkStream, Recorded, SseReader},
     types::*,
     utils,
 };
@@ -454,91 +454,17 @@ impl OpenAIResponsesClient {
             .await
     }
 
-    #[inline]
-    fn process_decoded_segment(
-        &self,
-        segment: &str,
-        line_buffer: &mut String,
-        stream: &mut ResponseStream,
-    ) -> Result<()> {
-        for c in segment.chars() {
-            if c == '\n' {
-                if !line_buffer.is_empty() {
-                    // Record the SSE line if recorder is available
-                    if let Some(recorder) = &self.recorder
-                        && let Err(e) = recorder.record_chunk(line_buffer)
-                    {
-                        warn!("Failed to record chunk: {e}");
-                    }
-                    process_line(stream, line_buffer)?;
-                }
-                line_buffer.clear();
-            } else {
-                line_buffer.push(c);
-            }
-        }
-        Ok(())
-    }
-
     async fn process_chunk_stream(
         &self,
         chunk_stream: &mut dyn ChunkStream,
         callback: CallbackRef<'_>,
         rate_limits: ResponsesRateLimitInfo,
     ) -> Result<(LLMResponse, ResponsesRateLimitInfo)> {
-        let mut line_buffer = String::new();
-        let mut byte_buffer = Vec::new();
-
+        let mut reader =
+            SseReader::new(chunk_stream).record(self.recorder.as_ref(), Recorded::Lines);
         let mut stream = ResponseStream::new(Some(callback));
-
-        while let Some(chunk) = chunk_stream.next_chunk().await? {
-            byte_buffer.extend_from_slice(&chunk);
-
-            // Try to decode as much as possible
-            match std::str::from_utf8(&byte_buffer) {
-                Ok(chunk_str) => {
-                    // Successfully decoded all bytes
-                    self.process_decoded_segment(chunk_str, &mut line_buffer, &mut stream)?;
-                    byte_buffer.clear();
-                }
-                Err(e) => {
-                    // Check if this is just an incomplete sequence at the end
-                    let valid_up_to = e.valid_up_to();
-                    if valid_up_to > 0 {
-                        // Process the valid part
-                        let valid_str = std::str::from_utf8(&byte_buffer[..valid_up_to])?;
-                        self.process_decoded_segment(valid_str, &mut line_buffer, &mut stream)?;
-                        // Keep the incomplete bytes for the next chunk
-                        byte_buffer.drain(..valid_up_to);
-                    } else {
-                        // This shouldn't happen with properly encoded UTF-8
-                        debug!(
-                            "UTF-8 decode error: {e}, buffer length: {}",
-                            byte_buffer.len()
-                        );
-                        return Err(anyhow::anyhow!("UTF-8 decode error: {e}"));
-                    }
-                }
-            }
-        }
-
-        // Process any remaining data
-        if !line_buffer.is_empty() {
-            // Record the final SSE line if recorder is available
-            if let Some(recorder) = &self.recorder
-                && let Err(e) = recorder.record_chunk(&line_buffer)
-            {
-                warn!("Failed to record final chunk: {e}");
-            }
-            process_line(&mut stream, &line_buffer)?;
-        }
-
-        // If there's leftover bytes in buffer (unterminated line without trailing \n), try to process
-        if !byte_buffer.is_empty()
-            && let Ok(valid_str) = std::str::from_utf8(&byte_buffer)
-        {
-            self.process_decoded_segment(valid_str, &mut line_buffer, &mut stream)?;
-            byte_buffer.clear();
+        while let Some(data) = reader.next_data().await? {
+            process_event(&mut stream, &data)?;
         }
 
         // The stream may end without `response.completed`.
@@ -557,40 +483,9 @@ impl OpenAIResponsesClient {
     }
 }
 
-/// Take one SSE line into the response.
-fn process_line(stream: &mut ResponseStream, line: &str) -> Result<()> {
-    // Log the raw SSE line so we can inspect the exact framing produced by
-    // the server (Azure-fronted deployments sometimes differ from OpenAI:
-    // `event:`/`id:`/`retry:` fields, comment lines starting with `:`,
-    // `data:` without a space, `[DONE]` sentinels, etc.).
-    debug!("SSE line: {line:?}");
-
-    // Per the SSE spec the space after `data:` is optional, so accept both
-    // `data: ` and `data:` framings. Also trim a trailing `\r` that some
-    // servers include (CRLF line endings).
-    let Some(data) = line
-        .strip_prefix("data:")
-        .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
-        .map(|rest| rest.strip_suffix('\r').unwrap_or(rest))
-    else {
-        return Ok(());
-    };
+/// Take the payload of one SSE event into the response.
+fn process_event(stream: &mut ResponseStream, data: &str) -> Result<()> {
     debug!("received event data: {data}");
-
-    // The `[DONE]` sentinel is used by the Chat Completions API and by
-    // some proxies in front of the Responses API. It is not valid JSON
-    // (it would fail with "expected value at line 1 column 2"), so skip
-    // it explicitly instead of trying to parse it as an event.
-    if data.trim() == "[DONE]" {
-        debug!("received [DONE] sentinel, ending stream");
-        return Ok(());
-    }
-
-    // Ignore empty data lines (keep-alive / blank separators).
-    if data.trim().is_empty() {
-        return Ok(());
-    }
-
     let event: StreamEvent = serde_json::from_str(data).map_err(|e| {
         warn!("Failed to parse SSE event (raw data: {data:?}): {e}");
         anyhow::anyhow!("Failed to parse SSE event: {e} (raw data: {data:?})")
@@ -948,60 +843,17 @@ mod tests {
     }
 
     #[test]
-    fn test_process_line_ignores_done_sentinel() {
-        // Azure-fronted Responses API deployments emit a trailing `data: [DONE]`
-        // line (the Chat Completions convention) that the native OpenAI
-        // Responses API does not. `[DONE]` is not valid JSON and previously
-        // aborted an already-complete turn with "expected value at line 1
-        // column 2". It must be skipped without error.
-        let callback: StreamingCallback = Box::new(|_chunk| Ok(()));
-
-        let mut stream = ResponseStream::new(Some(&callback));
-
-        // With trailing space (matches SSE framing observed in the logs).
-        process_line(&mut stream, "data: [DONE]").expect("[DONE] sentinel must be ignored");
-        // Without a space after the colon (SSE spec allows the space to be omitted).
-        process_line(&mut stream, "data:[DONE]")
-            .expect("[DONE] sentinel must be ignored even without a space");
-    }
-
-    #[test]
-    fn test_process_line_accepts_data_without_space() {
-        // Per the SSE spec the space after `data:` is optional. Ensure events
-        // framed as `data:{...}` (no space) are parsed just like `data: {...}`.
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let seen_cb = seen.clone();
-        let callback: StreamingCallback = Box::new(move |chunk| {
-            if let StreamingChunk::Text(text) = chunk {
-                seen_cb.lock().unwrap().push_str(text);
-            }
-            Ok(())
-        });
-
-        {
-            let mut stream = ResponseStream::new(Some(&callback));
-            process_line(
-                &mut stream,
-                r#"data:{"type":"response.output_text.delta","delta":"hi"}"#,
-            )
-            .expect("event without a space after data: must parse");
-        }
-
-        assert_eq!(seen.lock().unwrap().as_str(), "hi");
-    }
-
-    #[test]
-    fn test_process_line_error_event_returns_rate_limit_error() {
-        // End-to-end: feed the SSE error event line through process_line and
+    fn test_error_event_returns_rate_limit_error() {
+        // End-to-end: feed the SSE error event through process_event and
         // verify it produces the right typed error so handle_retryable_error
         // will retry it.
         let callback: StreamingCallback = Box::new(|_chunk| Ok(()));
 
         let mut stream = ResponseStream::new(Some(&callback));
 
-        let line = r#"data: {"type":"error","error":{"type":"too_many_requests","code":"too_many_requests","headers":{"x-ms-fe-error":"true"},"message":"Too Many Requests","param":null},"sequence_number":2}"#;
+        let data = r#"{"type":"error","error":{"type":"too_many_requests","code":"too_many_requests","headers":{"x-ms-fe-error":"true"},"message":"Too Many Requests","param":null},"sequence_number":2}"#;
 
-        let result = process_line(&mut stream, line);
+        let result = process_event(&mut stream, data);
         let err = result.expect_err("error event must produce an Err");
         let ctx = err
             .downcast_ref::<ApiErrorContext<ResponsesRateLimitInfo>>()
