@@ -133,8 +133,15 @@ struct CaretBlock {
 
 enum BlockState {
     Parameters,
-    Multiline { name: String, content: String },
-    Array { name: String, elements: Vec<String> },
+    /// The lines of the value so far, blank ones at its start included
+    Multiline {
+        name: String,
+        lines: Vec<String>,
+    },
+    Array {
+        name: String,
+        elements: Vec<String>,
+    },
 }
 
 /// Parse the tool block of `tool_name` that `body`, the text after its
@@ -183,25 +190,22 @@ fn parse_caret_block(body: &str, tool_name: &str, cut_off: bool) -> Result<Caret
                 } else if let Some(captures) = MULTILINE_START.captures(line) {
                     BlockState::Multiline {
                         name: captures[1].to_string(),
-                        content: String::new(),
+                        lines: Vec::new(),
                     }
                 } else {
                     BlockState::Parameters
                 }
             }
-            BlockState::Multiline { name, mut content } => {
+            BlockState::Multiline { name, mut lines } => {
                 let ends_here = MULTILINE_END
                     .captures(line)
                     .is_some_and(|captures| captures[1] == name);
                 if ends_here {
-                    params.entry(name).or_default().push(content);
+                    params.entry(name).or_default().push(lines.join("\n"));
                     BlockState::Parameters
                 } else {
-                    if !content.is_empty() {
-                        content.push('\n');
-                    }
-                    content.push_str(line);
-                    BlockState::Multiline { name, content }
+                    lines.push(line.to_string());
+                    BlockState::Multiline { name, lines }
                 }
             }
             BlockState::Array { name, mut elements } => {
@@ -224,9 +228,12 @@ fn parse_caret_block(body: &str, tool_name: &str, cut_off: bool) -> Result<Caret
     // as content. Only an answer cut off at a token limit explains it.
     let missing = match state {
         BlockState::Parameters => None,
-        BlockState::Multiline { name, content } => {
+        BlockState::Multiline { name, lines } => {
             let closing = format!("--- {name}");
-            params.entry(name.clone()).or_default().push(content);
+            params
+                .entry(name.clone())
+                .or_default()
+                .push(lines.join("\n"));
             Some((name, closing))
         }
         BlockState::Array { name, elements } => {

@@ -690,3 +690,13 @@ fn an_open_value_at_the_output_limit_is_a_cut_off_block() -> Result<()> {
     assert_eq!(requests.len(), 1);
     Ok(())
 }
+
+/// A multi-line value keeps the blank lines it starts with.
+#[test]
+fn leading_blank_lines_of_a_multiline_parameter_are_kept() -> Result<()> {
+    let (requests, _) = extract(
+        "^^^write_file\nproject: test\npath: a.txt\ncontent ---\n\n\nbody\n--- content\n^^^\n",
+    )?;
+    assert_eq!(requests[0].input["content"], "\n\nbody");
+    Ok(())
+}
