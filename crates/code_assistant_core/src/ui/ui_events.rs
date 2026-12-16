@@ -341,7 +341,8 @@ pub enum UiEvent {
     /// is currently enabled for it (see [`McpServerToggle`]).
     UpdateMcpServers { servers: Vec<McpServerToggle> },
     /// App-scoped: the connection state of every MCP server, by config name
-    /// (see [`McpServerHealth`]).
+    /// (see [`McpServerHealth`]). When a project's server shares a global
+    /// server's name, the one whose state changed last is reported.
     McpServerStatusChanged {
         statuses: std::collections::BTreeMap<String, McpServerHealth>,
     },

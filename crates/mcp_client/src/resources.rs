@@ -6,7 +6,7 @@
 //! embedder offers them through its own tools (code-assistant: an
 //! `:mcp:<server>` scope for its file tools).
 
-use crate::client::McpServerConnection;
+use crate::client::{McpServerConnection, Renewal};
 use crate::output::describe_resource;
 use anyhow::Result;
 use rmcp::model::{Resource, ResourceTemplate, Role};
@@ -78,12 +78,22 @@ pub struct ResourceCatalog {
 }
 
 impl ResourceCatalog {
-    /// List a server's resources and templates, both at once. Templates are
+    /// List a server's resources and templates, both at once, recovering the
+    /// session like a tool call (renewing an expired login). Templates are
     /// optional for a server: failing to list them leaves them out.
     pub async fn discover(connection: &McpServerConnection) -> Result<Self> {
+        Self::discover_with(connection, Renewal::Allowed).await
+    }
+
+    /// [`Self::discover`] with the given [`Renewal`]: registration never
+    /// renews a login.
+    pub(crate) async fn discover_with(
+        connection: &McpServerConnection,
+        renewal: Renewal,
+    ) -> Result<Self> {
         let (resources, templates) = tokio::join!(
-            connection.list_resources(),
-            connection.list_resource_templates()
+            connection.list_resources_with(renewal),
+            connection.list_resource_templates_with(renewal)
         );
         let templates = templates
             .inspect_err(|error| {

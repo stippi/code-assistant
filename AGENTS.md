@@ -97,7 +97,10 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   `ToolRegistry` as `mcp__<server>__<tool>`; projects can add servers in a
   `.mcp.json` at the project root
 - The registry is rebuilt from the current config at the start of every
-  agent run (`ToolRegistryProvider` seam)
+  agent run (`ToolRegistryProvider` seam), cached per project behind a
+  fingerprint of the config files and of which OAuth token files exist; a
+  login completed in the app or a restart makes the cached registries stale
+  (a generation counter), a silent token refresh does not
 - Server resources are read through the file tools' `:mcp:<server>` scope
   (`read_files` paths = resource URIs, `list_files` lists them); servers
   travel in the registry's `McpResourceServers` extension into
@@ -109,8 +112,20 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   shows as `McpServerHealth::NeedsLogin` with a *Log in* button in the
   *Tools* menu (`SessionService::login_mcp_server`, also for `.mcp.json`
   servers)
-- `ConfigToolRegistry` tracks each server's connection state
-  (`McpServerHealth`, app-scoped `UiEvent::McpServerStatusChanged`) and
+- Registry builds never renew a login: listings at build time reopen an
+  ended HTTP session with the stored credentials only
+  (`McpServerConnection::list_tools`); a login they find expired is renewed
+  once a session that has the server on asks for a registry
+- Every login inside the app (*Tools* menu, *Settings → MCP*
+  `SessionService::login_global_mcp_server`) goes through
+  `McpServerControl::login`, which answers a waiting request and joins a
+  login already running (`mcp_auth::login_shared`)
+- `ConfigToolRegistry` keeps one state per server
+  (`tools::mcp_server_state`, keyed by name plus transport like the
+  connection pool): connection, health (written from each build's typed
+  outcome, `ConnectionProvider::registered`, and from renewal outcomes) and
+  whether a login is needed; the frontends see it by name
+  (`McpServerHealth`, app-scoped `UiEvent::McpServerStatusChanged`); it
   restarts a server on request (`McpServerControl`,
   `SessionService::restart_mcp_server`) without restarting the app
 - Details: `docs/mcp-client-mode.md`, `docs/project-scoped-mcp-servers.md`

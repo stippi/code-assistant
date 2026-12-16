@@ -103,12 +103,13 @@ axum = "0.7"
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 # The scripted GitHub transport pull request tests read through
 github = { path = "../github", features = ["test-utils"] }
-# An in-process MCP server for the `:mcp:<server>` scope tests
+# In-process MCP servers for the `:mcp:<server>` scope and registry tests
 rmcp = { version = "3.9", default-features = false, features = [
     "base64",
     "client",
     "server",
     "transport-child-process",
+    "transport-streamable-http-server",
 ] }
 # test-util enables the paused clock (`start_paused`) for timer tests
 tokio = { version = "1.48", features = ["full", "test-util"] }
