@@ -954,7 +954,7 @@ impl SessionManager {
         // Just reload from persistence to advance the baseline so future diffs
         // (after the agent finishes) don't see already-streamed content as "new".
         let activity = session_instance.get_activity_state();
-        if !activity.is_terminal() && !activity.is_running_externally() {
+        if !activity.is_terminal() {
             session_instance.reload_from_persistence(&self.persistence)?;
             session_instance.last_ui_synced_path = session_instance.session.active_path.clone();
             session_instance.last_ui_synced_tool_count =
@@ -1161,11 +1161,8 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Start an agent for a session (message must already be added via add_user_message)
-    /// This is the key method - agents run on-demand for specific messages
-    ///
-    /// Convenience method that adds a user message and starts the agent in one call.
-    /// This is for callers that don't need the node_id (e.g., ACP, initial task).
+    /// Add a user message and start the agent for it in one call.
+    /// For callers that don't need the node_id (e.g., ACP, initial task).
     #[allow(clippy::too_many_arguments)]
     pub async fn start_agent_for_message(
         &mut self,
@@ -1902,7 +1899,6 @@ impl SessionManager {
         }
     }
 
-    /// Get a session instance by ID
     /// Record in the stored result of `schedule_wakeup` that wakeup
     /// `wakeup_id` fired, and return the result's new UI data. `None` when
     /// this process armed no such wakeup in the session.
@@ -2036,6 +2032,7 @@ impl SessionManager {
         }))
     }
 
+    /// Get an active session instance by ID.
     pub fn get_session(&self, session_id: &str) -> Option<&SessionInstance> {
         self.active_sessions.get(session_id)
     }
@@ -2745,7 +2742,6 @@ impl SessionManager {
     }
 
     /// Get metadata for a specific session
-    #[allow(dead_code)]
     pub fn get_session_metadata(&self, session_id: &str) -> Result<Option<ChatMetadata>> {
         self.persistence.get_chat_session_metadata(session_id)
     }
@@ -2800,7 +2796,6 @@ impl SessionManager {
 
     /// Get the current context size for the active session
     /// Returns the input tokens + cache reads from the most recent assistant message
-    #[allow(dead_code)]
     pub fn get_current_context_size(&self) -> u32 {
         if let Some(session_id) = &self.active_session_id
             && let Some(session_instance) = self.active_sessions.get(session_id)
@@ -2811,7 +2806,6 @@ impl SessionManager {
     }
 
     /// Calculate total usage for the active session
-    #[allow(dead_code)]
     pub fn get_total_session_usage(&self) -> llm::Usage {
         if let Some(session_id) = &self.active_session_id
             && let Some(session_instance) = self.active_sessions.get(session_id)
@@ -2822,7 +2816,6 @@ impl SessionManager {
     }
 
     /// Get usage data for a specific session
-    #[allow(dead_code)]
     pub fn get_session_usage(&self, session_id: &str) -> Option<(u32, llm::Usage)> {
         if let Some(session_instance) = self.active_sessions.get(session_id) {
             let context_size = session_instance.get_current_context_size();
@@ -2834,7 +2827,6 @@ impl SessionManager {
     }
 
     /// Queue a text-only user message for a running agent session
-    #[allow(dead_code)]
     pub fn queue_user_message(&mut self, session_id: &str, message: String) -> Result<bool> {
         self.queue_user_message_while_running(
             session_id,
@@ -2849,7 +2841,6 @@ impl SessionManager {
 
     /// Check for completed agent tasks and handle their results
     /// This should be called periodically to catch agent failures
-    #[allow(dead_code)]
     pub async fn check_completed_tasks(&mut self) -> Result<()> {
         let mut completed_sessions = Vec::new();
 
@@ -3137,6 +3128,9 @@ mod tests {
             vec![
                 Message::new_user("task"),
                 Message::new_assistant("done").with_usage(usage.clone()),
+                // Its stream was cut short before any usage arrived.
+                Message::new_user("more"),
+                Message::new_assistant("stopped").with_usage(llm::Usage::zero()),
             ],
         );
 

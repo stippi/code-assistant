@@ -4,8 +4,13 @@
 use super::*;
 use crate::execution::RuntimeToolOutput;
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tools_core::AnyOutput;
+
+/// How long a running tool may still take after the run was stopped. Tools
+/// that stop on their own (a sub-agent, an interrupted command) finish within
+/// it; a tool that hangs is abandoned afterwards, so a stop never waits on it.
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(3);
 
 struct Invocation {
     request: ToolRequest,
@@ -69,14 +74,24 @@ impl Invocation {
                 .registry
                 .get(&self.request.name)
                 .expect("authorized tool");
-            match std::panic::AssertUnwindSafe(tool.invoke(&mut context, &mut self.request.input))
-                .catch_unwind()
-                .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!(
-                    "Tool panicked; partial side effects may have occurred. Verify the state before retrying."
-                )),
+            let invoke =
+                std::panic::AssertUnwindSafe(tool.invoke(&mut context, &mut self.request.input))
+                    .catch_unwind();
+            let cancellation = self.cancellation.clone();
+            let abandon = async move {
+                cancellation.cancelled().await;
+                tokio::time::sleep(STOP_GRACE).await;
+            };
+            // Dropping the tool's future ends its work at its next await;
+            // the services it borrowed stay with this invocation.
+            tokio::select! {
+                result = invoke => match result {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "Tool panicked; partial side effects may have occurred. Verify the state before retrying."
+                    )),
+                },
+                () = abandon => Ok(Box::new(RuntimeToolOutput::abandoned()) as Box<dyn AnyOutput>),
             }
         };
         Completion {
@@ -103,9 +118,13 @@ impl Invocation {
 }
 
 impl AgentRuntime {
+    /// Run `requests` and record their results as the next message.
+    /// `cut_off` names a call the provider cut off at a token limit, and
+    /// that limit: it is recorded as not run (see [`super::output_limit`]).
     pub(super) async fn manage_tool_execution(
         &mut self,
         requests: &[ToolRequest],
+        cut_off: Option<(&str, &str)>,
     ) -> Result<LoopFlow> {
         let mut seen = std::collections::HashSet::new();
         for request in requests {
@@ -143,6 +162,18 @@ impl AgentRuntime {
                 if self.cancellation.is_cancelled() {
                     break;
                 }
+                if let Some((id, limit)) = cut_off
+                    && requests[i].id == id
+                {
+                    let output = RuntimeToolOutput::not_started(
+                        super::output_limit::cut_off_tool_call_notice(limit),
+                    );
+                    blocks[i] = Some(
+                        self.commit_completion(Completion::runtime(&requests[i], output))
+                            .await?,
+                    );
+                    continue;
+                }
                 match self.prepare_invocation(&requests[i], detached).await? {
                     Ok(invocation) => pending.push(async move { (i, invocation.run().await) }),
                     Err(completed) => blocks[i] = Some(self.commit_completion(completed).await?),
@@ -150,8 +181,8 @@ impl AgentRuntime {
             }
             // Consume completion order, not request order. A slow sibling must
             // never keep a completed side effect out of the durable checkpoint.
-            // We do not drop active tools on ordinary stop: tools with effects
-            // finish or implement their own cooperative cancellation.
+            // A stop gives active tools `STOP_GRACE` to finish or to stop on
+            // their own; a tool still running after that is abandoned.
             while let Some((i, completed)) = pending.next().await {
                 blocks[i] = Some(self.commit_completion(completed).await?);
             }

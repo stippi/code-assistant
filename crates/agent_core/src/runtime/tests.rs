@@ -1,4 +1,5 @@
 mod dispatch_tests;
+mod output_limit_tests;
 mod tool_loading_tests;
 mod tool_offer_tests;
 
@@ -580,6 +581,7 @@ impl LLMProvider for Scripted {
             content,
             usage: llm::Usage::zero(),
             rate_limit_info: None,
+            stop_reason: None,
         })
     }
 }
@@ -858,6 +860,7 @@ impl LLMProvider for Refusing {
                 content,
                 usage: llm::Usage::zero(),
                 rate_limit_info: None,
+                stop_reason: None,
             }),
             None => {
                 let refusal = anyhow::Error::from(llm::ProviderRefusal {

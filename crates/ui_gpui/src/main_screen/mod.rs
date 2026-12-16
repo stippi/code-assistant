@@ -7,6 +7,7 @@ pub mod right_panel;
 pub(crate) mod selection_guard;
 pub mod session_title;
 mod status_popover;
+mod titlebar_drag;
 mod update_control;
 mod voice_control;
 
@@ -89,7 +90,6 @@ pub struct MainScreen {
     project_sidebar: Entity<SessionSidebar>,
     messages_view: Entity<MessagesView>,
     plan_banner: Entity<plan_banner::PlanBanner>,
-    recent_keystrokes: Vec<gpui_kit::Keystroke>,
     focus_handle: FocusHandle,
     // Project sidebar state
     sidebar_collapsed: bool,
@@ -147,6 +147,8 @@ pub struct MainScreen {
     resize_start_width: f32,
     /// Which side of the right panel a text selection drag started on.
     selection_drag: selection_guard::DragOrigin,
+    /// A held press on empty title bar space, which may move the window.
+    titlebar_press: titlebar_drag::Press,
     /// Cached context token limit for the current model (model_name, limit).
     /// Reloaded when the model changes.
     context_limit_cache: Option<(String, u32)>,
@@ -262,7 +264,6 @@ impl MainScreen {
             session_title,
             _session_title_subscription: session_title_subscription,
             plan_banner,
-            recent_keystrokes: vec![],
             focus_handle: cx.focus_handle(),
             sidebar_collapsed: false, // Project sidebar is visible by default
             current_session_id: None,
@@ -296,6 +297,7 @@ impl MainScreen {
             resize_start_x: 0.0,
             resize_start_width: 0.0,
             selection_drag: Default::default(),
+            titlebar_press: Default::default(),
             context_limit_cache: None,
             _input_area_subscription: input_area_subscription,
             _right_panel_subscription: right_panel_subscription,
@@ -712,19 +714,6 @@ impl MainScreen {
         });
     }
 
-    #[allow(dead_code)]
-    fn on_reset_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut gpui_kit::Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.recent_keystrokes.clear();
-        self.input_area
-            .update(cx, |input_area, cx| input_area.clear(window, cx));
-        cx.notify();
-    }
-
     /// Handle InputArea events
     fn on_input_area_event(
         &mut self,
@@ -939,14 +928,6 @@ impl MainScreen {
                     gpui.cmd_create_worktree(session_id.clone(), branch_name);
                 }
             }
-            InputAreaEvent::WorktreeRefreshRequested => {
-                if let Some(session_id) = &self.current_session_id {
-                    let gpui = cx
-                        .try_global::<Gpui>()
-                        .expect("Failed to obtain Gpui global");
-                    gpui.cmd_list_branches_and_worktrees(session_id.clone());
-                }
-            }
         }
     }
 
@@ -985,8 +966,8 @@ impl MainScreen {
             }
             // The gpui borrow is now dropped, so we can mutably borrow cx.
             // Always reset the view to be safe (clear_current_session_state
-            // already set current_session_id to None, so the view check
-            // in the SessionDeleted response handler will be a no-op).
+            // already set current_session_id to None, so the current-session
+            // check after `cmd_delete_session` succeeds will be a no-op).
             self.messages_view.update(cx, |view, cx| {
                 view.set_current_session_id(None);
                 view.forget_session_scroll(session_id.as_str());
@@ -1631,7 +1612,7 @@ impl MainScreen {
         // restores the editing banner when the draft is in edit mode and clears
         // it otherwise — so switching to a different session never leaves a stale
         // banner behind. The truncated transcript itself is produced directly by
-        // the (edit-aware) `LoadSession` request.
+        // the (edit-aware) session load (`Gpui::cmd_load_session`).
         self.input_area.update(cx, |input_area, cx| {
             input_area.set_content_for_edit(input_value, attachments, editing, window, cx);
         });
@@ -2031,6 +2012,20 @@ impl Render for MainScreen {
             .child(
                 div()
                     .id("custom-titlebar")
+                    // Empty space moves the window; see `titlebar_drag`.
+                    .on_mouse_down(gpui_kit::MouseButton::Left, {
+                        let press = self.titlebar_press.clone();
+                        move |event, window, _| titlebar_drag::on_press(&press, event, window)
+                    })
+                    .child({
+                        let press = self.titlebar_press.clone();
+                        gpui_kit::canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| titlebar_drag::track(press.clone(), window),
+                        )
+                        .absolute()
+                        .size_0()
+                    })
                     .flex_none()
                     .h(px(48.))
                     .w_full()

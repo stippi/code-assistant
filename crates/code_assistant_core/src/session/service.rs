@@ -66,6 +66,11 @@ pub fn default_project_manager_factory() -> ProjectManagerFactory {
 /// fault-injection harnesses supply scripted providers here.
 pub type LlmClientFactory = Arc<dyn Fn(&str) -> Result<Box<dyn llm::LLMProvider>> + Send + Sync>;
 
+/// How long [`SessionService::send_queued_message_now`] waits for the stopped
+/// run to end. Tools get a few seconds to stop before the run abandons them,
+/// so a run that is still going after this is stuck somewhere else.
+const SEND_NOW_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Options for running agents: LLM recording/playback plus the command
 /// executor and project-manager factories.
 #[derive(Clone)]
@@ -898,6 +903,42 @@ impl SessionService {
             )
             .await?;
             Ok(None)
+        })
+        .await
+    }
+
+    /// Answer the queued message now instead of after the run: stop the
+    /// running agent, wait until its run has ended, then start the agent
+    /// again, which takes the queued message first. A tool that does not
+    /// stop is abandoned after a grace period, so a stuck tool does not keep
+    /// the message waiting. Nothing is sent twice: a message the run
+    /// answered before it stopped is no longer queued.
+    pub async fn send_queued_message_now(&self, session_id: String) -> Result<()> {
+        self.request_stop(session_id.clone()).await?;
+        let ended = tokio::time::timeout(SEND_NOW_WAIT, async {
+            while self.is_session_busy(session_id.clone()).await? {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await;
+        match ended {
+            Ok(result) => result?,
+            Err(_) => bail!("The agent did not stop in time. Your message stays queued."),
+        }
+        self.call_session(session_id.clone(), move |ctx| async move {
+            {
+                let manager = ctx.manager.lock().await;
+                let instance = manager
+                    .get_session(&session_id)
+                    .ok_or_else(|| anyhow!("Session {session_id} not found"))?;
+                let queued = instance.pending_message.lock().unwrap().is_some();
+                // Answered already, or a run started meanwhile takes it.
+                if !queued || !instance.get_activity_state().is_terminal() {
+                    return Ok(());
+                }
+            }
+            resume_session_impl(&ctx, &session_id).await
         })
         .await
     }
@@ -2278,8 +2319,9 @@ async fn start_turn_if_idle_impl(
     use crate::session::{TurnDispatch, TurnHandle};
 
     // The idle check and the usage baseline for the outcome's token delta
-    // come from the same lock scope; the actor serializes commands, so no
-    // other dispatch can slip in before the send below.
+    // come from the same lock scope; commands that start a turn in this
+    // session all run in its lane, one after the other, so no other dispatch
+    // can slip in before the send below.
     let baseline_usage = {
         let mut manager = ctx.manager.lock().await;
         manager.ensure_session_loaded(&session_id)?;
@@ -2489,7 +2531,6 @@ async fn resume_session_impl(ctx: &ServiceCtx, session_id: &str) -> Result<()> {
     start_agent_impl(ctx, session_id, RunOptions::default()).await
 }
 
-/// Start the agent loop for a session against its current message history.
 /// The model config an agent run will use: the session's own, referring to
 /// the model by key (sessions from before model keys name it by display
 /// name) — unless it records a model the configuration no longer offers,
@@ -2512,6 +2553,7 @@ fn runnable_model_config(
     SessionModelConfig::new(default_model_name.to_string()).with_effort(session_config.effort)
 }
 
+/// Start the agent loop for a session against its current message history.
 async fn start_agent_impl(ctx: &ServiceCtx, session_id: &str, options: RunOptions) -> Result<()> {
     let mut manager = ctx.manager.lock().await;
     let cancellation = options.cancellation();
@@ -2824,6 +2866,7 @@ mod tests {
                     cache_read_input_tokens: 0,
                 },
                 rate_limit_info: None,
+                stop_reason: None,
             };
             Ok(Box::new(
                 MockLLMProvider::new(vec![Ok(response)]).streaming(),
@@ -2982,6 +3025,74 @@ mod tests {
                 .unwrap()
                 .status,
             TurnStatus::Cancelled
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_now_stops_the_run_and_answers_the_queued_message() {
+        use crate::session::{TurnDispatch, TurnRequest};
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (service, manager) = test_service_with_llm(
+            tmp.path(),
+            Arc::new(move |_| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    // The first run never gets an answer: it is stuck.
+                    Ok(Box::new(PendingLLMProvider::default()))
+                } else {
+                    Ok(Box::new(
+                        MockLLMProvider::new(vec![Ok(create_test_response_text("answered"))])
+                            .streaming(),
+                    ))
+                }
+            }),
+        );
+        let id = service.create_session(None, None).await.unwrap();
+        let TurnDispatch::Started(_stuck) = service
+            .start_turn_if_idle(id.clone(), TurnRequest::text("first"))
+            .await
+            .unwrap()
+        else {
+            panic!("busy")
+        };
+        service
+            .queue_user_message(id.clone(), "do this instead".into(), Vec::new())
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.send_queued_message_now(id.clone()),
+        )
+        .await
+        .expect("send now must not wait for the stuck run")
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while service.is_session_busy(id.clone()).await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let manager = manager.lock().await;
+        let instance = manager.get_session(&id).unwrap();
+        assert!(instance.pending_message.lock().unwrap().is_none());
+        let messages: Vec<String> = FileSessionPersistence::new_with_root_dir(tmp.path().into())
+            .load_chat_session(&id)
+            .unwrap()
+            .unwrap()
+            .get_active_messages_cloned()
+            .iter()
+            .map(|message| format!("{:?}", message.content))
+            .collect();
+        let queued = messages
+            .iter()
+            .position(|m| m.contains("do this instead"))
+            .unwrap_or_else(|| panic!("the queued message is missing: {messages:#?}"));
+        assert!(
+            messages[queued..].iter().any(|m| m.contains("answered")),
+            "{messages:#?}"
         );
     }
 

@@ -314,6 +314,7 @@ fn test_caret_array_parsing() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let parser = crate::tool_dialects::dialect_for(ToolSyntax::Caret);
@@ -362,6 +363,7 @@ fn test_caret_empty_array_parsing() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let parser = crate::tool_dialects::dialect_for(ToolSyntax::Caret);
@@ -401,6 +403,7 @@ fn test_caret_multiple_arrays_parsing() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let parser = crate::tool_dialects::dialect_for(ToolSyntax::Caret);
@@ -456,6 +459,7 @@ fn test_caret_array_with_multiline_parsing() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let parser = crate::tool_dialects::dialect_for(ToolSyntax::Caret);
@@ -520,6 +524,7 @@ fn test_original_caret_issue_reproduction() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let parser = crate::tool_dialects::dialect_for(ToolSyntax::Caret);

@@ -732,7 +732,12 @@ fn test_caret_tool_blocking_with_non_whitespace() {
         "Should get error when trying to emit non-whitespace after complete tool"
     );
 
-    let error_msg = result.unwrap_err().to_string();
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, agent_core::ui::UIError::StopStreaming(_)),
+        "{error}"
+    );
+    let error_msg = error.to_string();
     assert!(
         error_msg.contains("Tool limit reached"),
         "Error should mention tool limit"

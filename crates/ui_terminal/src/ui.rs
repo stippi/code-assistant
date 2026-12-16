@@ -31,11 +31,6 @@ impl TerminalUI {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn get_app_state(&self) -> Arc<Mutex<AppState>> {
-        self.app_state.clone()
-    }
-
     pub fn set_redraw_sender(&self, tx: watch::Sender<()>) {
         let redraw_tx = self.redraw_tx.clone();
         let rt = tokio::runtime::Handle::current();
@@ -615,6 +610,13 @@ impl TerminalUI {
             }
             // Handled by the event bridge, which can switch sessions.
             UiEvent::SessionHandedOff { .. } => {}
+            UiEvent::AnswerCutOff { message } => {
+                // Shown in the error strip until the next request starts.
+                if let Some(renderer) = self.renderer.lock().await.as_ref() {
+                    let mut renderer_guard = renderer.lock().await;
+                    renderer_guard.set_error(message);
+                }
+            }
             UiEvent::ShowTransientStatus { message } => {
                 debug!("Transient status: {}", message);
                 // In the terminal UI, show as a brief info message via the error strip

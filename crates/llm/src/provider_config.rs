@@ -483,14 +483,8 @@ impl ConfigurationSystem {
         }
 
         let json = serde_json::to_string_pretty(&raw)?;
-        std::fs::write(&path, &json)?;
-
-        // Set file permissions to 0600 on Unix (may contain secrets)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        write_private_file(&path, json.as_bytes())
+            .with_context(|| format!("Failed to write providers config: {}", path.display()))?;
 
         info!("Saved providers config to {}", path.display());
         Ok(())
@@ -694,6 +688,53 @@ pub fn edit_format_for_model(model_name: &str) -> EditFormat {
     }
 }
 
+/// Replace `path` with `contents` in one step: written to a temporary file in
+/// the same directory, readable only by the owner (mode 0600 on Unix, the
+/// file may hold secrets), then renamed over `path`. Readers see the old file
+/// or the new one, never a partial write. A symlink at `path` stays: its
+/// target is replaced.
+fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = dir.join(format!(
+        ".{name}.{}.{:08x}.tmp",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = (|| {
+        let mut file = options.open(&temp)?;
+        // The umask may have narrowed the mode further; set it exactly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,5 +917,89 @@ mod tests {
             DiscoveryCache::default(),
         );
         assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_providers_replaces_the_file_with_a_private_one() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(&path, r#"{ "old": { "label": "Old" } }"#).unwrap();
+        // Read-only: writing into the file in place would fail.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+
+        ConfigurationSystem::save_providers_config(Some(&path), |raw| {
+            raw["new"] = serde_json::json!({ "label": "New" });
+            Ok(())
+        })
+        .unwrap();
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_ne!(
+            metadata.ino(),
+            before,
+            "replaced by a rename, not rewritten"
+        );
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["old"]["label"], "Old");
+        assert_eq!(saved["new"]["label"], "New");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["providers.json"], "no temporary file is left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_providers_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config").join("providers.json");
+        ConfigurationSystem::save_providers_config(Some(&path), |raw| {
+            raw["new"] = serde_json::json!({ "label": "New" });
+            Ok(())
+        })
+        .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_providers_through_a_symlink_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles-providers.json");
+        let link = dir.path().join("providers.json");
+        std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        ConfigurationSystem::save_providers_config(Some(&link), |raw| {
+            raw["new"] = serde_json::json!({ "label": "New" });
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&target).unwrap().contains("New"));
+    }
+
+    #[test]
+    fn a_failed_change_leaves_the_providers_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(&path, "{}").unwrap();
+        let result = ConfigurationSystem::save_providers_config(Some(&path), |_| {
+            Err(anyhow::anyhow!("refused"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

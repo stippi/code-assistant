@@ -5,12 +5,13 @@
 //! playback with identical processing logic.
 
 use crate::ApiError;
-use crate::recording::RecordedChunk;
+use crate::recording::{APIRecorder, RecordedChunk};
 use crate::utils::{RESPONSE_START_TIMEOUT, STREAM_IDLE_TIMEOUT, error_chain};
 use anyhow::Result;
 use async_trait::async_trait;
 use reqwest::Response;
 use std::time::{Duration, Instant};
+use tracing::{debug, warn};
 
 /// Trait for streaming chunk sources (real HTTP response or recorded playback)
 ///
@@ -110,6 +111,151 @@ impl Utf8Decoder {
     }
 }
 
+/// The error a streaming callback returns to end the stream early and keep
+/// the answer so far, for example when a text tool dialect has seen a
+/// complete tool call and wants nothing after it. Every client stops reading
+/// on it and returns what streamed until then; [`is_stop_streaming`]
+/// recognises it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct StopStreaming {
+    /// Why the stream ends, for the log.
+    pub reason: String,
+}
+
+impl StopStreaming {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Whether a streaming callback's `error` asks to end the stream: a
+/// [`StopStreaming`] anywhere in its chain, or the text a callback returned
+/// for it before the type existed ("Tool limit reached", in its message or
+/// any cause).
+pub fn is_stop_streaming(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<StopStreaming>() || cause.to_string().contains("Tool limit reached")
+    })
+}
+
+/// Which part of a stream a recorder keeps. Each client keeps what it
+/// recorded before, so recordings stay as they were and play back alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recorded {
+    /// Every line (SSE `event:` lines included).
+    Lines,
+    /// Every `data:` line, prefix included.
+    DataLines,
+    /// The payload of every `data:` line.
+    Payloads,
+}
+
+/// The lines of a chunk stream, decoded as UTF-8 across chunk boundaries.
+/// Yields every non-empty line without its `\n`, the last one also when the
+/// stream ends without a line break.
+pub(crate) struct LineReader<'a> {
+    stream: &'a mut dyn ChunkStream,
+    decoder: Utf8Decoder,
+    buffer: String,
+    ended: bool,
+}
+
+impl<'a> LineReader<'a> {
+    pub(crate) fn new(stream: &'a mut dyn ChunkStream) -> Self {
+        Self {
+            stream,
+            decoder: Utf8Decoder::default(),
+            buffer: String::new(),
+            ended: false,
+        }
+    }
+
+    pub(crate) async fn next_line(&mut self) -> Result<Option<String>> {
+        loop {
+            if let Some(end) = self.buffer.find('\n') {
+                let line: String = self.buffer.drain(..=end).collect();
+                let line = &line[..line.len() - 1];
+                if !line.is_empty() {
+                    return Ok(Some(line.to_string()));
+                }
+                continue;
+            }
+            if self.ended {
+                let rest = std::mem::take(&mut self.buffer);
+                return Ok((!rest.is_empty()).then_some(rest));
+            }
+            match self.stream.next_chunk().await? {
+                Some(chunk) => {
+                    let text = self.decoder.decode(&chunk)?;
+                    self.buffer.push_str(&text);
+                }
+                None => self.ended = true,
+            }
+        }
+    }
+}
+
+/// The `data:` payloads of a server-sent event stream.
+///
+/// Accepts `data:` with and without the space after the colon (the SSE spec
+/// makes it optional) and CRLF line endings; skips other fields (`event:`,
+/// `id:`, comments), empty payloads and the `[DONE]` sentinel that Chat
+/// Completions and some proxies send at the end. A payload spread over
+/// several `data:` lines is not joined: the providers send one per line.
+pub(crate) struct SseReader<'a> {
+    lines: LineReader<'a>,
+    recorder: Option<(&'a APIRecorder, Recorded)>,
+}
+
+impl<'a> SseReader<'a> {
+    pub(crate) fn new(stream: &'a mut dyn ChunkStream) -> Self {
+        Self {
+            lines: LineReader::new(stream),
+            recorder: None,
+        }
+    }
+
+    /// Hand what passes to `recorder`, as `recorded` names.
+    pub(crate) fn record(mut self, recorder: Option<&'a APIRecorder>, recorded: Recorded) -> Self {
+        self.recorder = recorder.map(|recorder| (recorder, recorded));
+        self
+    }
+
+    fn tap(&self, recorded: Recorded, text: &str) {
+        if let Some((recorder, wanted)) = self.recorder
+            && wanted == recorded
+            && let Err(e) = recorder.record_chunk(text)
+        {
+            warn!("Failed to record a stream chunk: {e}");
+        }
+    }
+
+    pub(crate) async fn next_data(&mut self) -> Result<Option<String>> {
+        while let Some(line) = self.lines.next_line().await? {
+            self.tap(Recorded::Lines, &line);
+            let trimmed = line.strip_suffix('\r').unwrap_or(&line);
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                if !trimmed.is_empty() {
+                    debug!("SSE line without data: {trimmed:?}");
+                }
+                continue;
+            };
+            let data = data.strip_prefix(' ').unwrap_or(data);
+            self.tap(Recorded::DataLines, &line);
+            self.tap(Recorded::Payloads, data);
+            let payload = data.trim();
+            if payload.is_empty() || payload == "[DONE]" {
+                continue;
+            }
+            return Ok(Some(data.to_string()));
+        }
+        Ok(None)
+    }
+}
+
 /// Recorded chunk stream for playback
 pub struct PlaybackChunkStream {
     chunks: Vec<RecordedChunk>,
@@ -179,6 +325,102 @@ mod tests {
 
         assert_eq!(decoded, "Grüße 👋");
         assert_eq!(decoder.decode(b"").unwrap(), "");
+    }
+
+    #[test]
+    fn stop_streaming_is_recognised_typed_or_by_its_old_text() {
+        let typed = anyhow::Error::from(StopStreaming::new("done"));
+        assert!(is_stop_streaming(&typed));
+        assert!(is_stop_streaming(
+            &typed.context("Failed to process streaming chunk")
+        ));
+
+        let old = anyhow::anyhow!(
+            "Failed to process streaming chunk: IO error: Tool limit reached - no additional \
+             text after complete tool block allowed"
+        );
+        assert!(is_stop_streaming(&old));
+        let cause = std::io::Error::new(std::io::ErrorKind::InvalidData, "Tool limit reached");
+        assert!(is_stop_streaming(
+            &anyhow::Error::from(cause).context("wrapped")
+        ));
+
+        assert!(!is_stop_streaming(&anyhow::anyhow!("Stream error")));
+    }
+
+    /// A chunk stream handing out `chunks` as they are.
+    struct Chunks(std::collections::VecDeque<Vec<u8>>);
+
+    #[async_trait]
+    impl ChunkStream for Chunks {
+        async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    fn chunks(parts: &[&[u8]]) -> Chunks {
+        Chunks(parts.iter().map(|p| p.to_vec()).collect())
+    }
+
+    async fn payloads(stream: &mut Chunks) -> Vec<String> {
+        let mut reader = SseReader::new(stream);
+        let mut payloads = Vec::new();
+        while let Some(data) = reader.next_data().await.unwrap() {
+            payloads.push(data);
+        }
+        payloads
+    }
+
+    #[tokio::test]
+    async fn sse_reader_yields_data_payloads_in_every_framing() {
+        let mut stream = chunks(&[
+            b"event: a\ndata: {\"n\":1}\n\ndata:{\"n\":2}\r\n\r\n: comment\n",
+            b"data: \n",
+            b"data: [DONE]\ndata:[DONE]\ndata: {\"n\":3}",
+        ]);
+        assert_eq!(
+            payloads(&mut stream).await,
+            [r#"{"n":1}"#, r#"{"n":2}"#, r#"{"n":3}"#]
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_reader_joins_lines_and_characters_split_across_chunks() {
+        let event = "data: {\"text\":\"Grüße\"}\n".as_bytes();
+        // Split inside "data", inside "ü", and before the line break.
+        let (a, rest) = event.split_at(3);
+        let (b, rest) = rest.split_at(14);
+        let (c, d) = rest.split_at(rest.len() - 1);
+        let mut stream = chunks(&[a, b, c, d]);
+        assert_eq!(payloads(&mut stream).await, [r#"{"text":"Grüße"}"#]);
+
+        // A chunk may also start with the rest of a character.
+        let (a, b) = "data: ü\n".as_bytes().split_at(7);
+        let mut stream = chunks(&[a, b]);
+        assert_eq!(payloads(&mut stream).await, ["ü"]);
+    }
+
+    #[tokio::test]
+    async fn sse_reader_records_what_the_client_asks_for() {
+        let body: &[u8] = b"event: a\ndata: {}\n\n";
+        let dir = tempfile::tempdir().unwrap();
+        for (recorded, expected) in [
+            (Recorded::Lines, vec!["event: a", "data: {}"]),
+            (Recorded::DataLines, vec!["data: {}"]),
+            (Recorded::Payloads, vec!["{}"]),
+        ] {
+            let path = dir.path().join(format!("{recorded:?}.json"));
+            let recorder = APIRecorder::new(&path);
+            recorder.start_recording(serde_json::json!({})).unwrap();
+            let mut stream = chunks(&[body]);
+            let mut reader = SseReader::new(&mut stream).record(Some(&recorder), recorded);
+            while reader.next_data().await.unwrap().is_some() {}
+            recorder.end_recording().unwrap();
+            let sessions = crate::recording::PlaybackState::from_file(&path, true).unwrap();
+            let session = sessions.next_session().unwrap();
+            let data: Vec<&str> = session.chunks.iter().map(|c| c.data.as_str()).collect();
+            assert_eq!(data, expected, "{recorded:?}");
+        }
     }
 
     #[test]

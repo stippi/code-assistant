@@ -22,7 +22,6 @@ pub trait AnyOutput: Send + Sync {
     fn is_success(&self) -> bool;
 
     /// Serialize this output to a JSON value
-    #[allow(dead_code)]
     fn to_json(&self) -> Result<serde_json::Value>;
 
     /// Clone this output by serializing and re-parsing it on the concrete

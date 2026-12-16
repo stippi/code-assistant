@@ -866,6 +866,25 @@ impl Tab {
         .await
     }
 
+    /// The inner HTML of the first element matching the CSS `selector`, or
+    /// `None` when nothing matches.
+    pub async fn inner_html(&self, selector: &str) -> Result<Option<String>> {
+        let selector = serde_json::to_string(selector)?;
+        self.bounded("reading the page HTML", self.timeouts().command, async {
+            // An array, since a `null` result comes back as no value at all.
+            let found: Vec<String> = self
+                .page
+                .evaluate(format!(
+                    "(() => {{ const el = document.querySelector({selector}); \
+                     return el ? [el.innerHTML] : []; }})()"
+                ))
+                .await?
+                .into_value()?;
+            Ok(found.into_iter().next())
+        })
+        .await
+    }
+
     /// Go back (`-1`) or forward (`1`) in the tab's history and wait for the
     /// page to settle.
     pub async fn history(&self, delta: i32) -> Result<()> {

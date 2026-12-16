@@ -121,15 +121,16 @@ pub struct RepoReviewData {
     pub scan_state: code_assistant_core::session::ReviewScanState,
 }
 
-// Our main UI struct that implements the UserInterface trait
+// The GPUI frontend's shared state, installed as a GPUI global. It talks to
+// the core through `SessionService` and receives `UiEvent`s from the event
+// stream.
 #[derive(Clone)]
 pub struct Gpui {
     message_queue: Arc<Mutex<Vec<Entity<MessageContainer>>>>,
     plan_state: Arc<Mutex<Option<PlanState>>>,
-    event_sender: Arc<Mutex<async_channel::Sender<UiEvent>>>,
-    event_receiver: Arc<Mutex<async_channel::Receiver<UiEvent>>>,
+    event_sender: async_channel::Sender<UiEvent>,
+    event_receiver: async_channel::Receiver<UiEvent>,
     event_task: Arc<Mutex<Option<gpui_kit::Task<()>>>>,
-    current_request_id: Arc<Mutex<u64>>,
     // UI→core command facade (installed by the wiring before run_app)
     session_service: Arc<Mutex<Option<SessionService>>>,
     // Executor handle for dispatching command futures (set in run_app)
@@ -160,6 +161,9 @@ pub struct Gpui {
 
     // Error state management
     current_error: Arc<Mutex<Option<String>>>,
+    /// Why the viewed session's last answer stops where it does (cut off at
+    /// a token limit), shown in the error banner once the run has ended.
+    answer_notice: Arc<Mutex<Option<String>>>,
     // Transient status notification (auto-dismisses after a few seconds)
     transient_status: Arc<Mutex<Option<String>>>,
 
@@ -217,8 +221,8 @@ pub struct Gpui {
     // Current worktree state (branches + worktrees listing from backend)
     current_worktree_data: Arc<Mutex<Option<WorktreeData>>>,
 
-    // Review panel state (changed-files listing + selected-file diff) mirrored
-    // from the backend for the ReviewView to read during render. The u64 is a
+    // Review panel state (the changed-files listing) mirrored from the
+    // backend for the Review tab to read during render. The u64 is a
     // generation counter bumped on every write so the view can detect changes
     // with a plain integer compare instead of deep-cloning per frame.
     current_review_listing: Arc<Mutex<(u64, Option<ReviewData>)>>,
@@ -467,11 +471,17 @@ impl Gpui {
     /// **Note:** This does NOT update the `MessagesView` entity because that
     /// requires a context (`AsyncApp` or `Context<T>`) which differs between
     /// call sites. Callers must separately reset the messages view.
+    ///
+    /// Open prompts (permissions, questions, the target question) are kept:
+    /// they are tracked per session and stay open in the core whichever
+    /// session is viewed. [`Gpui::forget_session_prompts`] drops those of a
+    /// deleted session.
     fn clear_current_session_state(&self) {
         *self.current_session_id.lock().unwrap() = None;
         self.message_queue.lock().unwrap().clear();
         *self.current_session_activity_state.lock().unwrap() = None;
         *self.current_error.lock().unwrap() = None;
+        *self.answer_notice.lock().unwrap() = None;
         *self.plan_state.lock().unwrap() = None;
         *self.current_model.lock().unwrap() = None;
         *self.current_effort.lock().unwrap() = Default::default();
@@ -480,20 +490,36 @@ impl Gpui {
         *self.current_permission_tier.lock().unwrap() = None;
         self.current_mcp_servers.lock().unwrap().clear();
         self.current_builtin_tools.lock().unwrap().clear();
-        self.pending_permission_requests.lock().unwrap().clear();
-        self.pending_user_questions.lock().unwrap().clear();
-        *self.pending_new_context_target.lock().unwrap() = None;
         *self.current_worktree_data.lock().unwrap() = None;
         self.set_current_review_listing(None);
         *self.current_session_last_usage.lock().unwrap() = None;
         *self.current_session_total_usage.lock().unwrap() = None;
     }
 
+    /// Drop the open prompts of `session_id`, a session that no longer
+    /// exists; those of other sessions stay.
+    fn forget_session_prompts(&self, session_id: &str) {
+        self.pending_permission_requests
+            .lock()
+            .unwrap()
+            .retain(|(asking, _)| asking != session_id);
+        self.pending_user_questions
+            .lock()
+            .unwrap()
+            .retain(|(asking, _)| asking != session_id);
+        let mut target = self.pending_new_context_target.lock().unwrap();
+        if target
+            .as_ref()
+            .is_some_and(|(asking, _)| asking == session_id)
+        {
+            *target = None;
+        }
+    }
+
     pub fn new(stores: stores::Stores) -> Self {
         let message_queue = Arc::new(Mutex::new(Vec::new()));
         let plan_state = Arc::new(Mutex::new(None));
         let event_task = Arc::new(Mutex::new(None::<gpui_kit::Task<()>>));
-        let current_request_id = Arc::new(Mutex::new(0));
 
         // Initialize tool block renderer registry
         {
@@ -517,9 +543,7 @@ impl Gpui {
         }
 
         // Create a channel to send and receive UiEvents
-        let (tx, rx) = async_channel::unbounded::<UiEvent>();
-        let event_sender = Arc::new(Mutex::new(tx));
-        let event_receiver = Arc::new(Mutex::new(rx));
+        let (event_sender, event_receiver) = async_channel::unbounded::<UiEvent>();
 
         Self {
             message_queue,
@@ -527,7 +551,6 @@ impl Gpui {
             event_sender,
             event_receiver,
             event_task,
-            current_request_id,
             session_service: Arc::new(Mutex::new(None)),
             background_executor: Arc::new(Mutex::new(None)),
 
@@ -549,6 +572,7 @@ impl Gpui {
 
             // Error state management
             current_error: Arc::new(Mutex::new(None)),
+            answer_notice: Arc::new(Mutex::new(None)),
             transient_status: Arc::new(Mutex::new(None)),
 
             // Current model selection
@@ -616,7 +640,7 @@ impl Gpui {
 
         cx.set_global(self.clone());
         // Register UI event sender as global for chat components
-        cx.set_global(UiEventSender(self.event_sender.lock().unwrap().clone()));
+        cx.set_global(UiEventSender(self.event_sender.clone()));
 
         let task = self.spawn_event_loop(cx);
         *self.event_task.lock().unwrap() = Some(task);
@@ -773,6 +797,10 @@ impl Gpui {
                             y: px(16.),
                         }),
                     }),
+                    // The custom title bar moves the window itself, so a
+                    // drag in its rename field selects text instead (see
+                    // `main_screen::titlebar_drag`).
+                    app_owns_titlebar_drag: true,
                     ..Default::default()
                 },
                 |window, cx| {
@@ -834,7 +862,7 @@ impl Gpui {
 
     // Helper to add an event to the queue
     fn push_event(&self, event: UiEvent) {
-        let sender = self.event_sender.lock().unwrap().clone();
+        let sender = self.event_sender.clone();
         // Non-blocking send
         if let Err(err) = sender.try_send(event) {
             warn!("Failed to send event via channel: {}", err);
@@ -899,7 +927,7 @@ impl Gpui {
     ///
     /// Used by the filesystem watcher to inject events into the UI loop.
     pub fn event_sender(&self) -> async_channel::Sender<UiEvent> {
-        self.event_sender.lock().unwrap().clone()
+        self.event_sender.clone()
     }
 
     /// Current config generation counter. Incremented each time providers.json

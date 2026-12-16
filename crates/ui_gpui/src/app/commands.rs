@@ -202,6 +202,24 @@ impl Gpui {
         });
     }
 
+    /// Stop the running agent and answer the queued message right away: the
+    /// pending card's "Send now" button.
+    pub(crate) fn cmd_send_queued_message_now(&self, session_id: String) {
+        self.session_stop_requests
+            .lock()
+            .unwrap()
+            .insert(session_id.clone());
+        let Some(service) = self.session_service() else {
+            return;
+        };
+        let gpui = self.clone();
+        self.dispatch(async move {
+            if let Err(e) = service.send_queued_message_now(session_id).await {
+                gpui.display_error(format!("Failed to send the queued message now: {e:#}"));
+            }
+        });
+    }
+
     /// Interrupt (Ctrl-C) the `execute_command` terminal identified by
     /// `tool_id` — the terminal card's stop button. Works for both
     /// foreground (blocking) and background (session-mode) commands.
@@ -241,6 +259,7 @@ impl Gpui {
                 Ok(()) => {
                     // Drop the deleted session's view state
                     gpui.ui_state.lock().unwrap().remove_session(&session_id);
+                    gpui.forget_session_prompts(&session_id);
                     if gpui.is_current_session(&session_id) {
                         gpui.clear_current_session_state();
                     }

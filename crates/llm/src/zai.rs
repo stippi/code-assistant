@@ -3,19 +3,12 @@ use crate::{LLMProvider, StreamingCallback, types::*};
 use anyhow::Result;
 use async_trait::async_trait;
 
-/// Z.ai request customizer
-/// TODO: Determine which fields need to be stripped (if any)
+/// Z.ai request customizer. The API takes the OpenAI Chat Completions
+/// request unchanged, so this does what `DefaultRequestCustomizer` does.
 pub struct ZaiRequestCustomizer;
 
 impl RequestCustomizer for ZaiRequestCustomizer {
-    fn customize_request(&self, request: &mut serde_json::Value) -> Result<()> {
-        // TODO: Uncomment and modify based on testing results
-        // if let Some(obj) = request.as_object_mut() {
-        //     // Remove unsupported fields
-        //     obj.remove("stream_options");
-        //     obj.remove("prompt_cache_key");
-        // }
-        let _ = request; // Silence unused warning for now
+    fn customize_request(&self, _request: &mut serde_json::Value) -> Result<()> {
         Ok(())
     }
 

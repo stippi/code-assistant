@@ -26,7 +26,6 @@ pub enum FileUpdaterError {
 #[derive(Debug, Clone)]
 pub struct MatchRange {
     pub replacement_index: usize,
-    #[allow(dead_code)]
     pub match_index: usize, // For replace_all cases where one replacement has multiple matches
     pub start: usize,
     pub end: usize,
