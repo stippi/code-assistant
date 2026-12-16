@@ -3,6 +3,7 @@
 
 mod handoff;
 mod images;
+mod output_limit;
 #[cfg(test)]
 mod tests;
 mod tool_execution;
@@ -681,6 +682,16 @@ impl AgentRuntime {
                 self.correct_last_assistant_response(&truncated_response)?;
             }
 
+            // The last tool call of an answer cut off at a token limit may
+            // have partial input; it is recorded as not run.
+            let cut_off = output_limit::cut_off_tool_call(
+                &llm_response,
+                &tool_requests,
+                request_id,
+                self.dialect.as_ref(),
+                self.registry.as_ref(),
+            );
+
             match flow {
                 LoopFlow::GetUserInput => {
                     // In on-demand mode, we don't wait for user input
@@ -692,7 +703,13 @@ impl AgentRuntime {
                 LoopFlow::Continue => {
                     if !tool_requests.is_empty() {
                         // Tools were requested, manage their execution
-                        let flow = self.manage_tool_execution(&tool_requests).await?;
+                        let cut_off = cut_off.as_deref().zip(
+                            llm_response
+                                .stop_reason
+                                .as_ref()
+                                .and_then(llm::StopReason::limit_name),
+                        );
+                        let flow = self.manage_tool_execution(&tool_requests, cut_off).await?;
 
                         // Save state after tool executions
                         self.checkpoint()?;
@@ -753,7 +770,20 @@ impl AgentRuntime {
                 }
             }
             Err(e) => {
-                let error_text = Self::format_error_for_user(&e);
+                let mut error_text = Self::format_error_for_user(&e);
+                // A tool block left open at a token limit was cut off, not
+                // malformed.
+                if let Some(limit) = llm_response
+                    .stop_reason
+                    .as_ref()
+                    .and_then(llm::StopReason::limit_name)
+                {
+                    error_text.push_str(&format!(
+                        " Your response reached {limit}, which cut it off; nothing in it was \
+                         run. Send the tool call again in a shorter form, for example split a \
+                         large file write into several smaller edits."
+                    ));
+                }
 
                 let error_msg = if self.dialect.uses_native_tools() {
                     // For native mode, keep text message since parsing errors occur before

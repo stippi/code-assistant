@@ -49,7 +49,10 @@ async fn a_tool_withdrawn_during_the_run_is_refused_but_stays_offered() {
     withdrawals.withdraw("probe");
 
     assert_eq!(offered_names(&f.agent), vec!["probe"]);
-    f.agent.manage_tool_execution(&requests).await.unwrap();
+    f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
     assert!(f.calls.lock().unwrap().is_empty(), "must not be invoked");
     let saved = f.saved.saved();
     let rendered = saved.executions[0]
@@ -93,7 +96,10 @@ async fn the_next_run_drops_a_withdrawn_tool_once_the_cache_expired() {
     );
 
     // A call of it anyway is refused like any withdrawn tool.
-    f.agent.manage_tool_execution(&requests).await.unwrap();
+    f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
     assert!(f.calls.lock().unwrap().is_empty());
 }
 
