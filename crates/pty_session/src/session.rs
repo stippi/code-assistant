@@ -54,6 +54,17 @@ pub struct CollectedOutput {
     pub status: PtySessionStatus,
 }
 
+/// One read of [`PtySession::read_output`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum OutputRead {
+    /// Raw bytes (escape sequences included, not decoded) printed since the
+    /// last read.
+    Output(Vec<u8>),
+    /// The process exited (`None`: no exit code known) and its output has
+    /// been read.
+    Exited(Option<i32>),
+}
+
 /// Receives every raw output chunk of a session as it arrives, for the
 /// whole lifetime of the session — including between tool calls, so a
 /// background process keeps streaming to its terminal card while the agent
@@ -148,7 +159,14 @@ struct Terminator {
     #[cfg(target_family = "unix")]
     pgid: Option<i32>,
     /// Fallback killer (non-unix, or when no pid was reported).
-    killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    killer: Option<Killer>,
+}
+
+/// Kills only the direct child, where no process group can be signalled.
+enum Killer {
+    Pty(Box<dyn portable_pty::ChildKiller + Send + Sync>),
+    /// Asks the pipe path's waiter task to kill the child it owns.
+    Pipe(tokio::sync::mpsc::UnboundedSender<()>),
 }
 
 impl Terminator {
@@ -160,12 +178,18 @@ impl Terminator {
             }
             return;
         }
-        if let Some(killer) = self.killer.as_mut() {
-            if let Err(e) = killer.kill() {
-                warn!("Failed to kill pty session child: {e}");
+        match self.killer.as_mut() {
+            Some(Killer::Pty(killer)) => {
+                if let Err(e) = killer.kill() {
+                    warn!("Failed to kill pty session child: {e}");
+                }
             }
-        } else {
-            warn!("No terminator available for pty session child");
+            Some(Killer::Pipe(kill_tx)) => {
+                let _ = kill_tx.send(());
+            }
+            None => {
+                warn!("No terminator available for pty session child");
+            }
         }
     }
 }
@@ -188,6 +212,8 @@ pub struct PtySession {
     /// The incomplete end of the last window (a character, CRLF or escape
     /// sequence cut by the window's end), decoded with the next window.
     carry: Mutex<Vec<u8>>,
+    /// `read_output` waited for the output that follows the exit.
+    exit_drained: std::sync::atomic::AtomicBool,
     started_at: Instant,
     tty: bool,
 }
@@ -346,11 +372,12 @@ impl PtySession {
             terminator: Mutex::new(Terminator {
                 #[cfg(target_family = "unix")]
                 pgid,
-                killer: Some(killer),
+                killer: Some(Killer::Pty(killer)),
             }),
             _master: Some(Mutex::new(pair.master)),
             _keep_alive: Mutex::new(config.keep_alive),
             carry: Mutex::new(Vec::new()),
+            exit_drained: std::sync::atomic::AtomicBool::new(false),
             started_at: Instant::now(),
             tty: true,
         })
@@ -398,9 +425,19 @@ impl PtySession {
             );
         }
 
+        // The waiter owns the child, so a kill without a process group
+        // (non-unix) is a request to it.
+        let (kill_tx, mut kill_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let waiter_sink = config.output_sink.clone();
         tokio::spawn(async move {
-            let code = child.wait().await.ok().and_then(|status| status.code());
+            let status = tokio::select! {
+                status = child.wait() => status,
+                Some(()) = kill_rx.recv() => {
+                    let _ = child.start_kill();
+                    child.wait().await
+                }
+            };
+            let code = status.ok().and_then(|status| status.code());
             let _ = exit_tx.send(Some(code));
             if let Some(sink) = &waiter_sink {
                 sink.on_exit(code);
@@ -416,11 +453,12 @@ impl PtySession {
             terminator: Mutex::new(Terminator {
                 #[cfg(target_family = "unix")]
                 pgid,
-                killer: None,
+                killer: Some(Killer::Pipe(kill_tx)),
             }),
             _master: None,
             _keep_alive: Mutex::new(config.keep_alive),
             carry: Mutex::new(Vec::new()),
+            exit_drained: std::sync::atomic::AtomicBool::new(false),
             started_at: Instant::now(),
             tty: false,
         })
@@ -600,6 +638,63 @@ impl PtySession {
             window.append(&drained.bytes);
         }
         *omitted_bytes += drained.omitted_bytes;
+    }
+
+    /// Wait until the process printed something or exited, and return the
+    /// raw bytes printed since the last read, or the exit once all output
+    /// was read. For callers that decode and bound the output themselves;
+    /// do not mix with the `collect_output` family, which drains the same
+    /// buffer. Cancel-safe: bytes are only taken when the read returns.
+    pub async fn read_output(&self) -> OutputRead {
+        use std::sync::atomic::Ordering;
+        let mut exit_rx = self.exit_rx.clone();
+        loop {
+            // Arm the notification before draining, as in `collect`.
+            let notified = self.output_notify.notified();
+            let drained = self
+                .buffer
+                .lock()
+                .map(|mut buffer| buffer.take_bytes())
+                .unwrap_or_default();
+            if !drained.bytes.is_empty() {
+                return OutputRead::Output(drained.bytes);
+            }
+            if let Some(code) = *exit_rx.borrow_and_update() {
+                if self.exit_drained.load(Ordering::Acquire) {
+                    return OutputRead::Exited(code);
+                }
+                // Output still in flight when the process exited.
+                tokio::time::sleep(EXIT_OUTPUT_GRACE).await;
+                self.exit_drained.store(true, Ordering::Release);
+                continue;
+            }
+            tokio::select! {
+                _ = notified => {}
+                changed = exit_rx.changed() => {
+                    if changed.is_err() {
+                        return OutputRead::Exited(None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Kill the process group, also after its leader exited: children it
+    /// left behind (a background job ignores Ctrl-C) are ended too. The
+    /// leader's pid is not handed out again while its group has members,
+    /// so the signal reaches no one else. Without process groups
+    /// (non-unix) this kills the direct child while it runs.
+    pub fn kill_process_group(&self) {
+        #[cfg(target_family = "unix")]
+        if let Ok(terminator) = self.terminator.lock()
+            && let Some(pgid) = terminator.pgid
+        {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+            return;
+        }
+        self.terminate();
     }
 
     /// Ask the process to interrupt (Ctrl-C semantics).
@@ -922,6 +1017,89 @@ mod tests {
         let session = PtySession::spawn(shell("printf 'a\\377b\\n'", false)).unwrap();
         let out = session.collect_output(Duration::from_secs(10)).await;
         assert_eq!(out.output, "a\u{fffd}b\n");
+    }
+
+    /// Read with `read_output` until the process exited.
+    async fn read_to_end(session: &PtySession) -> (Vec<u8>, Option<i32>) {
+        let mut raw = Vec::new();
+        let code = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match session.read_output().await {
+                    OutputRead::Output(bytes) => raw.extend_from_slice(&bytes),
+                    OutputRead::Exited(code) => return code,
+                }
+            }
+        })
+        .await
+        .expect("the process should exit");
+        (raw, code)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_output_returns_raw_bytes_then_the_exit() {
+        for tty in [false, true] {
+            let session =
+                PtySession::spawn(shell("printf '\\033[1mbold\\033[0m\\n'; exit 4", tty)).unwrap();
+            let (raw, code) = read_to_end(&session).await;
+            assert!(
+                raw.windows(4).any(|w| w == b"\x1b[1m"),
+                "tty={tty}: {raw:?}"
+            );
+            assert_eq!(code, Some(4), "tty={tty}");
+            // Once exited, it says so at once.
+            assert!(matches!(
+                session.read_output().await,
+                OutputRead::Exited(Some(4))
+            ));
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    fn process_alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Kills a process the test started, by its pid, if a test failed
+    /// before it was gone.
+    #[cfg(target_family = "unix")]
+    struct KillOnDrop(i32);
+
+    #[cfg(target_family = "unix")]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if process_alive(self.0) {
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    async fn wait_until_gone(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    #[cfg(target_family = "unix")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kill_process_group_reaches_children_the_leader_left_behind() {
+        // The shell exits at once; its background child keeps running in
+        // the shell's process group.
+        let session = PtySession::spawn(shell("sleep 30 & echo $!", false)).unwrap();
+        let (raw, _) = read_to_end(&session).await;
+        let pid: i32 = String::from_utf8_lossy(&raw).trim().parse().unwrap();
+        let _cleanup = KillOnDrop(pid);
+        assert!(process_alive(pid), "the child should outlive the shell");
+
+        session.kill_process_group();
+        assert!(wait_until_gone(pid).await, "child {pid} survived");
     }
 
     #[tokio::test(flavor = "multi_thread")]
