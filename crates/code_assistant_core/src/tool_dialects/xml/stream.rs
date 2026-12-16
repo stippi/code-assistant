@@ -14,17 +14,6 @@ pub struct XmlStreamProcessor {
     gate: ToolGate,
 }
 
-// Define tag types we need to process
-enum TagType {
-    None,
-    ThinkingStart,
-    ThinkingEnd,
-    ToolStart,
-    ToolEnd,
-    ParamStart,
-    ParamEnd,
-}
-
 impl XmlStreamProcessor {
     pub fn new(
         ui: Arc<dyn AgentUi>,
@@ -78,10 +67,16 @@ impl StreamProcessorTrait for XmlStreamProcessor {
         &mut self,
         message: &Message,
     ) -> Result<Vec<DisplayFragment>, UIError> {
+        let mut answer = XmlText::new(message.request_id.unwrap_or(self.text.request_id));
         Ok(fragments::message_fragments(
             message,
             &self.hidden_tools,
-            |text| self.extract_fragments_from_text(text, message.request_id),
+            |text| {
+                let mut fragments = Vec::new();
+                answer.push(text, &mut fragments);
+                answer.finish(&mut fragments);
+                fragments
+            },
         ))
     }
 }
@@ -100,223 +95,6 @@ impl XmlStreamProcessor {
         fragments
             .into_iter()
             .try_for_each(|fragment| self.emit_fragment(fragment))
-    }
-
-    /// Detect what kind of tag we're seeing and extract any tag information
-    fn detect_tag(&self, text: &str) -> (TagType, usize, Option<String>) {
-        if text.starts_with("<thinking>") {
-            (TagType::ThinkingStart, 10, None)
-        } else if text.starts_with("</thinking>") {
-            (TagType::ThinkingEnd, 11, None)
-        } else if text.starts_with("<tool:") {
-            if let Some(end_pos) = text.find('>') {
-                let tool_name = if end_pos > 6 {
-                    text[6..end_pos].to_string()
-                } else {
-                    "unknown".to_string()
-                };
-                (TagType::ToolStart, end_pos + 1, Some(tool_name))
-            } else {
-                // Incomplete tool tag
-                (TagType::ToolStart, 0, None)
-            }
-        } else if text.starts_with("</tool:") {
-            if let Some(end_pos) = text.find('>') {
-                (TagType::ToolEnd, end_pos + 1, None)
-            } else {
-                // Incomplete tool end tag
-                (TagType::ToolEnd, 0, None)
-            }
-        } else if text.starts_with("<param:") {
-            if let Some(end_pos) = text.find('>') {
-                let param_name = if end_pos > 7 {
-                    text[7..end_pos].to_string()
-                } else {
-                    "param".to_string()
-                };
-                (TagType::ParamStart, end_pos + 1, Some(param_name))
-            } else {
-                // Incomplete param tag
-                (TagType::ParamStart, 0, None)
-            }
-        } else if text.starts_with("</param:") {
-            if let Some(end_pos) = text.find('>') {
-                (TagType::ParamEnd, end_pos + 1, None)
-            } else {
-                // Incomplete param end tag
-                (TagType::ParamEnd, 0, None)
-            }
-        } else {
-            (TagType::None, 0, None)
-        }
-    }
-
-    /// Extract fragments from text without sending to UI (used for session loading)
-    fn extract_fragments_from_text(
-        &self,
-        text: &str,
-        request_id: Option<u64>,
-    ) -> Vec<DisplayFragment> {
-        let mut fragments = Vec::new();
-
-        // Local state for processing this text (don't modify self.state)
-        let mut local_in_thinking = false;
-        let mut local_in_tool = false;
-        let mut local_in_param = false;
-        let mut local_tool_name = String::new();
-        let mut local_tool_id = String::new();
-        let mut local_param_name = String::new();
-        let mut tool_counter = 0u64;
-
-        let mut current_pos = 0;
-
-        while current_pos < text.len() {
-            if let Some(tag_pos) = text[current_pos..].find('<') {
-                let absolute_tag_pos = current_pos + tag_pos;
-
-                // Process text before tag
-                if tag_pos > 0 {
-                    let pre_tag_text = &text[current_pos..absolute_tag_pos];
-                    let processed_text = pre_tag_text.trim().to_string();
-
-                    if !processed_text.is_empty() {
-                        if local_in_thinking {
-                            fragments.push(DisplayFragment::thinking_text(processed_text));
-                        } else if local_in_param {
-                            fragments.push(DisplayFragment::ToolParameter {
-                                name: local_param_name.clone(),
-                                value: processed_text,
-                                tool_id: local_tool_id.clone(),
-                            });
-                        } else {
-                            fragments.push(DisplayFragment::PlainText(processed_text));
-                        }
-                    }
-                }
-
-                // Detect tag type
-                let tag_slice = &text[absolute_tag_pos..];
-                let (tag_type, tag_len, tag_info) = self.detect_tag(tag_slice);
-
-                if tag_len > 0 {
-                    match tag_type {
-                        TagType::ThinkingStart => {
-                            local_in_thinking = true;
-                            current_pos = absolute_tag_pos + tag_len;
-                        }
-                        TagType::ThinkingEnd => {
-                            local_in_thinking = false;
-                            current_pos = absolute_tag_pos + tag_len;
-                        }
-                        TagType::ToolStart => {
-                            if let Some(tool_name) = tag_info {
-                                local_in_tool = true;
-                                local_tool_name = tool_name;
-                                tool_counter += 1;
-
-                                // Generate consistent tool ID using request_id (same as live streaming)
-                                local_tool_id = if let Some(req_id) = request_id {
-                                    format!("tool-{req_id}-{tool_counter}")
-                                } else {
-                                    // Fallback for messages without request_id
-                                    String::new()
-                                };
-
-                                fragments.push(DisplayFragment::tool_name(
-                                    local_tool_name.clone(),
-                                    local_tool_id.clone(),
-                                ));
-                            }
-                            current_pos = absolute_tag_pos + tag_len;
-                        }
-                        TagType::ToolEnd => {
-                            // Only add ToolEnd fragment if we're in a tool and have a valid tool ID
-                            if local_in_tool && !local_tool_id.is_empty() {
-                                fragments.push(DisplayFragment::ToolEnd {
-                                    id: local_tool_id.clone(),
-                                });
-                            }
-                            // Always reset tool state when we see any tool end tag
-                            local_in_tool = false;
-                            local_tool_name.clear();
-                            local_tool_id.clear();
-                            current_pos = absolute_tag_pos + tag_len;
-                        }
-                        TagType::ParamStart => {
-                            if let Some(param_name) = tag_info {
-                                local_in_param = true;
-                                local_param_name = param_name;
-                            }
-                            current_pos = absolute_tag_pos + tag_len;
-                        }
-                        TagType::ParamEnd => {
-                            local_in_param = false;
-                            local_param_name.clear();
-                            current_pos = absolute_tag_pos + tag_len;
-                        }
-                        TagType::None => {
-                            // Not a recognized tag, process as regular character
-                            let char_len = tag_slice.chars().next().map_or(1, |c| c.len_utf8());
-                            let char_text = &text[absolute_tag_pos..absolute_tag_pos + char_len];
-
-                            if local_in_thinking {
-                                fragments
-                                    .push(DisplayFragment::thinking_text(char_text.to_string()));
-                            } else if local_in_param {
-                                fragments.push(DisplayFragment::ToolParameter {
-                                    name: local_param_name.clone(),
-                                    value: char_text.to_string(),
-                                    tool_id: local_tool_id.clone(),
-                                });
-                            } else {
-                                fragments.push(DisplayFragment::PlainText(char_text.to_string()));
-                            }
-                            current_pos = absolute_tag_pos + char_len;
-                        }
-                    }
-                } else {
-                    // Incomplete tag, process as regular character
-                    let char_len = tag_slice.chars().next().map_or(1, |c| c.len_utf8());
-                    let char_text = &text[absolute_tag_pos..absolute_tag_pos + char_len];
-
-                    if local_in_thinking {
-                        fragments.push(DisplayFragment::thinking_text(char_text.to_string()));
-                    } else if local_in_param {
-                        fragments.push(DisplayFragment::ToolParameter {
-                            name: local_param_name.clone(),
-                            value: char_text.to_string(),
-                            tool_id: local_tool_id.clone(),
-                        });
-                    } else {
-                        fragments.push(DisplayFragment::PlainText(char_text.to_string()));
-                    }
-                    current_pos = absolute_tag_pos + char_len;
-                }
-            } else {
-                // No more tags, process remaining text
-                let remaining = &text[current_pos..];
-                if !remaining.is_empty() {
-                    let processed_text = remaining.trim().to_string();
-
-                    if !processed_text.is_empty() {
-                        if local_in_thinking {
-                            fragments.push(DisplayFragment::thinking_text(processed_text));
-                        } else if local_in_param {
-                            fragments.push(DisplayFragment::ToolParameter {
-                                name: local_param_name.clone(),
-                                value: processed_text,
-                                tool_id: local_tool_id.clone(),
-                            });
-                        } else {
-                            fragments.push(DisplayFragment::PlainText(processed_text));
-                        }
-                    }
-                }
-                current_pos = text.len();
-            }
-        }
-
-        fragments
     }
 }
 
@@ -387,8 +165,9 @@ fn tag_at(text: &str) -> TagAt {
 }
 
 /// Answer text in the XML syntax, parsed as it streams in. Each tag starts
-/// a new text segment: a newline after the tag is dropped, as is
-/// whitespace before the next tag and at the end of the text.
+/// a new text segment: whitespace after a thinking tag is dropped, one
+/// newline after other tags, and whitespace before the next tag and at the
+/// end of the text.
 struct XmlText {
     request_id: u64,
     /// The tool blocks so far, numbering their ids
@@ -424,14 +203,22 @@ impl XmlText {
             let before: String = self.pending.drain(..lt).collect();
             self.show(&before, out);
             let entered = match tag_at(&self.pending) {
-                TagAt::Tag(tag, len) => self.enter(tag, out).then_some(len),
+                TagAt::Tag(tag, len) => {
+                    // Thinking around answer text is trimmed; parameter
+                    // values keep their indentation
+                    let leading = match tag {
+                        Tag::ThinkingStart | Tag::ThinkingEnd => LeadingWhitespace::DropAll,
+                        _ => LeadingWhitespace::DropNewline,
+                    };
+                    self.enter(tag, out).then_some((len, leading))
+                }
                 TagAt::Partial => return,
                 TagAt::None => None,
             };
             match entered {
-                Some(len) => {
+                Some((len, leading)) => {
                     self.pending.drain(..len);
-                    self.segment = TextSegment::new(LeadingWhitespace::DropNewline);
+                    self.segment = TextSegment::new(leading);
                 }
                 // Not a tag, or a parameter tag outside a tool
                 None => {

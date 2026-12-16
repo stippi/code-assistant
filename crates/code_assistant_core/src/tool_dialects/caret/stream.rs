@@ -89,10 +89,16 @@ impl StreamProcessorTrait for CaretStreamProcessor {
         &mut self,
         message: &Message,
     ) -> Result<Vec<DisplayFragment>, UIError> {
+        let mut answer = CaretText::new(message.request_id.unwrap_or(self.text.request_id));
         Ok(fragments::message_fragments(
             message,
             &self.hidden_tools,
-            |text| self.extract_fragments_from_text(text, message.request_id),
+            |text| {
+                let mut fragments = Vec::new();
+                answer.push(text, &mut fragments);
+                answer.finish(&mut fragments);
+                fragments
+            },
         ))
     }
 }
@@ -111,167 +117,6 @@ impl CaretStreamProcessor {
         fragments
             .into_iter()
             .try_for_each(|fragment| self.emit_fragment(fragment))
-    }
-
-    /// Extract fragments from text without sending to UI (used for session loading)
-    fn extract_fragments_from_text(
-        &self,
-        text: &str,
-        request_id: Option<u64>,
-    ) -> Vec<DisplayFragment> {
-        let mut fragments = Vec::new();
-        let lines: Vec<&str> = text.lines().collect();
-        let mut current_pos = 0;
-        let mut tool_counter = 1;
-        let request_id = request_id.unwrap_or(1);
-
-        while current_pos < lines.len() {
-            // Look for tool start pattern: ^^^tool_name on its own line
-            if let Some(tool_start_idx) = self.find_tool_start(&lines[current_pos..]) {
-                let absolute_tool_start = current_pos + tool_start_idx;
-
-                // Add any plain text before the tool block
-                if tool_start_idx > 0 {
-                    let plain_text_lines = &lines[current_pos..absolute_tool_start];
-                    let plain_text = plain_text_lines.join("\n");
-                    if !plain_text.trim().is_empty() {
-                        fragments.push(DisplayFragment::PlainText(plain_text));
-                    }
-                }
-
-                // Parse the tool block
-                if let Some((tool_fragments, tool_end_idx)) =
-                    self.parse_tool_block(&lines[absolute_tool_start..], request_id, tool_counter)
-                {
-                    fragments.extend(tool_fragments);
-                    current_pos = absolute_tool_start + tool_end_idx + 1; // +1 to skip the ^^^ line
-                    tool_counter += 1;
-                } else {
-                    // No valid tool block found, treat as plain text
-                    fragments.push(DisplayFragment::PlainText(
-                        lines[absolute_tool_start].to_string(),
-                    ));
-                    current_pos = absolute_tool_start + 1;
-                }
-            } else {
-                // No more tool blocks, add remaining lines as plain text
-                let remaining_lines = &lines[current_pos..];
-                let remaining_text = remaining_lines.join("\n");
-                if !remaining_text.trim().is_empty() {
-                    fragments.push(DisplayFragment::PlainText(remaining_text));
-                }
-                break;
-            }
-        }
-
-        fragments
-    }
-
-    /// Find the next tool start pattern in the given lines
-    /// Returns the relative index of the line containing ^^^tool_name
-    fn find_tool_start(&self, lines: &[&str]) -> Option<usize> {
-        for (idx, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-            if TOOL_START.is_match(trimmed) {
-                return Some(idx);
-            }
-        }
-        None
-    }
-
-    /// Parse a complete tool block starting from ^^^tool_name
-    /// Returns (fragments, end_line_index) where end_line_index is the index of the closing ^^^
-    fn parse_tool_block(
-        &self,
-        lines: &[&str],
-        request_id: u64,
-        tool_counter: u64,
-    ) -> Option<(Vec<DisplayFragment>, usize)> {
-        if lines.is_empty() {
-            return None;
-        }
-
-        // First line should be ^^^tool_name
-        let first_line = lines[0].trim();
-        if let Some(caps) = TOOL_START.captures(first_line) {
-            let tool_name = caps.get(1).unwrap().as_str();
-            let tool_id = format!("tool-{request_id}-{tool_counter}");
-
-            // Find the closing ^^^
-            let mut tool_end_idx = None;
-            for (idx, line) in lines.iter().enumerate().skip(1) {
-                if line.trim() == "^^^" {
-                    tool_end_idx = Some(idx);
-                    break;
-                }
-            }
-
-            if let Some(end_idx) = tool_end_idx {
-                let mut fragments = Vec::new();
-
-                // Add tool name fragment
-                fragments.push(DisplayFragment::tool_name(
-                    tool_name.to_string(),
-                    tool_id.clone(),
-                ));
-
-                // Parse parameters between start and end
-                let param_lines = &lines[1..end_idx];
-                let param_content = param_lines.join("\n");
-                let params = self.parse_tool_parameters(&param_content);
-
-                for (name, value) in params {
-                    fragments.push(DisplayFragment::ToolParameter {
-                        name,
-                        value,
-                        tool_id: tool_id.clone(),
-                    });
-                }
-
-                // Add tool end fragment
-                fragments.push(DisplayFragment::ToolEnd { id: tool_id });
-
-                return Some((fragments, end_idx));
-            }
-        }
-
-        None
-    }
-    fn parse_tool_parameters(&self, content: &str) -> Vec<(String, String)> {
-        let mut params = Vec::new();
-        let mut lines = content.lines().peekable();
-        while let Some(line) = lines.next() {
-            if let Some((key, value)) = line.split_once(':') {
-                let key = key.trim().to_string();
-                let value = value.trim();
-                if value == "[" {
-                    let mut elements = vec![];
-                    for element_line in lines.by_ref() {
-                        if element_line.trim() == "]" {
-                            break;
-                        }
-                        elements.push(format!("\"{}\"", element_line.trim()));
-                    }
-                    params.push((key, format!("[{}]", elements.join(","))));
-                } else {
-                    params.push((key, value.to_string()));
-                }
-            } else if let Some(caps) = MULTILINE_START.captures(line) {
-                let param_name = caps.get(1).unwrap().as_str();
-                let mut content = String::new();
-                for content_line in lines.by_ref() {
-                    if let Some(end_caps) = MULTILINE_END.captures(content_line)
-                        && end_caps.get(1).is_some_and(|m| m.as_str() == param_name)
-                    {
-                        break;
-                    }
-                    content.push_str(content_line);
-                    content.push('\n');
-                }
-                params.push((param_name.to_string(), content.trim_end().to_string()));
-            }
-        }
-        params
     }
 }
 

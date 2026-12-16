@@ -73,6 +73,15 @@ impl TestUI {
                 true
             }
 
+            // Merge the deltas of one reasoning summary item
+            (
+                DisplayFragment::ReasoningSummaryDelta(last_delta),
+                DisplayFragment::ReasoningSummaryDelta(new_delta),
+            ) => {
+                last_delta.push_str(new_delta);
+                true
+            }
+
             // No other fragments can be merged
             _ => false,
         }

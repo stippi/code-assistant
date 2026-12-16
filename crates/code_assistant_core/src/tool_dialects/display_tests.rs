@@ -4,7 +4,7 @@
 use crate::types::ToolSyntax;
 use crate::ui::streaming::test_utils::{TestUI, hidden_tools};
 use crate::ui::streaming::{DisplayFragment, StreamProcessorTrait, create_stream_processor};
-use llm::StreamingChunk;
+use llm::{ContentBlock, Message, MessageContent, StreamingChunk};
 use std::sync::Arc;
 
 const ALL_SYNTAXES: [ToolSyntax; 3] = [ToolSyntax::Native, ToolSyntax::Xml, ToolSyntax::Caret];
@@ -312,4 +312,182 @@ fn text_shows_the_same_however_the_stream_is_cut() {
 fn a_tool_tag_without_its_end_is_text_after_a_while() {
     let text = format!("<tool:{}", "x".repeat(200));
     assert_eq!(stream_text(ToolSyntax::Xml, &[&text]), [plain(&text)]);
+}
+
+/// The chunks a provider streams `message` as, its text cut by `cut`.
+/// Images have no chunk: they are left out of the parity samples.
+fn chunks_of(message: &Message, cut: &dyn Fn(&str) -> Vec<String>) -> Vec<StreamingChunk> {
+    let MessageContent::Structured(blocks) = &message.content else {
+        panic!("samples are structured")
+    };
+    let mut chunks = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Thinking { thinking, .. } => {
+                chunks.extend(cut(thinking).into_iter().map(StreamingChunk::Thinking));
+            }
+            ContentBlock::RedactedThinking { summary, .. } => {
+                chunks.push(StreamingChunk::ReasoningStarted);
+                for llm::ReasoningSummaryItem::SummaryText { text } in summary {
+                    chunks.push(StreamingChunk::ReasoningSummaryStart);
+                    chunks.extend(
+                        cut(text)
+                            .into_iter()
+                            .map(StreamingChunk::ReasoningSummaryDelta),
+                    );
+                }
+                chunks.push(StreamingChunk::ReasoningComplete);
+            }
+            ContentBlock::Text { text, .. } => {
+                chunks.extend(cut(text).into_iter().map(StreamingChunk::Text));
+            }
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
+                chunks.push(StreamingChunk::InputJson {
+                    content: String::new(),
+                    tool_name: Some(name.clone()),
+                    tool_id: Some(id.clone()),
+                });
+                chunks.extend(cut(&input.to_string()).into_iter().map(|content| {
+                    StreamingChunk::InputJson {
+                        content,
+                        tool_name: None,
+                        tool_id: None,
+                    }
+                }));
+            }
+            other => panic!("no chunk streams {other:?}"),
+        }
+    }
+    chunks.push(StreamingChunk::StreamingComplete);
+    chunks
+}
+
+/// `fragments` merged the way a UI merges them as they arrive.
+fn merged(fragments: Vec<DisplayFragment>) -> Vec<DisplayFragment> {
+    let ui = TestUI::new();
+    for fragment in &fragments {
+        crate::ui::UserInterface::display_fragment(&ui, fragment).unwrap();
+    }
+    ui.get_fragments()
+}
+
+/// Stored answers of each syntax, as the agent stores them: the text of
+/// text syntaxes ends after the last tool block that runs.
+fn parity_samples(syntax: ToolSyntax) -> Vec<Message> {
+    let texts: &[&str] = match syntax {
+        ToolSyntax::Native => &[
+            "Hello\n\nworld\n",
+            "Ends with <",
+            "a < b and c > d",
+            "<thinking>hm</thinking>\nAnswer here",
+            "Some text <thinking>inner\n</thinking> after",
+            "Grüße 😀 aus Köln\n\n- eins\n- zwei  \nEnde",
+        ],
+        ToolSyntax::Xml => &[
+            "Hello\n\nworld\n",
+            "Ends with <",
+            "a < b and c > d, <tool:a",
+            "<thinking>hm</thinking>\nAnswer here",
+            "Grüße 😀 aus Köln\n\n- eins\n- zwei  \nEnde",
+            "I'll read.\n<tool:read_files>\n<param:project>p</param:project>\n<param:paths>a.rs</param:paths>\n</tool:read_files>",
+            "Text <tool:read_files>\n<param:project>p</param:project>\n</tool:read_files>\nThen more.",
+            "Write:\n<tool:write_file>\n<param:project>p</param:project>\n<param:path>a.rs</param:path>\n<param:content>\nfn main() {\n    x < y;\n}\n</param:content>\n</tool:write_file>",
+            "Cut:\n<tool:execute_command>\n<param:project>test</param:project>\n<param:command_line>rm -rf bu",
+            "Plan:\n<tool:update_plan>\n<param:entries>[]</param:entries>\n</tool:update_plan>\nDone.",
+            "<param:x>outside</param:x> a tool",
+        ],
+        ToolSyntax::Caret => &[
+            "Hello\n\nworld\n",
+            "Ends with ^^",
+            "Grüße 😀 aus Köln\n\n- eins\n- zwei  \nEnde",
+            "Mid-line ^^^read_files\nis no tool",
+            "I'll read.\n^^^read_files\nproject: p\npaths: [\na.rs\n]\n^^^",
+            "Text\n^^^read_files\nproject: p\n^^^\n\nThen more.",
+            "Write:\n^^^write_file\nproject: p\npath: a.rs\ncontent ---\nfn main() {\n\n    x;\n}\n--- content\n^^^",
+            "Cut:\n^^^execute_command\nproject: test\ncommand_line: rm -rf bu",
+            "Plan:\n^^^update_plan\nentries: [\nx\n]\n^^^\nDone.",
+        ],
+    };
+    let mut samples: Vec<Message> = texts
+        .iter()
+        .map(|text| {
+            Message::new_assistant_content(vec![ContentBlock::new_text(*text)]).with_request_id(42)
+        })
+        .collect();
+    samples.push(
+        Message::new_assistant_content(vec![
+            ContentBlock::new_thinking("Let me think", "sig"),
+            ContentBlock::new_redacted_thinking("r1", vec!["Summary"], "data"),
+            ContentBlock::new_text("Answer"),
+        ])
+        .with_request_id(42),
+    );
+    if syntax == ToolSyntax::Native {
+        samples.push(
+            Message::new_assistant_content(vec![
+                ContentBlock::new_text("I'll read.\n"),
+                ContentBlock::new_tool_use(
+                    "toolu_1",
+                    "read_files",
+                    serde_json::json!({"project": "p", "paths": ["a.rs", "b.rs"]}),
+                ),
+                ContentBlock::new_tool_use(
+                    "toolu_2",
+                    "update_plan",
+                    serde_json::json!({"entries": []}),
+                ),
+            ])
+            .with_request_id(42),
+        );
+    }
+    samples
+}
+
+/// What a stored answer shows equals what it showed while it streamed,
+/// however the stream was cut. Differences that remain by design, and
+/// are left out of the samples:
+/// - Durations of thinking and tool calls come from the stored
+///   timestamps; a streaming answer has none yet.
+/// - Images arrive with the stored message only.
+/// - `ReasoningStarted` marks what a live answer is busy with; a stored
+///   one shows its reasoning summary without it.
+/// - A native tool call shows its object and array values as the model
+///   wrote them while streaming, compact JSON once stored (the samples
+///   stream compact JSON). A call cut off at the output limit is stored
+///   with the input the client could parse, often none.
+#[test]
+fn a_stored_answer_shows_what_it_showed_while_streaming() {
+    for syntax in ALL_SYNTAXES {
+        for message in parity_samples(syntax) {
+            let (mut loader, _ui) = processor(syntax);
+            let loaded = merged(loader.extract_fragments_from_message(&message).unwrap());
+            let text: String = match &message.content {
+                MessageContent::Structured(blocks) => blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+                MessageContent::Text(text) => text.clone(),
+            };
+            for index in 0..splittings(&text).len() {
+                let cut = |part: &str| {
+                    splittings(part).swap_remove(index.min(splittings(part).len() - 1))
+                };
+                let (mut streamer, ui) = processor(syntax);
+                for chunk in chunks_of(&message, &cut) {
+                    streamer.process(&chunk).unwrap();
+                }
+                let streamed: Vec<_> = ui
+                    .get_fragments()
+                    .into_iter()
+                    .filter(|fragment| *fragment != DisplayFragment::ReasoningStarted)
+                    .collect();
+                assert_eq!(streamed, loaded, "{syntax:?}, cut #{index} of {text:?}");
+            }
+        }
+    }
 }

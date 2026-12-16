@@ -126,9 +126,10 @@ impl TextSegment {
 }
 
 /// The fragments that show a stored `message`. `answer_text` turns the text
-/// of one block of an assistant message into fragments; that part depends
-/// on the tool syntax. Messages the user wrote show their text as typed,
-/// then their images.
+/// of one block of an assistant message into fragments, as the stream
+/// processor of the tool syntax showed it while it streamed (tool blocks
+/// of hidden tools included: they are left out here). Messages the user
+/// wrote show their text as typed, then their images.
 pub fn message_fragments(
     message: &Message,
     hidden_tools: &HiddenTools,
@@ -137,11 +138,16 @@ pub fn message_fragments(
     if message.role == MessageRole::User {
         return user_message_fragments(message);
     }
+    let mut hidden = HiddenToolFilter::new(hidden_tools.clone());
     let blocks = match &message.content {
-        MessageContent::Text(text) => return answer_text(text),
+        MessageContent::Text(text) => {
+            return answer_text(text)
+                .into_iter()
+                .filter_map(|fragment| hidden.apply(fragment))
+                .collect();
+        }
         MessageContent::Structured(blocks) => blocks,
     };
-    let mut hidden = HiddenToolFilter::new(hidden_tools.clone());
     let mut fragments = Vec::new();
     for block in blocks {
         let duration_seconds = block.duration().map(|d| d.as_secs_f64());
@@ -152,7 +158,11 @@ pub fn message_fragments(
                     duration_seconds,
                 });
             }
-            ContentBlock::Text { text, .. } => fragments.extend(answer_text(text)),
+            ContentBlock::Text { text, .. } => fragments.extend(
+                answer_text(text)
+                    .into_iter()
+                    .filter_map(|fragment| hidden.apply(fragment)),
+            ),
             ContentBlock::ToolUse {
                 id, name, input, ..
             } => {
