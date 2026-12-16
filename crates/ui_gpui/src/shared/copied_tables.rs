@@ -7,7 +7,7 @@
 //! selected: it drops the rows and columns that are empty throughout, makes
 //! the first remaining row the header when the real header was not
 //! selected, and turns what is left into plain text when that is a single
-//! row or a single cell.
+//! row or a single cell (without the escape of `\|`).
 //!
 //! Only a table spelled as the text view writes it is touched (see
 //! [`copied_width`]); other lines that look like table rows, such as a
@@ -80,6 +80,11 @@ fn copied_width(rows: &[Vec<String>]) -> Option<usize> {
     (is_delimiter && rest.iter().all(|row| row.len() <= width)).then_some(width)
 }
 
+/// A cell's text as plain text: `\|` was only escaped for the table.
+fn plain(cell: &str) -> String {
+    cell.replace("\\|", "|")
+}
+
 /// The text of `row`'s cell in `column`; empty past its end.
 fn cell(row: &[String], column: usize) -> &str {
     row.get(column).map_or("", String::as_str)
@@ -121,9 +126,15 @@ fn tidy_table(lines: &[&str]) -> Vec<String> {
     };
     match (data.as_slice(), columns.as_slice()) {
         // One cell: just its text.
-        ([only], [column]) => vec![cell(only, *column).to_owned()],
+        ([only], [column]) => vec![plain(cell(only, *column))],
         // One row: its cells, separated by tabs.
-        ([only], _) => vec![kept(only).join("\t")],
+        ([only], _) => vec![
+            kept(only)
+                .iter()
+                .map(|cell| plain(cell))
+                .collect::<Vec<_>>()
+                .join("\t"),
+        ],
         _ => {
             let alignment: Vec<String> = columns
                 .iter()
@@ -187,6 +198,15 @@ mod tests {
     fn one_row_becomes_tab_separated_and_one_cell_plain() {
         assert_eq!(tidy("| | |\n| :-- | :-- |\n| a | 1 |\n| | |"), "a\t1");
         assert_eq!(tidy("| | |\n| :-- | :-- |\n| | 1 |\n| | |"), "1");
+    }
+
+    #[test]
+    fn plain_cells_lose_the_escape_of_their_pipes() {
+        assert_eq!(
+            tidy("| | |\n| :-- | :-- |\n| a \\| b | `c` |\n| | |"),
+            "a | b\t`c`"
+        );
+        assert_eq!(tidy("| | |\n| :-- | :-- |\n| | a \\| b |"), "a | b");
     }
 
     #[test]
