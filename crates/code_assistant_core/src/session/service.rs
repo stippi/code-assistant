@@ -2729,7 +2729,7 @@ fn schedule_agent_impl(
                             session: run_session_config,
                             model: Some(session_config),
                             task,
-                            sub_agent_llm: runtime.llm_client_factory.clone(),
+                            sub_agent_llm: runtime.side_client_factory(),
                             github: Some(github),
                         },
                     )

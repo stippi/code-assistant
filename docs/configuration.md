@@ -245,6 +245,12 @@ Completions API; playback only with `anthropic` and `openai-responses`.
 With any other provider creating the client fails with an error, instead of
 sending real requests or dropping the recording.
 
+A recording holds the requests of the session's own agent. During playback
+nothing else talks to a provider: sub-agents (`spawn_agent`) and the
+auto-mode reviewer fail with an error naming playback (in auto mode the
+call is then put to you), the goal controller (`/goal`) does not start, and
+voice mode refuses to connect.
+
 </details>
 
 <details>
