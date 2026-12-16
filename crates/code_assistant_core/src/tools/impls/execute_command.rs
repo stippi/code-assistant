@@ -66,6 +66,10 @@ pub struct ExecuteCommandOutput {
     /// stop button); `output` is what it printed until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// The command ran into its timeout (in seconds) and was ended;
+    /// `output` is what it printed until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out_after_secs: Option<u64>,
 }
 
 // Render implementation for output formatting
@@ -79,6 +83,8 @@ impl Render for ExecuteCommandOutput {
             )
         } else if self.stopped {
             format!("Command stopped by the user: {}", self.command_line)
+        } else if self.timed_out_after_secs.is_some() {
+            format!("Command timed out: {}", self.command_line)
         } else if self.success {
             format!("Command executed successfully: {}", self.command_line)
         } else {
@@ -99,6 +105,10 @@ impl Render for ExecuteCommandOutput {
             formatted.push_str(
                 "Status: Stopped by the user before it finished; the output below is what it printed until then\n",
             );
+        } else if let Some(secs) = self.timed_out_after_secs {
+            formatted.push_str(&format!(
+                "Status: Timed out after {secs} s and was ended; the output below is what it printed until then\n"
+            ));
         } else if self.success {
             formatted.push_str("Status: Success\n");
         } else {
@@ -351,9 +361,12 @@ impl Tool for ExecuteCommandTool {
                 Some(&sandbox_request),
             )
             .await;
-        let stopped = result
-            .as_ref()
-            .is_ok_and(|r| r.interruption == Some(command_executor::Interruption::Stop));
+        let interruption = result.as_ref().ok().and_then(|r| r.interruption);
+        let stopped = interruption == Some(command_executor::Interruption::Stop);
+        let timed_out_after_secs = match interruption {
+            Some(command_executor::Interruption::Timeout(timeout)) => Some(timeout.as_secs()),
+            _ => None,
+        };
 
         // Always stop tracking the cancel flag, whether the command
         // succeeded, failed, or was interrupted.
@@ -373,6 +386,7 @@ impl Tool for ExecuteCommandTool {
             running: false,
             notify_on_exit: false,
             stopped,
+            timed_out_after_secs,
         })
     }
 }
@@ -591,6 +605,7 @@ impl ExecuteCommandTool {
                     running: true,
                     notify_on_exit,
                     stopped: false,
+                    timed_out_after_secs: None,
                 }
             }
             pty_session::PtySessionStatus::Exited(code) => ExecuteCommandOutput {
@@ -604,6 +619,7 @@ impl ExecuteCommandTool {
                 running: false,
                 notify_on_exit: false,
                 stopped: false,
+                timed_out_after_secs: None,
             },
         };
 
@@ -665,6 +681,7 @@ mod tests {
             running: false,
             notify_on_exit: false,
             stopped: false,
+            timed_out_after_secs: None,
         };
 
         let mut tracker = ResourcesTracker::new();
@@ -689,6 +706,7 @@ mod tests {
             running: false,
             notify_on_exit: false,
             stopped: false,
+            timed_out_after_secs: None,
         };
 
         let mut tracker = ResourcesTracker::new();
@@ -819,6 +837,34 @@ mod tests {
         assert!(result.stopped);
         assert!(!result.success);
         assert_eq!(result.output, "partial");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_command_says_so_and_keeps_its_output() -> Result<()> {
+        let mut fixture =
+            ToolTestFixture::with_command_responses(vec![Ok(CommandOutput::interrupted(
+                command_executor::Interruption::Timeout(std::time::Duration::from_secs(300)),
+                None,
+                "compiling...",
+            ))]);
+        let mut context = fixture.context();
+        let mut input = blocking_input("make");
+        input.project = "test".to_string();
+
+        let result = ExecuteCommandTool.execute(&mut context, &mut input).await?;
+
+        assert!(!result.stopped);
+        assert_eq!(result.timed_out_after_secs, Some(300));
+        assert_eq!(result.status(), "Command timed out: make");
+        let rendered = result.render(&mut ResourcesTracker::new());
+        assert!(
+            rendered.starts_with(
+                "Status: Timed out after 300 s and was ended; the output below is what it printed until then\n"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("compiling..."), "{rendered}");
         Ok(())
     }
 

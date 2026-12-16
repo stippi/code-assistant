@@ -18,7 +18,7 @@ use crate::{
     CommandExecutor, CommandOutput, Interruption, PtySpawnSpec, SandboxCommandRequest,
     StreamingCallback,
 };
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use pty_session::{PtySession, PtySessionStatus, PtySpawnConfig};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -53,6 +53,15 @@ pub(crate) async fn run_pty_streaming(
     working_dir: Option<&PathBuf>,
     callback: Option<&dyn StreamingCallback>,
 ) -> Result<CommandOutput> {
+    run_pty_streaming_with_timeout(spec, working_dir, callback, DEFAULT_TIMEOUT).await
+}
+
+async fn run_pty_streaming_with_timeout(
+    spec: PtySpawnSpec,
+    working_dir: Option<&PathBuf>,
+    callback: Option<&dyn StreamingCallback>,
+    timeout: Duration,
+) -> Result<CommandOutput> {
     let mut config = PtySpawnConfig::from_argv(spec.argv);
     config.env = spec.env;
     config.keep_alive = spec.keep_alive;
@@ -79,7 +88,7 @@ pub(crate) async fn run_pty_streaming(
         let _ = callback.on_terminal_attached(BACKEND_TERMINAL_ID);
     }
 
-    let deadline = tokio::time::Instant::now() + DEFAULT_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut output = String::new();
 
     loop {
@@ -152,12 +161,21 @@ pub(crate) async fn run_pty_streaming(
             PtySessionStatus::Running => {
                 if tokio::time::Instant::now() >= deadline {
                     session.interrupt();
-                    let _ = session.collect_output(Duration::from_millis(500)).await;
+                    let collected = session.collect_output(Duration::from_millis(500)).await;
+                    output.push_str(&collected.output);
                     session.terminate();
+                    let exit_code = match collected.status {
+                        PtySessionStatus::Exited(code) => code,
+                        PtySessionStatus::Running => None,
+                    };
                     if let Some(callback) = callback {
-                        let _ = callback.on_terminal_exit(None);
+                        let _ = callback.on_terminal_exit(exit_code);
                     }
-                    return Err(anyhow!("Command timed out after {DEFAULT_TIMEOUT:?}"));
+                    return Ok(CommandOutput::interrupted(
+                        Interruption::Timeout(timeout),
+                        exit_code,
+                        output,
+                    ));
                 }
             }
         }
@@ -288,6 +306,28 @@ mod tests {
         assert!(!result.success);
         assert_eq!(result.exit_code, Some(2));
         assert!(result.output.contains("boom"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timeout_returns_the_output_so_far() -> Result<()> {
+        let result = run_pty_streaming_with_timeout(
+            PtySpawnSpec::shell("echo before-timeout; sleep 30"),
+            None,
+            None,
+            Duration::from_secs(1),
+        )
+        .await?;
+        assert_eq!(
+            result.interruption,
+            Some(Interruption::Timeout(Duration::from_secs(1)))
+        );
+        assert!(!result.success);
+        assert!(
+            result.output.contains("before-timeout"),
+            "{:?}",
+            result.output
+        );
         Ok(())
     }
 
