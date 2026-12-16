@@ -585,11 +585,51 @@ impl RateLimitHandler for ResponsesRateLimitInfo {
     }
 }
 
-/// Convert an SSE `error` event payload into an `anyhow::Error` that flows through
-/// the standard retry pipeline (`handle_retryable_error`).
+/// The provider error a Responses API error names, by its `type` and `code`;
+/// both are optional. One classification for `error` events,
+/// `response.failed` events and the WebSocket client's error frames, so a
+/// code is treated the same wherever it arrives.
 ///
-/// In particular, `too_many_requests` / `rate_limit_exceeded` errors are mapped
-/// to `ApiError::RateLimit` so the regular 429 backoff/retry logic kicks in.
+/// Rate limits and server errors are transient and flow into the client's
+/// retry pipeline. Every other code (`context_length_exceeded`,
+/// `insufficient_quota`, `invalid_prompt`, …) fails the same way again, so it
+/// becomes `ApiError::InvalidRequest`, which is not retried; the agent loop
+/// recognises `context_length_exceeded` in the message and compacts.
+pub(crate) fn response_error(error_type: &str, code: &str, message: &str) -> ApiError {
+    let message = if message.is_empty() {
+        "the response failed"
+    } else {
+        message
+    };
+    let error_msg = if error_type.is_empty() && code.is_empty() {
+        message.to_string()
+    } else if error_type == code || code.is_empty() {
+        format!("{error_type}: {message}")
+    } else if error_type.is_empty() {
+        format!("{code}: {message}")
+    } else {
+        format!("{error_type} ({code}): {message}")
+    };
+
+    let is = |names: &[&str]| names.contains(&error_type) || names.contains(&code);
+    if is(&[
+        "too_many_requests",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+    ]) {
+        ApiError::RateLimit(error_msg)
+    } else if is(&["overloaded_error", "server_is_overloaded"]) {
+        ApiError::Overloaded(error_msg)
+    } else if is(&["server_error", "internal_server_error"]) {
+        ApiError::ServiceError(error_msg)
+    } else {
+        ApiError::InvalidRequest(error_msg)
+    }
+}
+
+/// Convert an SSE `error` event payload into an `anyhow::Error` that flows through
+/// the standard retry pipeline (`handle_retryable_error`), classified by
+/// [`response_error`].
 ///
 /// Unlike HTTP 429 responses, stream-level error events do not carry a
 /// `retry-after` header. These errors typically originate from a frontend/edge
@@ -609,44 +649,14 @@ fn stream_error_to_api_error(payload: Option<StreamErrorPayload>) -> anyhow::Err
         code: None,
         message: None,
     });
-
-    let error_type = payload.error_type.unwrap_or_default();
-    let code = payload.code.unwrap_or_default();
-    let message = payload
-        .message
-        .unwrap_or_else(|| "stream error".to_string());
-
-    let error_msg = if error_type.is_empty() && code.is_empty() {
-        message.clone()
-    } else if error_type == code || code.is_empty() {
-        format!("{error_type}: {message}")
-    } else if error_type.is_empty() {
-        format!("{code}: {message}")
-    } else {
-        format!("{error_type} ({code}): {message}")
-    };
-
-    let is_rate_limit = matches!(
-        error_type.as_str(),
-        "too_many_requests" | "rate_limit_exceeded" | "rate_limit_error"
-    ) || matches!(
-        code.as_str(),
-        "too_many_requests" | "rate_limit_exceeded" | "rate_limit_error"
+    let error = response_error(
+        payload.error_type.as_deref().unwrap_or_default(),
+        payload.code.as_deref().unwrap_or_default(),
+        payload.message.as_deref().unwrap_or("stream error"),
     );
 
-    let is_overloaded = matches!(error_type.as_str(), "overloaded_error" | "server_error")
-        || matches!(code.as_str(), "overloaded_error" | "server_error");
-
-    let api_error = if is_rate_limit {
-        ApiError::RateLimit(error_msg)
-    } else if is_overloaded {
-        ApiError::Overloaded(error_msg)
-    } else {
-        ApiError::ServiceError(error_msg)
-    };
-
     ApiErrorContext {
-        error: api_error,
+        error,
         rate_limits: Some(ResponsesRateLimitInfo {
             retry_after: Some(STREAM_ERROR_BASE_RETRY_DELAY),
         }),
@@ -655,13 +665,7 @@ fn stream_error_to_api_error(payload: Option<StreamErrorPayload>) -> anyhow::Err
 }
 
 /// Convert the `response` object of a `response.failed` event into an error
-/// naming the provider's code and message.
-///
-/// Rate limits and server errors are transient and flow into the client's
-/// retry pipeline. Every other code (`context_length_exceeded`,
-/// `insufficient_quota`, `invalid_prompt`, …) fails the same way again, so it
-/// becomes `ApiError::InvalidRequest`, which is not retried; the agent loop
-/// recognises `context_length_exceeded` in the message and compacts.
+/// naming the provider's code and message, classified by [`response_error`].
 fn failed_response_error(response: Option<&serde_json::Value>) -> anyhow::Error {
     let error = response.and_then(|r| r.get("error"));
     let field = |name: &str| {
@@ -670,24 +674,8 @@ fn failed_response_error(response: Option<&serde_json::Value>) -> anyhow::Error 
             .and_then(|v| v.as_str())
             .unwrap_or_default()
     };
-    let code = field("code");
-    let message = match field("message") {
-        "" => "the response failed",
-        message => message,
-    };
-    let error_msg = if code.is_empty() {
-        message.to_string()
-    } else {
-        format!("{code}: {message}")
-    };
-
-    let api_error = match code {
-        "rate_limit_exceeded" => ApiError::RateLimit(error_msg),
-        "server_error" => ApiError::ServiceError(error_msg),
-        _ => ApiError::InvalidRequest(error_msg),
-    };
     ApiErrorContext {
-        error: api_error,
+        error: response_error("", field("code"), field("message")),
         rate_limits: Some(ResponsesRateLimitInfo::default()),
     }
     .into()
@@ -2369,7 +2357,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stream_error_unknown_maps_to_service_error() {
+    fn test_stream_error_with_an_unknown_code_is_not_retried() {
         let payload = StreamErrorPayload {
             error_type: Some("some_other_error".to_string()),
             code: Some("oops".to_string()),
@@ -2380,13 +2368,15 @@ mod tests {
         let ctx = err
             .downcast_ref::<ApiErrorContext<ResponsesRateLimitInfo>>()
             .unwrap();
+        // Like an unknown code in `response.failed`: it fails the same way
+        // again, so the client does not retry it.
         match &ctx.error {
-            ApiError::ServiceError(msg) => {
+            ApiError::InvalidRequest(msg) => {
                 assert!(msg.contains("some_other_error"));
                 assert!(msg.contains("oops"));
                 assert!(msg.contains("something went wrong"));
             }
-            other => panic!("Expected ApiError::ServiceError, got {other:?}"),
+            other => panic!("Expected ApiError::InvalidRequest, got {other:?}"),
         }
     }
 
@@ -2667,6 +2657,51 @@ mod tests {
             matches!(failed_stream_api_error(&error), ApiError::ServiceError(_)),
             "{error:#}"
         );
+    }
+
+    fn error_event(error_type: &str, code: &str, message: &str) -> serde_json::Value {
+        serde_json::json!({"type": "error",
+            "error": {"type": error_type, "code": code, "message": message}})
+    }
+
+    /// An `error` event names its cause like a `response.failed` event, and
+    /// the same code is classified the same way in both.
+    #[tokio::test]
+    async fn test_error_events_are_classified_like_failed_responses() {
+        for (code, transient) in [
+            ("context_length_exceeded", false),
+            ("insufficient_quota", false),
+            ("invalid_prompt", false),
+            ("rate_limit_exceeded", true),
+            ("server_error", true),
+        ] {
+            let failed = stream_events(&[failed_event(code, "x")]).await.unwrap_err();
+            let in_stream = stream_events(&[error_event("invalid_request_error", code, "x")])
+                .await
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(failed_stream_api_error(&failed)),
+                std::mem::discriminant(failed_stream_api_error(&in_stream)),
+                "{code}: {failed:#} vs. {in_stream:#}"
+            );
+            let given_up = crate::utils::handle_retryable_error::<ResponsesRateLimitInfo>(
+                in_stream,
+                0,
+                &crate::RetryPolicy {
+                    max_retries: 0,
+                    max_delay_secs: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                given_up.is::<crate::retry::RetriesExhausted>(),
+                transient,
+                "{code}: {given_up:#}"
+            );
+            assert!(format!("{given_up:#}").contains(code), "{given_up:#}");
+        }
     }
 
     #[tokio::test]
