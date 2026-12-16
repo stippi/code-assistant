@@ -6,12 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use web::{BrowserTimeouts, WebPage};
 
-// Input type for the web_fetch tool
+// Input type for the web_fetch tool. Unknown fields are ignored, such as a
+// `selectors` list in stored calls.
 #[derive(Deserialize, Serialize)]
 pub struct WebFetchInput {
     pub url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selectors: Option<Vec<String>>,
 }
 
 // Output type
@@ -62,7 +61,6 @@ impl Tool for WebFetchTool {
         let description = concat!(
             "Fetch and extract content from a web page.\n",
             "This tool downloads the specified web page and converts its content to a readable format.\n",
-            "Optionally, you can provide CSS selectors to extract specific sections of the page.\n",
             "The tool handles various formats and cleans up the output to provide readable content that ",
             "can be used for further analysis."
         );
@@ -76,13 +74,6 @@ impl Tool for WebFetchTool {
                         "examples": ["https://example.com/docs"],
                         "type": "string",
                         "description": "URL of the web page to fetch"
-                    },
-                    "selectors": {
-                        "type": "array",
-                        "description": "Optional CSS selectors to extract specific content",
-                        "items": {
-                            "type": "string"
-                        }
                     }
                 },
                 "required": ["url"]
@@ -161,6 +152,31 @@ mod tests {
         let rendered = output.render(&mut tracker);
 
         assert!(rendered.contains("Failed to fetch page: Connection failed"));
+    }
+
+    #[test]
+    fn the_spec_offers_only_the_url() {
+        let spec = WebFetchTool.spec();
+        let properties = spec.parameters_schema["properties"].as_object().unwrap();
+        assert_eq!(properties.keys().collect::<Vec<_>>(), ["url"]);
+        assert!(!spec.description.contains("selector"));
+    }
+
+    /// Calls stored by earlier versions may carry `selectors`; they still
+    /// load, and so does a call with any other unknown field.
+    #[test]
+    fn calls_with_selectors_or_unknown_fields_still_load() {
+        let input: WebFetchInput = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "selectors": ["main", ".content"],
+            "something_else": 1
+        }))
+        .unwrap();
+        assert_eq!(input.url, "https://example.com");
+        assert_eq!(
+            serde_json::to_value(&input).unwrap(),
+            json!({"url": "https://example.com"})
+        );
     }
 
     /// Outputs stored by earlier versions carry a `metadata` object; they
