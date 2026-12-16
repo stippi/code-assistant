@@ -251,3 +251,23 @@ async fn an_answer_without_content_at_the_output_limit_fails_without_a_retry() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_handoff_cut_off_at_the_output_limit_fails_the_compaction() {
+    let (mut f, llm, _) = agent(vec![answer(
+        vec![ContentBlock::new_text("## Progress\nWe changed the par")],
+        StopReason::OutputLimit,
+    )]);
+
+    let error = f.agent.perform_compaction().await.unwrap_err();
+
+    assert!(error.to_string().contains("output limit"), "{error:#}");
+    assert_eq!(llm.requests.lock().unwrap().len(), 1);
+    assert!(
+        f.agent
+            .message_history()
+            .iter()
+            .all(|message| !message.is_compaction_summary),
+        "no cut summary replaces the context"
+    );
+}

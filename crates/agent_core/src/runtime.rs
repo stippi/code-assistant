@@ -1166,7 +1166,8 @@ impl AgentRuntime {
     /// `prompt` is appended as a user message; without one, the history must
     /// already end with the request. The request keeps the tool definitions
     /// so the cached prompt prefix stays valid; a model that answers with
-    /// tool calls instead of text is asked once more.
+    /// tool calls instead of text is asked once more. A handoff cut off at a
+    /// token limit is an error.
     pub async fn generate_handoff(&mut self, prompt: Option<&str>) -> Result<String> {
         let mut messages = self.render_tool_results_in_messages();
         // The handoff must fit the image limit the compaction is for. The
@@ -1191,6 +1192,19 @@ impl AgentRuntime {
                 append_text(last, HANDOFF_TOOL_CALL_REMINDER);
             }
             let (response, _) = self.get_non_streaming_response(request).await?;
+            // A handoff cut off at a token limit would replace the context
+            // with part of what the model meant to hand over.
+            if let Some(limit) = response
+                .stop_reason
+                .as_ref()
+                .and_then(llm::StopReason::limit_name)
+            {
+                anyhow::bail!(
+                    "The model's handoff text was cut off: it reached {limit}, so the \
+                     conversation was left as it is. Try again with a lower effort, or \
+                     continue in a fresh context with /new."
+                );
+            }
             if let Some(text) = Self::handoff_text(&response.content) {
                 return Ok(text);
             }
