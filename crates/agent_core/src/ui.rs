@@ -20,6 +20,9 @@ pub enum ToolStatus {
 pub enum UIError {
     #[error("IO error: {0}")]
     IOError(#[from] std::io::Error),
+    /// End the stream and keep the answer so far (see [`llm::StopStreaming`]).
+    #[error(transparent)]
+    StopStreaming(#[from] llm::StopStreaming),
 }
 
 /// Fragments for display in UI components
@@ -198,6 +201,10 @@ pub enum AgentUiEvent {
         duration_seconds: Option<f64>,
         images: Vec<ImageData>,
     },
+    /// The model's last answer was cut off at a token limit and the turn
+    /// ended with it (no tool call to run). `message` tells the user why
+    /// the answer stops where it does.
+    AnswerCutOff { message: String },
     /// Show a brief, auto-dismissing status notification
     /// (e.g. "Stream interrupted — retrying").
     ShowTransientStatus { message: String },

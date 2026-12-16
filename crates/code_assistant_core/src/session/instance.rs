@@ -455,9 +455,11 @@ impl SessionInstance {
     /// Ask the running agent to stop at its next streaming checkpoint.
     /// Pending permission requests resolve as denied and an open target
     /// question is dropped, so the agent does not stay blocked waiting for
-    /// an answer.
+    /// an answer. Running foreground commands are interrupted; any other
+    /// tool still running after a grace period is abandoned by the run.
     pub fn request_stop(&self) {
         self.cancellation.cancel();
+        self.terminal_interrupts.request_all();
         self.stop_requested
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.pending_permission_requests.deny_all();
@@ -528,25 +530,9 @@ impl SessionInstance {
         self.set_activity_state(SessionActivityState::Idle);
     }
 
-    /// Get the current context size occupied by the most recent assistant
-    /// message. All token categories count: input and cache-write tokens are
-    /// both part of the prompt, cache-read tokens were replayed from the cache
-    /// into the prompt, and the output tokens become part of the prompt on the
-    /// next request.
+    /// The context size of the last request whose usage is known.
     pub fn get_current_context_size(&self) -> u32 {
-        // Find the most recent assistant message with usage data
-        for message in self.session.get_active_messages().iter().rev() {
-            if matches!(message.role, llm::MessageRole::Assistant)
-                && let Some(usage) = &message.usage
-            {
-                return usage
-                    .input_tokens
-                    .saturating_add(usage.cache_creation_input_tokens)
-                    .saturating_add(usage.cache_read_input_tokens)
-                    .saturating_add(usage.output_tokens);
-            }
-        }
-        0
+        self.get_last_usage().context_tokens()
     }
 
     /// Calculate total usage across the entire session
@@ -565,16 +551,18 @@ impl SessionInstance {
         total
     }
 
-    /// Get usage from the most recent assistant message
+    /// Usage of the most recent assistant message that reports any: an
+    /// answer whose stream was cut short has none.
     fn get_last_usage(&self) -> llm::Usage {
-        for message in self.session.get_active_messages().iter().rev() {
-            if matches!(message.role, llm::MessageRole::Assistant)
-                && let Some(usage) = &message.usage
-            {
-                return usage.clone();
-            }
-        }
-        llm::Usage::zero()
+        self.session
+            .get_active_messages()
+            .iter()
+            .rev()
+            .filter(|message| matches!(message.role, llm::MessageRole::Assistant))
+            .filter_map(|message| message.usage.as_ref())
+            .find(|usage| usage.context_tokens() > 0)
+            .cloned()
+            .unwrap_or_else(llm::Usage::zero)
     }
 
     /// The session-list entry describing the current state of this session.

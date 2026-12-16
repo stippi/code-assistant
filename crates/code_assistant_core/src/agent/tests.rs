@@ -524,12 +524,14 @@ async fn test_context_compaction_inserts_summary() -> Result<()> {
             cache_read_input_tokens: 0,
         },
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let idle_response = LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let mock_llm = MockLLMProvider::new(vec![Ok(idle_response), Ok(summary_response)]);
@@ -663,16 +665,19 @@ async fn test_compaction_reminds_about_active_skills() -> Result<()> {
             cache_read_input_tokens: 0,
         },
         rate_limit_info: None,
+        stop_reason: None,
     };
     let summary_response = LLMResponse {
         content: vec![ContentBlock::new_text("Summary of recent work")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
     let idle_response = LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let mock_llm = MockLLMProvider::new(vec![
@@ -764,12 +769,14 @@ async fn test_compaction_prompt_not_persisted_in_history() -> Result<()> {
             cache_read_input_tokens: 0,
         },
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let idle_response = LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let mock_llm = MockLLMProvider::new(vec![Ok(idle_response), Ok(summary_response)]);
@@ -889,12 +896,14 @@ async fn test_context_compaction_uses_only_messages_after_previous_summary() -> 
             cache_read_input_tokens: 0,
         },
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let idle_response = LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let mock_llm = MockLLMProvider::new(vec![Ok(idle_response), Ok(summary_response)]);
@@ -1292,6 +1301,7 @@ fn test_update_tool_call_in_text_with_offsets() -> Result<()> {
         content: vec![ContentBlock::new_text(original_text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let (parsed_tools, _) =
@@ -1375,6 +1385,7 @@ fn test_update_tool_call_in_text_caret_syntax() -> Result<()> {
         content: vec![ContentBlock::new_text(original_text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let (parsed_tools, _) =
@@ -2251,6 +2262,7 @@ async fn test_prompt_too_long_fallback_drops_exchange_and_compacts() -> Result<(
                 cache_read_input_tokens: 0,
             },
             rate_limit_info: None,
+            stop_reason: None,
         }),
         // Second (popped second): prompt too long error
         Err(anyhow::anyhow!(
@@ -2685,6 +2697,7 @@ fn text_response(text: &str) -> LLMResponse {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     }
 }
 
@@ -2693,6 +2706,7 @@ fn idle_response() -> LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     }
 }
 
@@ -2892,6 +2906,7 @@ async fn test_compaction_retries_once_when_the_model_answers_with_tool_calls() -
         )],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
     let (mut agent, mock_llm) = compaction_test_agent(vec![
         Ok(idle_response()),
@@ -2930,6 +2945,7 @@ async fn test_compaction_fails_when_the_model_never_answers_with_text() -> Resul
         )],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
     let (mut agent, _) = compaction_test_agent(vec![Ok(tool_only()), Ok(tool_only())]);
     agent.append_message(Message::new_user("Original request"))?;
@@ -3122,5 +3138,134 @@ async fn name_session_is_withdrawn_once_the_user_named_the_session() -> Result<(
     assert_eq!(*is_error, Some(true));
     assert!(content.contains("has been disabled"), "{content:?}");
     assert_eq!(agent.app_state().session_name, "");
+    Ok(())
+}
+
+/// A response cut off at the output limit, in a text tool dialect.
+fn cut_off_text(text: &str) -> LLMResponse {
+    LLMResponse {
+        stop_reason: Some(StopReason::OutputLimit),
+        ..create_test_response_text(text)
+    }
+}
+
+/// Run one turn in `syntax` whose first answer is `first`, and return the
+/// requests and the commands that ran.
+async fn run_text_dialect_turn(
+    syntax: ToolSyntax,
+    first: LLMResponse,
+) -> Result<(Vec<LLMRequest>, Vec<crate::mocks::CapturedCommand>)> {
+    let mock_llm = MockLLMProvider::new(vec![Ok(create_test_response_text("Ok.")), Ok(first)]);
+    let mock_llm_ref = mock_llm.clone();
+    let executor = create_command_executor_mock();
+    let components = AgentComponents::new(
+        Box::new(mock_llm),
+        Arc::new(MockProjectManager::new()),
+        Arc::new(executor.clone()),
+        Arc::new(MockUI::default()),
+        Box::new(NoOpStatePersistence),
+        crate::tools::test_registry(),
+    );
+    let session_config = SessionConfig {
+        init_path: Some(PathBuf::from("./test_path")),
+        initial_project: String::new(),
+        tool_syntax: syntax,
+        use_diff_blocks: false,
+        sandbox_policy: SandboxPolicy::DangerFullAccess,
+        ..SessionConfig::default()
+    };
+    let mut agent = Agent::new(components, session_config);
+    agent.disable_naming_reminders();
+    agent.append_message(Message::new_user("Clean up"))?;
+    agent.run_single_iteration().await?;
+    Ok((
+        mock_llm_ref.get_requests(),
+        executor.get_captured_commands(),
+    ))
+}
+
+fn last_message_text(request: &LLMRequest) -> String {
+    match &request.messages.last().unwrap().content {
+        MessageContent::Text(text) => text.clone(),
+        MessageContent::Structured(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.clone()),
+                ContentBlock::ToolResult { content, .. } => Some(content.text_content().into()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// The caret parser takes a block without its closing fence as complete;
+/// at the output limit such a block is cut off and must not run.
+#[tokio::test]
+async fn test_caret_tool_block_cut_off_at_the_limit_is_not_run() -> Result<()> {
+    let (requests, commands) = run_text_dialect_turn(
+        ToolSyntax::Caret,
+        cut_off_text("Removing the build output:\n^^^execute_command\nproject: test\ncommand_line: rm -rf bu"),
+    )
+    .await?;
+
+    assert!(commands.is_empty(), "{commands:?}");
+    assert_eq!(requests.len(), 2);
+    let result = last_message_text(&requests[1]);
+    assert!(
+        result.contains("output limit") && result.contains("not run"),
+        "{result}"
+    );
+    Ok(())
+}
+
+/// The XML parser rejects an unclosed block; at the output limit the error
+/// tells the model why the block was not closed.
+#[tokio::test]
+async fn test_xml_tool_block_cut_off_at_the_limit_names_the_limit() -> Result<()> {
+    let (requests, commands) = run_text_dialect_turn(
+        ToolSyntax::Xml,
+        cut_off_text("Removing the build output:\n<tool:execute_command>\n<param:project>test</param:project>\n<param:command_line>rm -rf bu"),
+    )
+    .await?;
+
+    assert!(commands.is_empty(), "{commands:?}");
+    assert_eq!(requests.len(), 2);
+    let result = last_message_text(&requests[1]);
+    assert!(result.contains("unclosed"), "{result}");
+    assert!(result.contains("output limit"), "{result}");
+    Ok(())
+}
+
+/// An answer that spent the whole output limit on reasoning is not sent
+/// again the way an empty answer is: it would end the same way.
+#[tokio::test]
+async fn test_no_answer_within_the_output_limit_fails_without_a_retry() -> Result<()> {
+    let at_limit = LLMResponse {
+        content: vec![ContentBlock::new_thinking("Considering the options", "sig")],
+        stop_reason: Some(StopReason::OutputLimit),
+        ..Default::default()
+    };
+    let mock_llm = MockLLMProvider::new(vec![Ok(create_test_response_text("Ok.")), Ok(at_limit)]);
+    let mock_llm_ref = mock_llm.clone();
+    let components = AgentComponents::new(
+        Box::new(mock_llm),
+        Arc::new(MockProjectManager::new()),
+        Arc::new(create_command_executor_mock()),
+        Arc::new(MockUI::default()),
+        Box::new(NoOpStatePersistence),
+        crate::tools::test_registry(),
+    );
+    let mut agent = Agent::new(components, SessionConfig::default());
+    agent.disable_naming_reminders();
+    agent.append_message(Message::new_user("Plan it"))?;
+
+    let error = agent.run_single_iteration().await.unwrap_err();
+
+    assert!(
+        error.is::<agent_core::types::NoAnswerWithinLimit>(),
+        "{error:#}"
+    );
+    assert_eq!(mock_llm_ref.get_requests().len(), 1);
     Ok(())
 }
