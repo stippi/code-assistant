@@ -1,9 +1,10 @@
-//! The request bodies both Responses clients put on the wire.
+//! What both Responses clients put on the wire and make of what comes back.
 //!
 //! The request is the provider's prompt-cache key: a byte that differs from
 //! the previous request invalidates the cached prefix behind it. These tests
 //! pin the exact bodies for a history with every block kind an ordinary
-//! session holds.
+//! session holds, and check that the HTTP and the WebSocket client send the
+//! same body and build the same response from the same events.
 //!
 //! The bytes depend on serde_json's `preserve_order` feature, which the
 //! workspace turns on (`code_assistant_core`) but a build of this crate alone
@@ -624,4 +625,90 @@ async fn a_streamed_summary_is_kept_and_completed_once() {
     assert_eq!(completions(&chunks), 1);
     let (ws, _) = ws_response(events, false).await.unwrap();
     assert_eq!(without_timestamps(&ws.content), expected);
+}
+
+// ---------------------------------------------------------------------------
+// Both clients alike
+// ---------------------------------------------------------------------------
+
+/// A request body without the WebSocket envelope's `type`, rendered again so
+/// key order still counts where it is kept.
+fn without_envelope(body: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+    let serde_json::Value::Object(fields) = value else {
+        panic!("a request body is an object");
+    };
+    let fields: serde_json::Map<String, serde_json::Value> = fields
+        .into_iter()
+        .filter(|(key, _)| key != "type")
+        .collect();
+    serde_json::Value::Object(fields).to_string()
+}
+
+#[tokio::test]
+async fn both_clients_send_the_same_body() {
+    for request in [ordinary_request(), unusual_request()] {
+        let http = http_body(request.clone()).await;
+        let ws = ws_body(request).await;
+        assert_eq!(without_envelope(&http), without_envelope(&ws));
+    }
+}
+
+/// A response with every kind of output: reasoning with a summary in two
+/// parts, a preamble, a tool call streamed in pieces, and usage.
+fn rich_answer() -> Vec<serde_json::Value> {
+    events(vec![
+        vec![
+            json!({"type": "response.output_item.added",
+                "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+            json!({"type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_1", "summary_index": 0, "delta": "**Plan**"}),
+            json!({"type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_1", "summary_index": 1, "delta": "**Read**"}),
+            json!({"type": "response.output_item.done",
+                "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc_1",
+                    "summary": [{"type": "summary_text", "text": "**Plan**"},
+                        {"type": "summary_text", "text": "**Read**"}]}}),
+            json!({"type": "response.output_item.added",
+                "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [],
+                    "phase": "commentary"}}),
+            json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Let me "}),
+            json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "look."}),
+            json!({"type": "response.output_item.done",
+                "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                    "phase": "commentary",
+                    "content": [{"type": "output_text", "text": "Let me look."}]}}),
+            json!({"type": "response.output_item.added",
+                "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "read_files", "arguments": ""}}),
+            json!({"type": "response.function_call_arguments.delta",
+                "item_id": "fc_1", "delta": "{\"paths\":"}),
+            json!({"type": "response.function_call_arguments.delta",
+                "item_id": "fc_1", "delta": "[\"a.rs\"]}"}),
+            json!({"type": "response.output_item.done",
+                "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "read_files", "arguments": "{\"paths\":[\"a.rs\"]}"}}),
+        ],
+        unencrypted_reasoning(),
+    ])
+}
+
+#[tokio::test]
+async fn both_clients_make_the_same_response_of_the_same_events() {
+    let (http, http_chunks) = http_response(rich_answer()).await.unwrap();
+    let (ws, ws_chunks) = ws_response(rich_answer(), true).await.unwrap();
+
+    let expected = vec![
+        ContentBlock::new_redacted_thinking("rs_1", vec!["**Plan**", "**Read**"], "enc_1"),
+        ContentBlock::new_text("Let me look.").with_phase(Some(MessagePhase::Commentary)),
+        ContentBlock::new_tool_use("call_1", "read_files", json!({"paths": ["a.rs"]})),
+        ContentBlock::new_redacted_thinking("rs_1", vec!["Sum"], ""),
+        ContentBlock::new_thinking("Raw", ""),
+    ];
+    assert_eq!(without_timestamps(&http.content), expected);
+    assert_eq!(without_timestamps(&ws.content), expected);
+    assert_eq!(http.usage, ws.usage);
+    assert_eq!(http.usage.output_tokens, 5);
+    assert!(http_chunks.len() > 10, "{http_chunks:?}");
+    assert_eq!(format!("{http_chunks:?}"), format!("{ws_chunks:?}"));
 }

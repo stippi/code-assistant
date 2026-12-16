@@ -59,17 +59,13 @@ use crate::utils::{
 };
 use crate::{
     CallbackRef, LLMProvider, RetryPolicy, StreamingCallback, StreamingChunk,
-    openai_responses::{
-        ApiKeyAuth, AuthProvider, RequestCustomizer, ResponsesRateLimitInfo, failed_response_error,
-        response_error,
-    },
+    openai_responses::{ApiKeyAuth, AuthProvider, RequestCustomizer},
     types::*,
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde::Serialize;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
@@ -80,10 +76,13 @@ use tokio_tungstenite::tungstenite::{
 };
 use tracing::{debug, info, warn};
 
-use crate::openai_responses::refusal_error;
-use crate::responses::input::{
-    InputItem, convert_structured_message, function_tool, model_supports_explicit_cache,
-    request_encrypted_reasoning, request_input,
+use crate::responses::{
+    error::{ResponsesRateLimitInfo, failed_response_error, response_error},
+    input::{
+        InputItem, convert_structured_message, function_tool, model_supports_explicit_cache,
+        request_encrypted_reasoning, request_input,
+    },
+    stream::{Progress, ResponseStream, StreamEvent},
 };
 
 // ============================================================================
@@ -117,149 +116,6 @@ struct WsResponseCreateRequest {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
-// Output / event types (received from the API)
-// ---------------------------------------------------------------------------
-
-/// A streaming event received as a JSON text frame over WebSocket.
-/// The same event types as SSE but delivered as bare JSON objects.
-#[derive(Debug, Deserialize)]
-struct WsStreamEvent {
-    #[serde(rename = "type")]
-    event_type: String,
-    #[serde(default)]
-    response: Option<serde_json::Value>,
-    #[serde(default)]
-    item: Option<serde_json::Value>,
-    #[serde(default)]
-    delta: Option<String>,
-    #[serde(default)]
-    item_id: Option<String>,
-    #[serde(default)]
-    summary_index: Option<u32>,
-
-    // WebSocket-specific fields for wrapped errors
-    #[serde(default)]
-    status: Option<u16>,
-    #[serde(default)]
-    error: Option<serde_json::Value>,
-    #[serde(default)]
-    headers: Option<serde_json::Value>,
-}
-
-/// Output item from a completed response.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WsResponseOutputItem {
-    Message {
-        #[serde(default)]
-        #[allow(dead_code)]
-        id: Option<String>,
-        #[allow(dead_code)]
-        role: String,
-        content: Vec<WsResponseOutputContent>,
-        /// Phase label the model attached to this message; carried on the
-        /// resulting text blocks and resent with them.
-        #[serde(default)]
-        phase: Option<MessagePhase>,
-    },
-    Reasoning {
-        id: String,
-        #[serde(default)]
-        summary: Vec<WsReasoningSummary>,
-        #[serde(default)]
-        content: Vec<WsReasoningContent>,
-        #[serde(default)]
-        encrypted_content: Option<String>,
-    },
-    FunctionCall {
-        #[serde(default)]
-        #[allow(dead_code)]
-        id: Option<String>,
-        call_id: String,
-        name: String,
-        arguments: String,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WsResponseOutputContent {
-    OutputText {
-        text: String,
-    },
-    /// The model declined to answer; `refusal` is its explanation.
-    Refusal {
-        refusal: String,
-    },
-}
-
-impl WsResponseOutputItem {
-    /// The refusal text of a message that holds one.
-    fn refusal(&self) -> Option<String> {
-        let Self::Message { content, .. } = self else {
-            return None;
-        };
-        let refusals: Vec<&str> = content
-            .iter()
-            .filter_map(|part| match part {
-                WsResponseOutputContent::Refusal { refusal } => Some(refusal.as_str()),
-                WsResponseOutputContent::OutputText { .. } => None,
-            })
-            .collect();
-        (!refusals.is_empty()).then(|| refusals.join("\n"))
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WsReasoningSummary {
-    SummaryText { text: String },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WsReasoningContent {
-    ReasoningText { text: String },
-}
-
-/// Usage information from the completed response.
-#[derive(Debug, Deserialize)]
-struct WsResponsesUsage {
-    input_tokens: u32,
-    output_tokens: u32,
-    #[allow(dead_code)]
-    total_tokens: u32,
-    #[serde(default)]
-    input_tokens_details: Option<WsInputTokensDetails>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WsInputTokensDetails {
-    cached_tokens: u32,
-    /// Tokens written to the prompt cache (explicit caching, GPT-5.6+).
-    #[serde(default)]
-    cache_write_tokens: u32,
-}
-
-impl WsResponsesUsage {
-    /// Convert to the provider-independent `Usage`; OpenAI reports
-    /// `input_tokens` inclusive of cached (and cache-write) tokens.
-    fn to_usage(&self) -> Usage {
-        let (cache_read, cache_write) = self
-            .input_tokens_details
-            .as_ref()
-            .map(|d| (d.cached_tokens, d.cache_write_tokens))
-            .unwrap_or((0, 0));
-        Usage::with_cache_in_input(
-            self.input_tokens,
-            self.output_tokens,
-            cache_read,
-            cache_write,
-        )
-    }
 }
 
 // ============================================================================
@@ -383,7 +239,7 @@ impl Reconnect {
 /// The frame is the WebSocket form of a rejected HTTP request: its status
 /// decides like an HTTP status (429 rate limit, 401 authentication, 5xx
 /// server error), otherwise the code is classified like in the HTTP client.
-fn error_frame_error(event: &WsStreamEvent) -> anyhow::Error {
+fn error_frame_error(event: &StreamEvent) -> anyhow::Error {
     let field = |name: &str| {
         event
             .error
@@ -997,16 +853,7 @@ impl OpenAIResponsesWsClient {
         streaming_callback: Option<CallbackRef<'_>>,
         progress: &mut ResponseProgress,
     ) -> Result<(LLMResponse, Option<String>)> {
-        let mut content_blocks: Vec<ContentBlock> = Vec::new();
-        let mut usage = Usage::zero();
-        let mut response_id: Option<String> = None;
-
-        // Stream processing state
-        let mut active_function_calls: HashMap<String, FunctionCallInfo> = HashMap::new();
-        let mut block_start_times: HashMap<String, SystemTime> = HashMap::new();
-        let mut reasoning_state = ReasoningState::default();
-        // The model's refusal text, when it declined to answer.
-        let mut refusal: Option<String> = None;
+        let mut stream = ResponseStream::new(streaming_callback);
 
         let mut received_any = false;
         loop {
@@ -1032,7 +879,7 @@ impl OpenAIResponsesWsClient {
                 ReaderFrame::Text(text) => {
                     debug!("WS event: {}", text);
 
-                    let event: WsStreamEvent = serde_json::from_str(&text)
+                    let event: StreamEvent = serde_json::from_str(&text)
                         .with_context(|| format!("Failed to parse WS event: {}", text))?;
 
                     // Wrapped WebSocket errors (top-level `"type": "error"`)
@@ -1054,233 +901,40 @@ impl OpenAIResponsesWsClient {
                         "response.created" => {
                             progress.created = true;
                         }
-                        "response.output_item.added" => {
-                            if let Some(item) = event.item {
-                                let now = SystemTime::now();
-                                if let Some(item_type) = item.get("type").and_then(|v| v.as_str()) {
-                                    let item_id = item
-                                        .get("id")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-
-                                    block_start_times.insert(item_id.clone(), now);
-
-                                    if item_type == "function_call" {
-                                        let call_id = item
-                                            .get("call_id")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_string();
-                                        let name = item
-                                            .get("name")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_string();
-                                        active_function_calls
-                                            .insert(item_id, FunctionCallInfo { name, call_id });
-                                    } else if item_type == "reasoning" {
-                                        reasoning_state.reasoning_block_id = Some(item_id);
-                                        if let Some(cb) = streaming_callback {
-                                            cb(&StreamingChunk::ReasoningStarted)?;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        "response.output_text.delta" => {
-                            if let Some(delta) = event.delta
-                                && let Some(cb) = streaming_callback
-                            {
-                                cb(&StreamingChunk::Text(delta))?;
-                            }
-                        }
-                        "response.reasoning_text.delta" => {
-                            if let Some(delta) = event.delta
-                                && let Some(cb) = streaming_callback
-                            {
-                                cb(&StreamingChunk::Thinking(delta))?;
-                            }
-                        }
-                        "response.reasoning_summary_text.delta" => {
-                            if let Some(delta) = event.delta {
-                                let item_id =
-                                    event.item_id.unwrap_or_else(|| "default".to_string());
-                                let part = (item_id, event.summary_index);
-                                if reasoning_state.current_part.as_ref() != Some(&part) {
-                                    if reasoning_state.current_part.is_some() {
-                                        reasoning_state.completed_items.push(
-                                            ReasoningSummaryItem::SummaryText {
-                                                text: reasoning_state.current_item_content.clone(),
-                                            },
-                                        );
-                                    }
-                                    reasoning_state.current_part = Some(part);
-                                    reasoning_state.current_item_content.clear();
-                                    if let Some(cb) = streaming_callback {
-                                        cb(&StreamingChunk::ReasoningSummaryStart)?;
-                                    }
-                                }
-                                reasoning_state.current_item_content.push_str(&delta);
-                                if let Some(cb) = streaming_callback {
-                                    cb(&StreamingChunk::ReasoningSummaryDelta(delta))?;
-                                }
-                            }
-                        }
-                        "response.reasoning_summary_part.added" => {
-                            // Tracked via reasoning_summary_text.delta state changes
-                        }
-                        "response.function_call_arguments.delta" => {
-                            if let Some(delta) = event.delta
-                                && let Some(cb) = streaming_callback
-                            {
-                                let (tool_name, tool_id) = if let Some(id) =
-                                    event.item_id.as_deref()
-                                {
-                                    active_function_calls
-                                        .get(id)
-                                        .map(|info| {
-                                            (Some(info.name.clone()), Some(info.call_id.clone()))
-                                        })
-                                        .unwrap_or((None, None))
-                                } else {
-                                    (None, None)
-                                };
-                                cb(&StreamingChunk::InputJson {
-                                    content: delta,
-                                    tool_name,
-                                    tool_id,
-                                })?;
-                            }
-                        }
-                        "response.output_item.done" => {
-                            if let Some(item_data) = event.item {
-                                let now = SystemTime::now();
-                                let output_item: WsResponseOutputItem =
-                                    serde_json::from_value(item_data.clone())?;
-                                if let Some(text) = output_item.refusal() {
-                                    refusal = Some(text);
-                                }
-
-                                let item_id = item_data
-                                    .get("id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-
-                                let start_time = block_start_times.get(&item_id).copied();
-
-                                let mut converted = convert_output_items(vec![output_item]);
-
-                                for block in &mut converted {
-                                    if let Some(start) = start_time {
-                                        block.set_timestamps(start, now);
-                                    }
-                                }
-
-                                for block in &converted {
-                                    if matches!(block, ContentBlock::RedactedThinking { .. }) {
-                                        reasoning_state.received_completed_reasoning = true;
-                                    }
-                                }
-
-                                content_blocks.extend(converted);
-                            }
-                        }
-                        "response.completed" => {
-                            // Finalize reasoning state
-                            if reasoning_state.current_part.is_some() {
-                                reasoning_state.completed_items.push(
-                                    ReasoningSummaryItem::SummaryText {
-                                        text: reasoning_state.current_item_content.clone(),
-                                    },
-                                );
-                                reasoning_state.current_part = None;
-                                reasoning_state.current_item_content.clear();
-                            }
-
-                            if !reasoning_state.completed_items.is_empty()
-                                && let Some(cb) = streaming_callback
-                            {
-                                cb(&StreamingChunk::ReasoningComplete)?;
-                            }
-
-                            // Extract usage and response_id
-                            if let Some(resp) = &event.response {
-                                response_id = resp
-                                    .get("id")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
-
-                                if let Some(usage_val) = resp.get("usage")
-                                    && let Ok(u) = serde_json::from_value::<WsResponsesUsage>(
-                                        usage_val.clone(),
-                                    )
-                                {
-                                    usage = u.to_usage();
-                                }
-                            }
-
-                            // Create RedactedThinking from streaming reasoning if needed
-                            if !reasoning_state.completed_items.is_empty()
-                                && !reasoning_state.received_completed_reasoning
-                            {
-                                content_blocks.push(ContentBlock::RedactedThinking {
-                                    id: reasoning_state
-                                        .reasoning_block_id
-                                        .clone()
-                                        .unwrap_or_else(|| "reasoning_stream".to_string()),
-                                    summary: reasoning_state.completed_items.clone(),
-                                    data: String::new(),
-                                    start_time: None,
-                                    end_time: None,
-                                });
-                            }
-
-                            // Terminal: the socket is clean for the next
-                            // request, whatever the callback does with the
-                            // completion notice.
-                            progress.finished = true;
-
-                            // A refused response can complete without
-                            // content; report why instead of an empty answer.
-                            if let Some(refusal) =
-                                refusal_error(&content_blocks, refusal.take(), None)
-                            {
-                                return Err(refusal.into());
-                            }
-
-                            if let Some(cb) = streaming_callback {
-                                cb(&StreamingChunk::StreamingComplete)?;
-                            }
-
-                            break; // Done with this response
-                        }
                         "response.failed" => {
                             progress.finished = true;
                             warn!("Response failed: {}", text);
                             return Err(failed_event_error(event.response.as_ref()));
                         }
-                        "response.incomplete" => {
-                            progress.finished = true;
-                            let reason = event
-                                .response
-                                .as_ref()
-                                .and_then(|r| r.get("incomplete_details"))
-                                .and_then(|d| d.get("reason"))
-                                .and_then(|r| r.as_str())
-                                .unwrap_or("unknown");
-                            if let Some(refusal) =
-                                refusal_error(&content_blocks, refusal.take(), Some(reason))
-                            {
-                                return Err(refusal.into());
+                        _ => match stream.handle(event)? {
+                            Progress::Streaming => {}
+                            Progress::Completed => {
+                                // Terminal: the socket is clean for the next
+                                // request, whatever the callback does with the
+                                // completion notice.
+                                progress.finished = true;
+
+                                // A refused response can complete without
+                                // content; report why instead of an empty answer.
+                                if let Some(refusal) = stream.refusal() {
+                                    return Err(refusal.into());
+                                }
+
+                                if let Some(cb) = streaming_callback {
+                                    cb(&StreamingChunk::StreamingComplete)?;
+                                }
+
+                                break; // Done with this response
                             }
-                            bail!("Response incomplete: {}", reason);
-                        }
-                        _ => {
-                            // Unknown event type — ignore (forward compatibility)
-                            debug!("Ignoring unknown WS event type: {}", event.event_type);
-                        }
+                            Progress::Incomplete => {
+                                progress.finished = true;
+                                if let Some(refusal) = stream.refusal() {
+                                    return Err(refusal.into());
+                                }
+                                let reason = stream.incomplete_reason().unwrap_or("unknown");
+                                bail!("Response incomplete: {}", reason);
+                            }
+                        },
                     }
                 }
 
@@ -1306,110 +960,8 @@ impl OpenAIResponsesWsClient {
             }
         }
 
-        Ok((
-            LLMResponse {
-                content: content_blocks,
-                usage,
-                rate_limit_info: None,
-            },
-            response_id,
-        ))
+        Ok(stream.into_response())
     }
-}
-
-// ============================================================================
-// Free function: output conversion (avoids borrow conflicts in process_ws_stream)
-// ============================================================================
-
-/// Convert API response output items to internal ContentBlocks.
-fn convert_output_items(output: Vec<WsResponseOutputItem>) -> Vec<ContentBlock> {
-    let mut blocks = Vec::new();
-    for item in output {
-        match item {
-            WsResponseOutputItem::Message { content, phase, .. } => {
-                for c in content {
-                    match c {
-                        WsResponseOutputContent::OutputText { text } => {
-                            blocks.push(ContentBlock::Text {
-                                text,
-                                phase,
-                                start_time: None,
-                                end_time: None,
-                            });
-                        }
-                        // Reported as an error by `process_ws_stream` when
-                        // nothing else was answered.
-                        WsResponseOutputContent::Refusal { .. } => {}
-                    }
-                }
-            }
-            WsResponseOutputItem::Reasoning {
-                id,
-                summary,
-                content,
-                encrypted_content,
-            } => {
-                let summary: Vec<ReasoningSummaryItem> = summary
-                    .into_iter()
-                    .map(|s| match s {
-                        WsReasoningSummary::SummaryText { text } => {
-                            ReasoningSummaryItem::SummaryText { text }
-                        }
-                    })
-                    .collect();
-                let encrypted = encrypted_content.filter(|e| !e.is_empty());
-                // The summary travels with the encrypted content; without
-                // it, it is kept on its own (the next request leaves such
-                // reasoning out).
-                if encrypted.is_some() || !summary.is_empty() {
-                    blocks.push(ContentBlock::RedactedThinking {
-                        id,
-                        summary,
-                        data: encrypted.clone().unwrap_or_default(),
-                        start_time: None,
-                        end_time: None,
-                    });
-                }
-                if encrypted.is_none() {
-                    // Visible reasoning text, streamed in parts.
-                    let thinking: String = content
-                        .into_iter()
-                        .map(|c| match c {
-                            WsReasoningContent::ReasoningText { text } => text,
-                        })
-                        .collect();
-                    if !thinking.is_empty() {
-                        blocks.push(ContentBlock::Thinking {
-                            thinking,
-                            signature: String::new(),
-                            start_time: None,
-                            end_time: None,
-                        });
-                    }
-                }
-            }
-            WsResponseOutputItem::FunctionCall {
-                call_id,
-                name,
-                arguments,
-                ..
-            } => {
-                // Arguments that are not JSON stay what the model sent, so
-                // the tool's error and the next request show it its text.
-                let input = serde_json::from_str(&arguments)
-                    .unwrap_or(serde_json::Value::String(arguments));
-                blocks.push(ContentBlock::ToolUse {
-                    id: call_id,
-                    name,
-                    input,
-                    thought_signature: None,
-                    start_time: None,
-                    end_time: None,
-                });
-            }
-        }
-    }
-    blocks
 }
 
 // ============================================================================
@@ -1529,27 +1081,6 @@ impl RequestCustomizer for CodexWsRequestCustomizer {
 }
 
 // ============================================================================
-// Helper types (duplicated from openai_responses.rs to stay self-contained)
-// ============================================================================
-
-#[derive(Debug, Clone)]
-struct FunctionCallInfo {
-    name: String,
-    call_id: String,
-}
-
-#[derive(Debug, Default)]
-struct ReasoningState {
-    /// The summary part being streamed: reasoning item id plus summary index
-    /// (one reasoning item can carry several summary parts)
-    current_part: Option<(String, Option<u32>)>,
-    current_item_content: String,
-    completed_items: Vec<ReasoningSummaryItem>,
-    reasoning_block_id: Option<String>,
-    received_completed_reasoning: bool,
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
@@ -1564,6 +1095,7 @@ fn log_excerpt(text: &str, max_bytes: usize) -> &str {
 mod tests {
     use super::*;
     use crate::responses::input::{ContentItem, convert_messages};
+    use crate::responses::output::{OutputContent, OutputItem, convert_output};
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -1708,7 +1240,7 @@ mod tests {
             }
         }"#;
 
-        let event: WsStreamEvent = serde_json::from_str(json).unwrap();
+        let event: StreamEvent = serde_json::from_str(json).unwrap();
         assert_eq!(event.event_type, "response.completed");
         assert!(event.response.is_some());
     }
@@ -1727,43 +1259,10 @@ mod tests {
             }
         }"#;
 
-        let event: WsStreamEvent = serde_json::from_str(json).unwrap();
+        let event: StreamEvent = serde_json::from_str(json).unwrap();
         assert_eq!(event.event_type, "error");
         assert_eq!(event.status, Some(429));
         assert!(event.error.is_some());
-    }
-
-    #[test]
-    fn test_output_conversion() {
-        let output = vec![
-            WsResponseOutputItem::Message {
-                phase: None,
-                id: Some("msg_1".to_string()),
-                role: "assistant".to_string(),
-                content: vec![WsResponseOutputContent::OutputText {
-                    text: "Hello, world!".to_string(),
-                }],
-            },
-            WsResponseOutputItem::FunctionCall {
-                id: Some("fc_1".to_string()),
-                call_id: "call_abc".to_string(),
-                name: "get_weather".to_string(),
-                arguments: r#"{"city": "Berlin"}"#.to_string(),
-            },
-        ];
-
-        let blocks = convert_output_items(output);
-        assert_eq!(blocks.len(), 2);
-
-        match &blocks[0] {
-            ContentBlock::Text { text, .. } => assert_eq!(text, "Hello, world!"),
-            _ => panic!("Expected Text block"),
-        }
-
-        match &blocks[1] {
-            ContentBlock::ToolUse { name, .. } => assert_eq!(name, "get_weather"),
-            _ => panic!("Expected ToolUse block"),
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -1782,15 +1281,15 @@ mod tests {
     /// when resent.
     #[test]
     fn test_ws_server_phase_round_trips_through_content_blocks() {
-        let output = vec![WsResponseOutputItem::Message {
+        let output = vec![OutputItem::Message {
             id: Some("msg_1".to_string()),
             role: "assistant".to_string(),
-            content: vec![WsResponseOutputContent::OutputText {
+            content: vec![OutputContent::OutputText {
                 text: "Ich schaue kurz nach.".to_string(),
             }],
             phase: Some(MessagePhase::Commentary),
         }];
-        let blocks = convert_output_items(output);
+        let blocks = convert_output(output);
         assert_eq!(blocks[0].phase(), Some(MessagePhase::Commentary));
 
         let items = OpenAIResponsesWsClient::response_blocks_to_input_items(&blocks);
@@ -2047,7 +1546,7 @@ mod tests {
 
     #[test]
     fn test_an_error_frame_naming_no_cause_is_retried() {
-        let frame: WsStreamEvent =
+        let frame: StreamEvent =
             serde_json::from_value(serde_json::json!({"type": "error"})).unwrap();
         let error = error_frame_error(&frame);
         assert!(
@@ -2059,7 +1558,7 @@ mod tests {
     #[test]
     fn test_rejected_incremental_chain_calls_for_a_reconnect() {
         // The wrapped 400 exactly as the server words it.
-        let frame: WsStreamEvent = serde_json::from_value(error_frame(
+        let frame: StreamEvent = serde_json::from_value(error_frame(
             400,
             "previous_response_not_found",
             "Previous response with id 'resp_00ad' not found.",
@@ -2070,7 +1569,7 @@ mod tests {
             Some(Reconnect::PreviousResponseNotFound(_))
         ));
         // Other client errors stay final.
-        let frame: WsStreamEvent =
+        let frame: StreamEvent =
             serde_json::from_value(error_frame(400, "invalid_request", "bad tool schema")).unwrap();
         let error = error_frame_error(&frame);
         assert!(
@@ -2222,7 +1721,7 @@ mod tests {
 
     fn api_error(error: &anyhow::Error) -> &ApiError {
         error
-            .downcast_ref::<ApiErrorContext<crate::openai_responses::ResponsesRateLimitInfo>>()
+            .downcast_ref::<ApiErrorContext<crate::responses::error::ResponsesRateLimitInfo>>()
             .map(|ctx| &ctx.error)
             .or_else(|| error.downcast_ref::<ApiError>())
             .unwrap_or_else(|| panic!("expected a typed API error, got {error:#}"))
@@ -2259,11 +1758,11 @@ mod tests {
     #[test]
     fn test_rate_limit_frame_names_its_wait() {
         let event =
-            |frame: serde_json::Value| -> WsStreamEvent { serde_json::from_value(frame).unwrap() };
+            |frame: serde_json::Value| -> StreamEvent { serde_json::from_value(frame).unwrap() };
         let delay = |frame| {
             let error = error_frame_error(&event(frame));
             error
-                .downcast_ref::<ApiErrorContext<crate::openai_responses::ResponsesRateLimitInfo>>()
+                .downcast_ref::<ApiErrorContext<crate::responses::error::ResponsesRateLimitInfo>>()
                 .and_then(|ctx| ctx.rate_limits.as_ref())
                 .map(|limits| limits.get_retry_delay())
         };

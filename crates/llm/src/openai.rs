@@ -1,6 +1,6 @@
 use crate::{
     ApiError, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
-    openai_responses::refusal_error, types::*, utils,
+    responses::output::refusal_error, types::*, utils,
 };
 use anyhow::Result;
 use async_trait::async_trait;
