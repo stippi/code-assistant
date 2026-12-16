@@ -792,6 +792,10 @@ impl Gpui {
                             y: px(16.),
                         }),
                     }),
+                    // The custom title bar moves the window itself, so a
+                    // drag in its rename field selects text instead (see
+                    // `main_screen::titlebar_drag`).
+                    app_owns_titlebar_drag: true,
                     ..Default::default()
                 },
                 |window, cx| {
