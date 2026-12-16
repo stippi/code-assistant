@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 /// The line that opens a tool block: `^^^tool_name`
 static TOOL_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\^\^\^([a-zA-Z0-9_]+)$").unwrap());
-/// The line that opens a multi-line parameter: `name ---`
+/// The line that opens a multi-line parameter: `name ---`, also indented
 static MULTILINE_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([a-zA-Z0-9_]+)\s+---$").unwrap());
 /// The line that closes a multi-line parameter: `--- name`
@@ -311,7 +311,7 @@ impl CaretText {
             });
             self.state = ParserState::OutsideTool;
             self.line_start = true;
-        } else if let Some(captures) = MULTILINE_START.captures(line) {
+        } else if let Some(captures) = MULTILINE_START.captures(line.trim_start()) {
             self.state = ParserState::CollectingMultiline {
                 param_name: captures[1].to_string(),
                 first_line: true,

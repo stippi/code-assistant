@@ -558,6 +558,8 @@ fn tool_block_samples(syntax: ToolSyntax) -> Vec<String> {
             "^^^write_file\nproject: p\npath: a.md\ncontent ---\nUse:\n^^^\nend\n--- content\n^^^\n"
                 .to_string(),
             "^^^read_files  \nproject: p\npaths: [\na\n]\n^^^ \n".to_string(),
+            "^^^write_file\nproject: p\npath: a\n  content ---\nx\n^^^\n--- content\n^^^\n"
+                .to_string(),
         ],
     }
 }
