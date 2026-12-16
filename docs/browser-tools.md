@@ -62,8 +62,9 @@ Together the definitions are about 12.8k characters (~3.3k tokens).
   the start of a call times out, the browser is asked right away instead of
   waiting for the next heartbeat. The next browser call closes an
   unresponsive browser and forgets it: a call that opens a browser starts a
-  new one, any other call reports that the browser was closed. Its tabs are
-  gone, but a persistent profile keeps what it saved on disk.
+  new one and says so ahead of its output, any other call fails, saying
+  that the browser was closed. Its tabs are gone, but a persistent profile
+  keeps what it saved on disk.
 - **Tabs.** Pages the site opens (`target=_blank`, `window.open`) are adopted
   as tabs without becoming active; Chrome's initial blank tab is ignored.
   Closing the last tab closes the browser.
