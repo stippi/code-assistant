@@ -92,6 +92,15 @@ with a partial answer; without one the client fails with `ProviderRefusal`.
 The stop reason is not persisted: nothing needs it after a reload, and
 requests are built from the messages alone.
 
+A cut answer keeps what was streamed. The Responses API may end with
+`response.incomplete` while a message or function call is still open: the
+client keeps the partial item the event lists in its output, else the text
+or arguments streamed so far, and never an item twice. Arguments that do not
+parse stay text (`Value::String`); they go back as that text where an API
+takes arguments as text (Responses, Chat Completions) and as an empty object
+where the input must be one (Anthropic, Gemini, Ollama), since a session can
+switch models (`llm::tool_arguments_text`, `llm::tool_input_object`).
+
 `OutputLimit` and `ContextWindow` mean the answer was cut off
 (`StopReason::is_cut_off`). The agent loop then:
 
