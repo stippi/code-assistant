@@ -54,7 +54,9 @@
 //! [`OpenAIResponsesWsClient::with_customization`] (custom auth, e.g. Codex OAuth).
 //! It implements the same [`LLMProvider`] trait as all other providers.
 
-use crate::utils::{self, RESPONSE_START_TIMEOUT, STREAM_IDLE_TIMEOUT, connect_websocket};
+use crate::utils::{
+    self, CONNECT_TIMEOUT, RESPONSE_START_TIMEOUT, STREAM_IDLE_TIMEOUT, connect_websocket_within,
+};
 use crate::{
     LLMProvider, RetryPolicy, StreamingCallback, StreamingChunk,
     openai_responses::{
@@ -635,6 +637,10 @@ fn connection_error(message: impl Into<String>) -> anyhow::Error {
 /// HTTP client; anything else is a connection failure.
 fn connect_error(error: anyhow::Error) -> anyhow::Error {
     use tokio_tungstenite::tungstenite::Error as WsError;
+    if error.is::<ApiError>() {
+        // Classified already (the connect timeout).
+        return error;
+    }
     let Some(WsError::Http(response)) = error.downcast_ref::<WsError>() else {
         return connection_error(format!("WebSocket connection failed: {error:#}"));
     };
@@ -743,6 +749,8 @@ pub struct OpenAIResponsesWsClient {
     last_input_items: Vec<WsInputItem>,
     /// How often and how patiently failed requests are sent again.
     retry_policy: RetryPolicy,
+    /// How long connecting, including the TLS and upgrade handshakes, may take.
+    connect_timeout: Duration,
     /// How long a request may wait for the first event of its response.
     start_timeout: Duration,
     /// How long a response may stay silent between two events.
@@ -778,6 +786,7 @@ impl OpenAIResponsesWsClient {
             last_response_id: None,
             last_input_items: Vec::new(),
             retry_policy: RetryPolicy::default(),
+            connect_timeout: CONNECT_TIMEOUT,
             start_timeout: RESPONSE_START_TIMEOUT,
             idle_timeout: STREAM_IDLE_TIMEOUT,
             explicit_cache_enabled: true,
@@ -802,6 +811,7 @@ impl OpenAIResponsesWsClient {
             last_response_id: None,
             last_input_items: Vec::new(),
             retry_policy: RetryPolicy::default(),
+            connect_timeout: CONNECT_TIMEOUT,
             start_timeout: RESPONSE_START_TIMEOUT,
             idle_timeout: STREAM_IDLE_TIMEOUT,
             explicit_cache_enabled: true,
@@ -904,7 +914,8 @@ impl OpenAIResponsesWsClient {
             );
         }
 
-        let (ws_stream, response) = connect_websocket(request).await.map_err(|e| {
+        let connected = connect_websocket_within(request, self.connect_timeout).await;
+        let (ws_stream, response) = connected.map_err(|e| {
             warn!("WebSocket connection to {} failed: {:#}", url_str, e);
             connect_error(e)
         })?;
@@ -3093,5 +3104,35 @@ mod tests {
             .unwrap();
         assert_eq!(answer_text(&response), "Hello");
         assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_an_unanswered_handshake_times_out() {
+        // Accepts the TCP connection, then never answers the upgrade.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                held.push(tcp);
+            }
+        });
+        let mut client = OpenAIResponsesWsClient::new("sk-test".into(), "gpt-5".into(), url);
+        client.set_retry_policy(quick_retries(0));
+        client.connect_timeout = Duration::from_millis(200);
+
+        let started = std::time::Instant::now();
+        let error = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), None)
+            .await
+            .unwrap_err();
+
+        assert!(started.elapsed() < Duration::from_secs(5), "bounded");
+        assert!(
+            matches!(api_error(&error), ApiError::NetworkError(_)),
+            "{error:#}"
+        );
+        assert!(error.is::<crate::retry::RetriesExhausted>(), "{error:#}");
+        server.abort();
     }
 }

@@ -8,8 +8,9 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::warn;
 
-/// How long establishing a connection to an LLM endpoint may take.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long establishing a connection to an LLM endpoint may take; for a
+/// WebSocket, including the TLS and upgrade handshakes.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a streaming request may wait for its response to start: the
 /// response headers, and then the first chunk. Streaming servers answer right
@@ -69,7 +70,40 @@ pub(crate) type WebSocket =
 /// The roots are the ones tokio-tungstenite would load: the OS-native ones
 /// with `tls-native-roots`, the embedded Mozilla ones with `tls-webpki-roots`.
 /// Without either feature there is no TLS, and `wss://` URLs fail to connect.
+///
+/// Connecting and both handshakes together may take [`CONNECT_TIMEOUT`];
+/// a server that accepts the connection but never answers the upgrade would
+/// otherwise keep the caller waiting forever.
 pub(crate) async fn connect_websocket(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<(
+    WebSocket,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    connect_websocket_within(request, CONNECT_TIMEOUT).await
+}
+
+/// [`connect_websocket`] with another bound than [`CONNECT_TIMEOUT`]. Running
+/// out of time is an `ApiError::NetworkError`.
+pub(crate) async fn connect_websocket_within(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    timeout: Duration,
+) -> Result<(
+    WebSocket,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    let url = request.uri().to_string();
+    tokio::time::timeout(timeout, connect_websocket_unbounded(request))
+        .await
+        .map_err(|_| {
+            ApiError::NetworkError(format!(
+                "WebSocket connection to {url} not established within {}s",
+                timeout.as_secs_f32()
+            ))
+        })?
+}
+
+async fn connect_websocket_unbounded(
     request: tokio_tungstenite::tungstenite::handshake::client::Request,
 ) -> Result<(
     WebSocket,
