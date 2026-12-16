@@ -46,6 +46,8 @@ notify = { version = "7", features = ["macos_fsevent"] }
 # explicitly instead of inheriting it by accident.
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+# Maps whose order reaches the model keep the order they were built in
+indexmap = { version = "2", features = ["serde"] }
 
 # YAML (de)serialization — used to parse SKILL.md frontmatter.
 # Maintained fork of the archived serde_yaml (see RUSTSEC-2025-0068).

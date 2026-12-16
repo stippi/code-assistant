@@ -3269,3 +3269,61 @@ async fn test_no_answer_within_the_output_limit_fails_without_a_retry() -> Resul
     assert_eq!(mock_llm_ref.get_requests().len(), 1);
     Ok(())
 }
+
+/// The system prompt lists the projects by name, so it is the same in
+/// every run.
+#[tokio::test]
+async fn the_system_prompt_lists_projects_by_name() -> Result<()> {
+    let mut project_manager = MockProjectManager::new();
+    for name in ["h", "a", "g", "b", "f", "c", "e", "d"] {
+        project_manager = project_manager.with_project_path(
+            name,
+            PathBuf::from(format!("./{name}")),
+            Box::new(crate::mocks::create_explorer_mock()),
+        );
+    }
+    let mock_llm = MockLLMProvider::new(vec![Ok(create_test_response_text("Done."))]);
+    let mock_llm_ref = mock_llm.clone();
+    let components = AgentComponents::new(
+        Box::new(mock_llm),
+        Arc::new(project_manager),
+        Arc::new(MockCommandExecutor::new(vec![])),
+        Arc::new(MockUI::default()),
+        Box::new(NoOpStatePersistence),
+        crate::tools::test_registry(),
+    );
+    let session_config = SessionConfig {
+        init_path: Some(PathBuf::from("./test_path")),
+        tool_syntax: ToolSyntax::Native,
+        sandbox_policy: SandboxPolicy::DangerFullAccess,
+        ..SessionConfig::default()
+    };
+    let mut agent = Agent::new(components, session_config);
+    agent.disable_naming_reminders();
+    agent.start_with_task("Hi".to_string()).await?;
+
+    let prompt = &mock_llm_ref.get_requests()[0].system_prompt;
+    let listed: Vec<&str> = prompt
+        .split("## Available Projects:\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .map_while(|line| line.strip_prefix("- "))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+            "g",
+            "h",
+            "temp_project",
+            "test"
+        ]
+    );
+    Ok(())
+}
