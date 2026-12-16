@@ -2,10 +2,12 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 mod default_executor;
+mod driver;
 mod pty_executor;
 mod sandboxed_executor;
 mod shell;
 pub use default_executor::DefaultCommandExecutor;
+pub use driver::{DEFAULT_TIMEOUT, wait_for_interruption};
 pub use pty_executor::PtyCommandExecutor;
 pub use sandboxed_executor::SandboxedCommandExecutor;
 pub use shell::{Shell, ShellKind, shell};

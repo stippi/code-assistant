@@ -116,7 +116,13 @@ impl CommandExecutor for SandboxedCommandExecutor {
         {
             let cwd = canonical_working_dir(working_dir)?;
             let spec = self.prepare_pty_spawn(command_line, &cwd, sandbox_request)?;
-            return crate::pty_executor::run_pty_streaming(spec, working_dir, callback).await;
+            return crate::driver::run_to_end(
+                spec,
+                working_dir,
+                callback,
+                crate::driver::RunOptions::pty(),
+            )
+            .await;
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -225,7 +231,7 @@ fn push_unique_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
 impl SandboxedCommandExecutor {
     /// Non-streaming (blocking) seatbelt execution, used by `execute` only
     /// (e.g. format-on-save). Streaming executions go through
-    /// [`crate::pty_executor::run_pty_streaming`] with a spec from
+    /// [`crate::driver::run_to_end`] with a spec from
     /// [`CommandExecutor::prepare_pty_spawn`] instead.
     async fn execute_with_seatbelt(
         &self,

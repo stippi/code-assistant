@@ -659,7 +659,8 @@ impl PtySession {
             if !drained.bytes.is_empty() {
                 return OutputRead::Output(drained.bytes);
             }
-            if let Some(code) = *exit_rx.borrow_and_update() {
+            let exited = *exit_rx.borrow_and_update();
+            if let Some(code) = exited {
                 if self.exit_drained.load(Ordering::Acquire) {
                     return OutputRead::Exited(code);
                 }
