@@ -336,12 +336,14 @@ impl BrowserSession {
         self.ephemeral
     }
 
-    /// Hand the browser to the user (`true`) or back to the agent.
-    pub fn set_user_control(&self, user: bool) {
-        self.user_control.store(user, Ordering::Relaxed);
+    /// Hand the browser to the user (`true`) or back to the agent. Returns
+    /// whether control changed hands (`false` when it already was so).
+    pub fn set_user_control(&self, user: bool) -> bool {
+        let changed = self.user_control.swap(user, Ordering::Relaxed) != user;
         if user {
             self.user_interlude.store(true, Ordering::Relaxed);
         }
+        changed
     }
 
     /// Whether the user is controlling the browser right now.

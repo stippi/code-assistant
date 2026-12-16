@@ -18,6 +18,11 @@
 //!   the rest of its output with `write_stdin`. A job the agent saw exit
 //!   itself (a `write_stdin` call stops tracking it) is not reported.
 //!
+//! Browser control changing hands (the browser panel's "Take control" and
+//! "Hand back") is reported with the same frames:
+//! `[browser taken over] <profile>` and `[browser handed back] <profile>`
+//! (see [`crate::session::SessionService::set_browser_control`]).
+//!
 //! Like wakeups, monitors are not persisted: they die with the process (and
 //! with their session). Monitor ids are numbered per session, continuing the
 //! session's history. See `docs/background-monitors.md`.
@@ -55,6 +60,8 @@ const MAX_TITLE_CHARS: usize = 120;
 
 const MONITOR_FRAME: &str = "[monitor #";
 const JOB_FRAME: &str = "[background job ";
+const BROWSER_TAKEN_FRAME: &str = "[browser taken over] ";
+const BROWSER_BACK_FRAME: &str = "[browser handed back] ";
 
 /// The message delivering lines a monitor printed.
 pub fn monitor_event_message(
@@ -99,6 +106,38 @@ pub fn job_exited_message(job_id: u32, command_line: &str, exit_code: Option<i32
     )
 }
 
+/// The message telling the agent that the user took control of its browser
+/// `profile`.
+pub fn browser_taken_over_message(profile: &str) -> String {
+    format!(
+        "{BROWSER_TAKEN_FRAME}{}\nThe user took control of this browser. Your browser tools \
+         refuse to act on it until they hand it back; you will be told when they do. Do not \
+         retry in the meantime.",
+        single_line(profile)
+    )
+}
+
+/// The message telling the agent that the user handed its browser `profile`
+/// back, with what the active tab shows now (`(tab id, url, title)`).
+pub fn browser_handed_back_message(profile: &str, tab: Option<(&str, &str, &str)>) -> String {
+    let shows = match tab {
+        Some((id, url, title)) => format!(" Tab {id} now shows {url} — {}.", single_line(title)),
+        None => String::new(),
+    };
+    format!(
+        "{BROWSER_BACK_FRAME}{}\nThe user handed this browser back to you.{shows} The page may \
+         have changed while they had it: read it again before acting on earlier refs.",
+        single_line(profile)
+    )
+}
+
+/// Whether `message` is a browser-control notice of `kind` (taken over or
+/// handed back) for the browser `profile`.
+pub fn is_browser_notice(message: &str, kind: NotificationKind, profile: &str) -> bool {
+    parse_notification_message(message)
+        .is_some_and(|notice| notice.kind == kind && notice.title == single_line(profile))
+}
+
 fn push_lines(message: &mut String, lines: &[String], omitted: usize) {
     for line in lines {
         message.push('\n');
@@ -133,23 +172,32 @@ pub enum NotificationKind {
     MonitorEnded { id: u64 },
     /// Background job `id` (its `write_stdin` session id) exited.
     JobExited { id: u32 },
+    /// The user took control of a browser (the title is its profile).
+    BrowserTakenOver,
+    /// The user handed a browser back (the title is its profile).
+    BrowserHandedBack,
 }
 
 /// An injected notification message, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedNotification<'a> {
     pub kind: NotificationKind,
-    /// The monitor's description, or the job's command line.
+    /// The monitor's description, the job's command line, or the browser's
+    /// profile.
     pub title: &'a str,
     /// Everything after the header line; may be empty.
     pub body: &'a str,
 }
 
-/// Parse an injected monitor or background-job message; `None` for any
-/// other message.
+/// Parse an injected monitor, background-job or browser-control message;
+/// `None` for any other message.
 pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_>> {
     let (header, body) = message.split_once('\n').unwrap_or((message, ""));
-    let (kind, title) = if let Some(rest) = header.strip_prefix(MONITOR_FRAME) {
+    let (kind, title) = if let Some(profile) = header.strip_prefix(BROWSER_TAKEN_FRAME) {
+        (NotificationKind::BrowserTakenOver, profile)
+    } else if let Some(profile) = header.strip_prefix(BROWSER_BACK_FRAME) {
+        (NotificationKind::BrowserHandedBack, profile)
+    } else if let Some(rest) = header.strip_prefix(MONITOR_FRAME) {
         let (tag, title) = rest.split_once("] ")?;
         let kind = match tag.strip_suffix(" ended") {
             Some(id) => NotificationKind::MonitorEnded {
@@ -176,7 +224,16 @@ pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_
 /// arrive in one message when they were queued while a turn ran. `None` when
 /// any of it is something else.
 pub fn parse_notification_messages(message: &str) -> Option<Vec<ParsedNotification<'_>>> {
-    let is_header = |line: &str| line.starts_with(MONITOR_FRAME) || line.starts_with(JOB_FRAME);
+    let is_header = |line: &str| {
+        [
+            MONITOR_FRAME,
+            JOB_FRAME,
+            BROWSER_TAKEN_FRAME,
+            BROWSER_BACK_FRAME,
+        ]
+        .iter()
+        .any(|frame| line.starts_with(frame))
+    };
     let mut starts = Vec::new();
     let mut offset = 0;
     for line in message.split_inclusive('\n') {
@@ -749,6 +806,25 @@ mod tests {
         assert_eq!(parsed[0].body, "passed");
         assert_eq!(parsed[1].kind, NotificationKind::JobExited { id: 12345 });
         assert_eq!(parse_notification_messages(&format!("hi\n{event}")), None);
+
+        let taken = browser_taken_over_message("work");
+        let back =
+            browser_handed_back_message("work", Some(("t2", "https://example.com/", "Home")));
+        let both = format!("{taken}\n\n{back}");
+        let parsed = parse_notification_messages(&both).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].kind, NotificationKind::BrowserTakenOver);
+        assert_eq!(parsed[0].title, "work");
+        assert!(parsed[0].body.contains("took control"));
+        assert_eq!(parsed[1].kind, NotificationKind::BrowserHandedBack);
+        assert_eq!(parsed[1].title, "work");
+        assert!(
+            parsed[1]
+                .body
+                .contains("Tab t2 now shows https://example.com/ — Home."),
+            "{}",
+            parsed[1].body
+        );
 
         assert_eq!(parse_notification_message("[monitor #x] nope"), None);
         assert_eq!(parse_notification_message("hello"), None);
