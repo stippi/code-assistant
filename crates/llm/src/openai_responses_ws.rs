@@ -62,7 +62,7 @@ use crate::{
     openai_responses::{ApiKeyAuth, AuthProvider, RequestCustomizer},
     types::*,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -942,8 +942,18 @@ impl OpenAIResponsesWsClient {
                                 if let Some(refusal) = stream.refusal() {
                                     return Err(refusal.into());
                                 }
-                                let reason = stream.incomplete_reason().unwrap_or("unknown");
-                                bail!("Response incomplete: {}", reason);
+                                // Stopped early, for example at the output
+                                // limit: the answer so far is the response,
+                                // its stop reason says why it ended.
+                                debug!(
+                                    "Response incomplete: {}",
+                                    stream.incomplete_reason().unwrap_or("unknown")
+                                );
+                                stream.finish()?;
+                                if let Some(cb) = streaming_callback {
+                                    cb(&StreamingChunk::StreamingComplete)?;
+                                }
+                                break;
                             }
                         },
                     }
@@ -1517,7 +1527,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_callback_abort_leaves_the_response_unfinished() {
-        let interrupt: CallbackRef<'_> = &|_| bail!("Interrupted by user");
+        let interrupt: CallbackRef<'_> = &|_| anyhow::bail!("Interrupted by user");
         let (result, progress) = read_stream(
             vec![created(), text_delta("Hi"), completed()],
             Some(interrupt),
@@ -1569,6 +1579,41 @@ mod tests {
         let (result, _) = read_stream(vec![created(), incomplete], None).await;
         let err = result.unwrap_err();
         assert!(err.is::<ProviderRefusal>(), "{err:#}");
+    }
+
+    /// An answer cut off at the output limit is the response, with the
+    /// limit as its stop reason, not an error.
+    #[tokio::test]
+    async fn test_incomplete_response_at_the_output_limit_keeps_the_answer() {
+        let message = serde_json::json!({
+            "type": "response.output_item.done",
+            "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Hel"}]}
+        });
+        let incomplete = serde_json::json!({
+            "type": "response.incomplete",
+            "response": {"id": "resp_1", "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}
+        });
+        let (result, progress) = read_stream(
+            vec![created(), text_delta("Hel"), message, incomplete],
+            None,
+        )
+        .await;
+        let (response, _) = result.unwrap();
+        assert_eq!(response.stop_reason, Some(StopReason::OutputLimit));
+        assert!(
+            matches!(&response.content[..], [ContentBlock::Text { text, .. }] if text == "Hel"),
+            "{:?}",
+            response.content
+        );
+        assert_eq!(response.usage.output_tokens, 5);
+        assert!(progress.finished, "incomplete is the terminal event");
+
+        let (result, _) = read_stream(vec![created(), text_delta("Hi"), completed()], None).await;
+        let (response, _) = result.unwrap();
+        assert_eq!(response.stop_reason, Some(StopReason::Finished));
     }
 
     #[tokio::test]

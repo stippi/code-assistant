@@ -2825,6 +2825,7 @@ mod tests {
                     cache_read_input_tokens: 0,
                 },
                 rate_limit_info: None,
+                stop_reason: None,
             };
             Ok(Box::new(
                 MockLLMProvider::new(vec![Ok(response)]).streaming(),

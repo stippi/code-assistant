@@ -290,6 +290,20 @@ const VERTEX_BLOCKING_FINISH_REASONS: &[&str] = &[
     "OTHER",
 ];
 
+/// The stop reason for the caller, from a candidate's `finishReason`
+/// (https://docs.cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/GenerateContentResponse#FinishReason).
+/// The content filters of [`VERTEX_BLOCKING_FINISH_REASONS`] count as
+/// refused, except `OTHER`, which names no filter.
+fn vertex_stop_reason(finish_reason: Option<&str>) -> Option<StopReason> {
+    Some(match finish_reason? {
+        "STOP" => StopReason::Finished,
+        "MAX_TOKENS" => StopReason::OutputLimit,
+        "OTHER" => StopReason::Other("OTHER".to_string()),
+        reason if VERTEX_BLOCKING_FINISH_REASONS.contains(&reason) => StopReason::Refused,
+        other => StopReason::Other(other.to_string()),
+    })
+}
+
 /// Join a reason code and the provider's optional message into the
 /// explanation of a `ProviderRefusal`.
 fn vertex_block_explanation(what: &str, reason: &str, message: Option<&str>) -> String {
@@ -426,6 +440,12 @@ fn convert_vertex_response(
     request_id: u64,
 ) -> Result<LLMResponse> {
     let block = vertex_response.block();
+    let stop_reason = vertex_stop_reason(
+        vertex_response
+            .candidates
+            .first()
+            .and_then(|candidate| candidate.finish_reason.as_deref()),
+    );
     let mut tool_counter = 0;
     let response = LLMResponse {
         content: vertex_response
@@ -483,6 +503,7 @@ fn convert_vertex_response(
             .map(|usage_metadata| usage_metadata.to_usage())
             .unwrap_or_default(),
         rate_limit_info: None,
+        stop_reason,
     };
 
     if let Some(refusal) = vertex_refusal(block, &response.content) {
@@ -499,6 +520,8 @@ struct VertexStreamingState {
     last_usage: Option<VertexUsageMetadata>,
     /// The last block the stream reported; see `VertexResponse::block`.
     block: Option<ProviderRefusal>,
+    /// The first candidate's last `finishReason`.
+    finish_reason: Option<String>,
 }
 
 impl VertexStreamingState {
@@ -509,6 +532,7 @@ impl VertexStreamingState {
             tool_counter: 0,
             last_usage: None,
             block: None,
+            finish_reason: None,
         }
     }
 }
@@ -1418,6 +1442,9 @@ impl VertexClient {
                 }
                 // Process candidates and their content parts if present
                 if let Some(candidate) = response.candidates.first() {
+                    if let Some(reason) = &candidate.finish_reason {
+                        state.finish_reason = Some(reason.clone());
+                    }
                     for part in &candidate.content.parts {
                         if let Some(text) = &part.text {
                             // Check if this is a thinking part
@@ -1495,6 +1522,7 @@ impl VertexClient {
             Ok(())
         };
 
+        let mut stopped_by_callback = false;
         let mut reader =
             SseReader::new(chunk_stream).record(self.recorder.as_ref(), Recorded::Payloads);
         while let Some(data) = reader.next_data().await? {
@@ -1515,6 +1543,7 @@ impl VertexClient {
                         false
                     })
                     .await;
+                    stopped_by_callback = true;
                     break;
                 }
                 Err(e) => return Err(e),
@@ -1548,6 +1577,11 @@ impl VertexClient {
                 .map(|usage_metadata| usage_metadata.to_usage())
                 .unwrap_or_default(),
             rate_limit_info: None,
+            stop_reason: if stopped_by_callback {
+                Some(StopReason::StoppedByCallback)
+            } else {
+                vertex_stop_reason(state.finish_reason.as_deref())
+            },
         })
     }
 }
@@ -1648,6 +1682,33 @@ impl LLMProvider for VertexClient {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// Gemini finish reasons, from the Vertex AI `FinishReason` reference.
+    #[test]
+    fn finish_reasons_are_mapped() {
+        assert_eq!(vertex_stop_reason(Some("STOP")), Some(StopReason::Finished));
+        assert_eq!(
+            vertex_stop_reason(Some("MAX_TOKENS")),
+            Some(StopReason::OutputLimit)
+        );
+        assert_eq!(
+            vertex_stop_reason(Some("SAFETY")),
+            Some(StopReason::Refused)
+        );
+        assert_eq!(
+            vertex_stop_reason(Some("MODEL_ARMOR")),
+            Some(StopReason::Refused)
+        );
+        assert_eq!(
+            vertex_stop_reason(Some("OTHER")),
+            Some(StopReason::Other("OTHER".into()))
+        );
+        assert_eq!(
+            vertex_stop_reason(Some("MALFORMED_FUNCTION_CALL")),
+            Some(StopReason::Other("MALFORMED_FUNCTION_CALL".into()))
+        );
+        assert_eq!(vertex_stop_reason(None), None);
+    }
 
     /// Google rejects the whole request over one unknown keyword, so the
     /// projection has to reach every nesting level — while leaving the

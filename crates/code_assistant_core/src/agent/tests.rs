@@ -524,12 +524,14 @@ async fn test_context_compaction_inserts_summary() -> Result<()> {
             cache_read_input_tokens: 0,
         },
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let idle_response = LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let mock_llm = MockLLMProvider::new(vec![Ok(idle_response), Ok(summary_response)]);
@@ -663,16 +665,19 @@ async fn test_compaction_reminds_about_active_skills() -> Result<()> {
             cache_read_input_tokens: 0,
         },
         rate_limit_info: None,
+        stop_reason: None,
     };
     let summary_response = LLMResponse {
         content: vec![ContentBlock::new_text("Summary of recent work")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
     let idle_response = LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let mock_llm = MockLLMProvider::new(vec![
@@ -764,12 +769,14 @@ async fn test_compaction_prompt_not_persisted_in_history() -> Result<()> {
             cache_read_input_tokens: 0,
         },
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let idle_response = LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let mock_llm = MockLLMProvider::new(vec![Ok(idle_response), Ok(summary_response)]);
@@ -889,12 +896,14 @@ async fn test_context_compaction_uses_only_messages_after_previous_summary() -> 
             cache_read_input_tokens: 0,
         },
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let idle_response = LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let mock_llm = MockLLMProvider::new(vec![Ok(idle_response), Ok(summary_response)]);
@@ -1292,6 +1301,7 @@ fn test_update_tool_call_in_text_with_offsets() -> Result<()> {
         content: vec![ContentBlock::new_text(original_text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let (parsed_tools, _) =
@@ -1375,6 +1385,7 @@ fn test_update_tool_call_in_text_caret_syntax() -> Result<()> {
         content: vec![ContentBlock::new_text(original_text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let (parsed_tools, _) =
@@ -2251,6 +2262,7 @@ async fn test_prompt_too_long_fallback_drops_exchange_and_compacts() -> Result<(
                 cache_read_input_tokens: 0,
             },
             rate_limit_info: None,
+            stop_reason: None,
         }),
         // Second (popped second): prompt too long error
         Err(anyhow::anyhow!(
@@ -2685,6 +2697,7 @@ fn text_response(text: &str) -> LLMResponse {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     }
 }
 
@@ -2693,6 +2706,7 @@ fn idle_response() -> LLMResponse {
         content: vec![ContentBlock::new_text("Done")],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     }
 }
 
@@ -2892,6 +2906,7 @@ async fn test_compaction_retries_once_when_the_model_answers_with_tool_calls() -
         )],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
     let (mut agent, mock_llm) = compaction_test_agent(vec![
         Ok(idle_response()),
@@ -2930,6 +2945,7 @@ async fn test_compaction_fails_when_the_model_never_answers_with_text() -> Resul
         )],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
     let (mut agent, _) = compaction_test_agent(vec![Ok(tool_only()), Ok(tool_only())]);
     agent.append_message(Message::new_user("Original request"))?;

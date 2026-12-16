@@ -3,6 +3,7 @@
 
 use super::output::{
     IncompleteDetails, OutputItem, ResponsesUsage, convert_output, output_refusal, refusal_error,
+    stop_reason,
 };
 use crate::types::*;
 use crate::{CallbackRef, StreamingChunk};
@@ -103,6 +104,10 @@ pub(crate) struct ResponseStream<'a> {
     refusal: Option<String>,
     /// Why the response stopped early (`response.incomplete`).
     incomplete_reason: Option<String>,
+    /// The terminal event's `status`.
+    status: Option<String>,
+    /// The callback ended the stream ([`Self::stop`]).
+    stopped: bool,
     message: Option<StreamedMessage>,
 }
 
@@ -118,6 +123,8 @@ impl<'a> ResponseStream<'a> {
             reasoning: ReasoningState::default(),
             refusal: None,
             incomplete_reason: None,
+            status: None,
+            stopped: false,
             message: None,
         }
     }
@@ -175,9 +182,26 @@ impl<'a> ResponseStream<'a> {
             }
             "response.incomplete" => {
                 self.incomplete_reason = IncompleteDetails::reason_in(event.response.as_ref());
+                self.status = Some("incomplete".to_string());
+                if let Some(usage) = event
+                    .response
+                    .as_ref()
+                    .and_then(ResponsesUsage::in_response)
+                {
+                    self.usage = usage;
+                }
                 return Ok(Progress::Incomplete);
             }
             "response.completed" => {
+                self.status = Some(
+                    event
+                        .response
+                        .as_ref()
+                        .and_then(|response| response.get("status"))
+                        .and_then(|status| status.as_str())
+                        .unwrap_or("completed")
+                        .to_string(),
+                );
                 if let Some(reason) = IncompleteDetails::reason_in(event.response.as_ref()) {
                     self.incomplete_reason = Some(reason);
                 }
@@ -243,6 +267,7 @@ impl<'a> ResponseStream<'a> {
     /// streamed and close the reasoning, without calling the callback again.
     pub(crate) fn stop(&mut self) {
         self.callback = None;
+        self.stopped = true;
         if let Some(message) = self.message.take()
             && !message.text.is_empty()
         {
@@ -294,6 +319,11 @@ impl<'a> ResponseStream<'a> {
     pub(crate) fn into_response(self) -> (LLMResponse, Option<String>) {
         (
             LLMResponse {
+                stop_reason: if self.stopped {
+                    Some(StopReason::StoppedByCallback)
+                } else {
+                    stop_reason(self.status.as_deref(), self.incomplete_reason.as_deref())
+                },
                 content: self.content,
                 usage: self.usage,
                 rate_limit_info: None,

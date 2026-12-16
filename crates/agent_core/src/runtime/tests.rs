@@ -580,6 +580,7 @@ impl LLMProvider for Scripted {
             content,
             usage: llm::Usage::zero(),
             rate_limit_info: None,
+            stop_reason: None,
         })
     }
 }
@@ -858,6 +859,7 @@ impl LLMProvider for Refusing {
                 content,
                 usage: llm::Usage::zero(),
                 rate_limit_info: None,
+                stop_reason: None,
             }),
             None => {
                 let refusal = anyhow::Error::from(llm::ProviderRefusal {

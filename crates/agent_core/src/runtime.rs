@@ -1601,6 +1601,7 @@ impl AgentRuntime {
             content,
             usage: llm::Usage::zero(),
             rate_limit_info: None,
+            stop_reason: None,
         };
         self.dialect
             .extract_requests(
@@ -1874,6 +1875,7 @@ impl AgentRuntime {
                     content: vec![ContentBlock::new_text(text.clone())],
                     usage: llm::Usage::zero(),
                     rate_limit_info: None,
+                    stop_reason: None,
                 };
                 if let Ok((requests, _)) =
                     dialect.extract_requests(&response, request_id, 0, registry)

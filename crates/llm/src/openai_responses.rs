@@ -331,13 +331,7 @@ impl OpenAIResponsesClient {
             let responses_response: ResponsesResponse = serde_json::from_str(&body)
                 .map_err(|e| anyhow::anyhow!("Failed to parse recorded response body: {e}"))?;
 
-            let (content, usage) = convert_response(responses_response)?;
-
-            Ok(LLMResponse {
-                content,
-                usage,
-                rate_limit_info: None,
-            })
+            convert_response(responses_response)
         }
     }
 
@@ -433,16 +427,7 @@ impl OpenAIResponsesClient {
         let responses_response: ResponsesResponse = serde_json::from_str(&response_text)
             .map_err(|e| ApiError::Unknown(format!("Failed to parse response: {e}")))?;
 
-        let (content, usage) = convert_response(responses_response)?;
-
-        Ok((
-            LLMResponse {
-                content,
-                usage,
-                rate_limit_info: None,
-            },
-            rate_limits,
-        ))
+        Ok((convert_response(responses_response)?, rate_limits))
     }
 
     async fn handle_streaming_response(

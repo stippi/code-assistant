@@ -246,6 +246,7 @@ async fn sub_agent_keeps_completed_child_evidence_when_later_request_fails() {
                 cache_read_input_tokens: 0,
             },
             rate_limit_info: None,
+            stop_reason: None,
         }),
     ])
     .streaming();
