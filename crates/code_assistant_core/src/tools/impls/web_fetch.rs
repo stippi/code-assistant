@@ -109,19 +109,28 @@ impl Tool for WebFetchTool {
 
     async fn execute<'a>(
         &self,
-        _context: &mut ToolContext<'a>,
+        context: &mut ToolContext<'a>,
         input: &mut Self::Input,
     ) -> Result<Self::Output> {
         // A throwaway headless browser per call, not one of the agent's
         // browsers: no shared cookies, nothing in the browser panel, and no
-        // dependency on the browser tool group being on.
-        match web::fetch_page(&input.url, BrowserTimeouts::default()).await {
-            Ok(page) => Ok(WebFetchOutput { page, error: None }),
-            Err(e) => Ok(WebFetchOutput {
-                page: WebPage::default(),
-                error: Some(format!("{e:#}")),
-            }),
-        }
+        // dependency on the browser tool group being on. The user's Stop
+        // abandons the fetch; dropping it kills that browser.
+        let fetch = web::fetch_page(&input.url, BrowserTimeouts::default());
+        let result = tokio::select! {
+            biased;
+            _ = context.cancelled() => None,
+            result = fetch => Some(result),
+        };
+        let error = match result {
+            Some(Ok(page)) => return Ok(WebFetchOutput { page, error: None }),
+            Some(Err(e)) => format!("{e:#}"),
+            None => "the fetch was stopped by the user".to_string(),
+        };
+        Ok(WebFetchOutput {
+            page: WebPage::default(),
+            error: Some(error),
+        })
     }
 }
 
@@ -161,6 +170,31 @@ mod tests {
         let rendered = output.render(&mut tracker);
 
         assert!(rendered.contains("Failed to fetch page: Connection failed"));
+    }
+
+    /// A stopped run does not wait for the page. (The token is cancelled
+    /// up front so the test needs no browser; the fetch races it either
+    /// way.)
+    #[tokio::test]
+    async fn a_stopped_run_abandons_the_fetch() {
+        let mut fixture = crate::mocks::ToolTestFixture::new();
+        let mut context = fixture.context();
+        let cancellation = tools_core::RunCancellation::default();
+        cancellation.cancel();
+        context.cancellation = Some(cancellation);
+        let mut input = WebFetchInput {
+            url: "http://127.0.0.1:9/".into(),
+            selectors: None,
+        };
+
+        let output = WebFetchTool
+            .execute(&mut context, &mut input)
+            .await
+            .unwrap();
+
+        assert!(!output.is_success());
+        let rendered = output.render(&mut ResourcesTracker::new());
+        assert!(rendered.contains("stopped by the user"), "{rendered}");
     }
 
     /// Outputs stored by earlier versions carry a `metadata` object; they
