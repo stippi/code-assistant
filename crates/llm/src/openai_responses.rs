@@ -591,10 +591,24 @@ impl RateLimitHandler for ResponsesRateLimitInfo {
 /// `response.failed` events and the WebSocket client's error frames, so a
 /// code is treated the same wherever it arrives.
 ///
-/// Rate limits and server errors are transient and flow into the client's
-/// retry pipeline. Every other code (`context_length_exceeded`,
-/// `insufficient_quota`, `invalid_prompt`, …) fails the same way again, so it
-/// becomes `ApiError::InvalidRequest`, which is not retried; the agent loop
+/// A named code decides; the type only when there is no code (OpenAI sends
+/// a spent budget as type `rate_limit_error` with code
+/// `credit_balance_exhausted`, which waiting does not cure). Transient, so
+/// retried by the client:
+/// - rate limits: `rate_limit_exceeded` (Responses `response.failed`),
+///   `rate_limit_error` with `slow_down` (OpenAI error codes guide),
+///   `too_many_requests` (Azure OpenAI's edge);
+/// - overloaded: `service_unavailable_error` with `server_is_overloaded`
+///   (OpenAI error codes guide), `overloaded_error` (Anthropic errors, also
+///   in `anthropic.rs`);
+/// - server errors: `server_error` (Responses `response.failed`), `api_error`
+///   and `timeout_error` (Anthropic errors);
+/// - an error naming neither type nor code: nothing says the request was at
+///   fault, so it counts as a failure on the server's side.
+///
+/// Every other named code (`context_length_exceeded`, `insufficient_quota`,
+/// `invalid_prompt`, …) fails the same way again, so it becomes
+/// `ApiError::InvalidRequest`, which is not retried; the agent loop
 /// recognises `context_length_exceeded` in the message and compacts.
 pub(crate) fn response_error(error_type: &str, code: &str, message: &str) -> ApiError {
     let message = if message.is_empty() {
@@ -612,19 +626,17 @@ pub(crate) fn response_error(error_type: &str, code: &str, message: &str) -> Api
         format!("{error_type} ({code}): {message}")
     };
 
-    let is = |names: &[&str]| names.contains(&error_type) || names.contains(&code);
-    if is(&[
-        "too_many_requests",
-        "rate_limit_exceeded",
-        "rate_limit_error",
-    ]) {
-        ApiError::RateLimit(error_msg)
-    } else if is(&["overloaded_error", "server_is_overloaded"]) {
-        ApiError::Overloaded(error_msg)
-    } else if is(&["server_error", "internal_server_error"]) {
-        ApiError::ServiceError(error_msg)
-    } else {
-        ApiError::InvalidRequest(error_msg)
+    let name = if code.is_empty() { error_type } else { code };
+    match name {
+        "" => ApiError::ServiceError(error_msg),
+        "rate_limit_exceeded" | "rate_limit_error" | "slow_down" | "too_many_requests" => {
+            ApiError::RateLimit(error_msg)
+        }
+        "server_is_overloaded" | "service_unavailable_error" | "overloaded_error" => {
+            ApiError::Overloaded(error_msg)
+        }
+        "server_error" | "api_error" | "timeout_error" => ApiError::ServiceError(error_msg),
+        _ => ApiError::InvalidRequest(error_msg),
     }
 }
 
@@ -2663,6 +2675,73 @@ mod tests {
     fn error_event(error_type: &str, code: &str, message: &str) -> serde_json::Value {
         serde_json::json!({"type": "error",
             "error": {"type": error_type, "code": code, "message": message}})
+    }
+
+    /// Which `type` / `code` pairs are retried. Sources for the transient
+    /// names are listed at `response_error`.
+    #[test]
+    fn test_response_error_table() {
+        use std::mem::discriminant;
+        let service = ApiError::ServiceError(String::new());
+        let overloaded = ApiError::Overloaded(String::new());
+        let rate_limit = ApiError::RateLimit(String::new());
+        let permanent = ApiError::InvalidRequest(String::new());
+        for (error_type, code, expected) in [
+            // Nothing named: an unknown failure on the server's side.
+            ("", "", &service),
+            ("server_error", "", &service),
+            ("", "server_error", &service),
+            ("api_error", "", &service),
+            ("timeout_error", "", &service),
+            ("overloaded_error", "", &overloaded),
+            (
+                "service_unavailable_error",
+                "server_is_overloaded",
+                &overloaded,
+            ),
+            ("service_unavailable_error", "", &overloaded),
+            ("too_many_requests", "too_many_requests", &rate_limit),
+            ("rate_limit_exceeded", "", &rate_limit),
+            ("rate_limit_error", "slow_down", &rate_limit),
+            ("", "rate_limit_exceeded", &rate_limit),
+            // A named code decides over the type: a spent budget comes as a
+            // rate limit type but does not pass by waiting.
+            ("rate_limit_error", "credit_balance_exhausted", &permanent),
+            (
+                "invalid_request_error",
+                "context_length_exceeded",
+                &permanent,
+            ),
+            ("", "insufficient_quota", &permanent),
+            ("server_error", "some_new_code", &permanent),
+            ("invalid_request_error", "", &permanent),
+        ] {
+            let error = response_error(error_type, code, "x");
+            assert_eq!(
+                discriminant(&error),
+                discriminant(expected),
+                "({error_type:?}, {code:?}) -> {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_errors_naming_no_cause_are_retried() {
+        let error = stream_events(&[serde_json::json!({"type": "error"})])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failed_stream_api_error(&error), ApiError::ServiceError(_)),
+            "{error:#}"
+        );
+        let error = stream_events(&[serde_json::json!({"type": "response.failed",
+            "response": {"id": "resp_1", "status": "failed", "output": []}})])
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(failed_stream_api_error(&error), ApiError::ServiceError(_)),
+            "{error:#}"
+        );
     }
 
     /// An `error` event names its cause like a `response.failed` event, and

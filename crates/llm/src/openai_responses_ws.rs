@@ -2651,6 +2651,17 @@ mod tests {
     }
 
     #[test]
+    fn test_an_error_frame_naming_no_cause_is_retried() {
+        let frame: WsStreamEvent =
+            serde_json::from_value(serde_json::json!({"type": "error"})).unwrap();
+        let error = error_frame_error(&frame);
+        assert!(
+            matches!(api_error(&error), ApiError::ServiceError(_)),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn test_rejected_incremental_chain_calls_for_a_reconnect() {
         // The wrapped 400 exactly as the server words it.
         let frame: WsStreamEvent = serde_json::from_value(error_frame(
