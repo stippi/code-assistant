@@ -667,10 +667,13 @@ impl Gpui {
                 let persisted = self.persisted_projects.lock().unwrap().clone();
                 self.update_project_sidebar(cx, |sidebar, cx| {
                     sidebar.set_persisted_projects(persisted, cx);
-                    // Get updated sessions list
+                    // Get updated sessions list. Before the first listing it
+                    // holds only the sessions loaded so far; the flag is read
+                    // first, as it is set after the listing is stored.
+                    let listed = self.chat_sessions_loaded();
                     let updated_sessions = self.chat_sessions.lock().unwrap().clone();
                     let lifecycles = self.session_lifecycles.lock().unwrap().clone();
-                    sidebar.update_sessions(updated_sessions, lifecycles, cx);
+                    sidebar.update_sessions(updated_sessions, lifecycles, listed, cx);
                     cx.notify();
                 });
                 debug!("UI: Updated project sidebar for session metadata change");
