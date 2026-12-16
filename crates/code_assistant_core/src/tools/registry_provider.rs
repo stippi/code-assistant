@@ -22,13 +22,20 @@
 //! gone. No connection a live run holds is ever shut down under it — except
 //! by an explicit [restart](McpServerControl::restart).
 //!
-//! It also tracks how each server fared ([`McpServerHealth`]) and publishes
-//! changes as app-scoped [`UiEvent::McpServerStatusChanged`] events.
+//! Each project's registry is built under its own lock, so a slow server in
+//! one project does not hold up another project's run start; a server two
+//! builds share connects once.
+//!
+//! Every server's pooled connection, health and login state live in one
+//! `ServerStates` (`tools::mcp_server_state`); changes are published as app-scoped
+//! [`UiEvent::McpServerStatusChanged`](crate::ui::ui_events::UiEvent::McpServerStatusChanged)
+//! events.
 //!
 //! A server whose login expired is connected for every session alike, but
 //! its login is renewed through the browser only once a session that has the
-//! server switched on asks for a registry — never for the pre-warm, and never
-//! for a session that switched it off.
+//! server switched on asks for a registry — never for the pre-warm, never for
+//! a session that switched it off, and never by a build itself. A completed
+//! login makes the cached registries stale; a silent token refresh does not.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -326,7 +333,7 @@ impl McpServerControl for ConfigToolRegistry {
     }
 
     /// Restarts the server `req`'s session means by `name` (see
-    /// [`Self::resolve`]); a server of the same name from another
+    /// `resolve`); a server of the same name from another
     /// configuration keeps its connection.
     async fn restart(&self, name: &str, req: RegistryRequest) -> Arc<ToolRegistry> {
         tracing::info!(server = name, "Restarting MCP server");
