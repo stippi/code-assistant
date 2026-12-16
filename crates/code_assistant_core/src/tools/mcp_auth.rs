@@ -413,6 +413,15 @@ pub(crate) fn pretend_login_running(
     sender
 }
 
+/// Whether a login of `server`, configured as `config`, is running.
+#[cfg(test)]
+pub(crate) fn login_running(server: &str, config: &McpServerConfig) -> bool {
+    LOGINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&mcp::mcp_oauth_token_path(server, config))
+}
+
 /// Read the redirect request off `stream` and return its decoded query
 /// parameters.
 async fn read_callback_query(

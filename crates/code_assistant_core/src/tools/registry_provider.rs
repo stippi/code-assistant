@@ -248,7 +248,10 @@ impl ConfigToolRegistry {
         let generation = self.servers.generation();
         let registry = crate::tools::default_registry_with_mcp(
             local_mcp_dir.as_deref(),
-            self,
+            &Build {
+                registry: self,
+                generation,
+            },
             self.interactive,
         )
         .await;
@@ -403,8 +406,42 @@ impl ConnectionProvider for ConfigToolRegistry {
         config: &McpServerConfig,
         outcome: Result<&[String], &anyhow::Error>,
     ) {
+        let generation = self.servers.generation();
         self.servers
-            .registered(&ServerKey::new(name, config), config, outcome);
+            .registered(&ServerKey::new(name, config), config, outcome, generation);
+    }
+}
+
+/// One registry build: connects through the pool, and reports outcomes as of
+/// the generation the build started in, so a login completed meanwhile is
+/// not taken back by the build's older `AuthorizationRequired`.
+struct Build<'a> {
+    registry: &'a ConfigToolRegistry,
+    generation: u64,
+}
+
+#[async_trait]
+impl ConnectionProvider for Build<'_> {
+    async fn get_or_connect(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+    ) -> Result<Arc<McpServerConnection>> {
+        self.registry.get_or_connect(name, config).await
+    }
+
+    fn registered(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+        outcome: Result<&[String], &anyhow::Error>,
+    ) {
+        self.registry.servers.registered(
+            &ServerKey::new(name, config),
+            config,
+            outcome,
+            self.generation,
+        );
     }
 }
 
@@ -886,6 +923,7 @@ mod tests {
                     &key,
                     &server_config,
                     Ok(&["mcp__pipe__echo".to_string()]),
+                    0,
                 );
 
                 server.abort();
@@ -1313,6 +1351,85 @@ mod tests {
         )
         .await;
         hanging.abort();
+    }
+
+    /// A registry built while a tool call waits in a login does not wait for
+    /// it: the server needs a login there. The session's renewal joins the
+    /// running login instead of starting another, and once the login is done
+    /// the server is connected and the registries are stale.
+    #[tokio::test]
+    async fn a_build_during_a_login_joins_it() {
+        use std::sync::atomic::Ordering;
+
+        let (url, expired, server) = spawn_echo_server().await;
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            format!(r#"{{ "servers": {{ "echo": {{ "url": "{url}" }} }} }}"#),
+        )
+        .unwrap();
+        std::fs::write(project.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let echo = crate::tools::mcp::resolve_mcp_server("echo", None).unwrap();
+                // A previous login, so its expiry is renewed.
+                store_token("echo", &echo, 1_000);
+                let provider = ConfigToolRegistry::new();
+                let global = provider.current().await;
+                let finish = crate::tools::mcp_auth::pretend_login_running("echo", &echo);
+                assert!(crate::tools::mcp_auth::login_running("echo", &echo));
+
+                expired.store(true, Ordering::SeqCst);
+                let connection = pooled(&provider, "echo");
+                let call = tokio::spawn({
+                    let connection = connection.clone();
+                    async move { connection.call_tool("echo", None).await }
+                });
+                // Wait until the call waits in the login.
+                for _ in 0..200 {
+                    let error = connection.list_tools().await.unwrap_err();
+                    if format!("{error:#}").contains("in progress") {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+
+                let session = RegistryRequest {
+                    session_disabled_mcp_servers: Some(Vec::new()),
+                    ..project_request(project.path())
+                };
+                let registry = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    provider.current_for(session),
+                )
+                .await
+                .expect("the build waited for the login");
+                assert!(registry.get("mcp__echo__echo").is_none());
+                assert_eq!(
+                    provider.statuses().remove("echo"),
+                    Some(McpServerHealth::NeedsLogin)
+                );
+                // The renewal joined it: still the one login, not ended.
+                assert!(crate::tools::mcp_auth::login_running("echo", &echo));
+
+                expired.store(false, Ordering::SeqCst);
+                finish.send(Ok(())).unwrap();
+                // `Echo` answers no calls; that the call ends is what counts.
+                let _ = call.await.unwrap();
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    provider.statuses().remove("echo"),
+                    Some(McpServerHealth::Connected { tools: 1 })
+                );
+                assert!(!Arc::ptr_eq(&global, &provider.current().await));
+            },
+        )
+        .await;
+        server.abort();
     }
 
     /// A project server that shares a global server's name is another

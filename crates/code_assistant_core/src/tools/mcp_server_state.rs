@@ -91,6 +91,8 @@ struct ServerState {
     /// How many tools it contributed when it was last listed.
     tools: usize,
     login: Login,
+    /// The [`ServerStates::generation`] its last login completed in.
+    logged_in: u64,
     /// When the state last changed, for choosing between servers sharing a
     /// name.
     changed: u64,
@@ -105,6 +107,7 @@ impl ServerState {
             health: None,
             tools: 0,
             login: Login::Fine,
+            logged_in: 0,
             changed: 0,
         }
     }
@@ -291,13 +294,16 @@ impl ServerStates {
         }
     }
 
-    /// Take over how `key` fared in a registry build: the tools it
-    /// contributed, or the error that prevented it.
+    /// Take over how `key` fared in a registry build that started in
+    /// `generation`: the tools it contributed, or the error that prevented
+    /// it. A login it found missing is not taken over when a login completed
+    /// after the build started: the build's next run sees the fresh one.
     pub fn registered(
         &self,
         key: &ServerKey,
         config: &McpServerConfig,
         outcome: Result<&[String], &anyhow::Error>,
+        generation: u64,
     ) {
         self.update(key, config, |state| match outcome {
             Ok(tools) => {
@@ -310,6 +316,9 @@ impl ServerStates {
                     .downcast_ref::<mcp_client::AuthorizationRequired>()
                     .is_some() =>
             {
+                if state.logged_in > generation {
+                    return;
+                }
                 state.health = Some(McpServerHealth::NeedsLogin);
                 state.login = Login::needed(true, config, key);
             }
@@ -346,13 +355,15 @@ impl ServerStates {
     /// call), else as not connected until a build connects it. Registries
     /// built meanwhile lack its tools, so they are all stale.
     pub fn login_completed(&self, key: &ServerKey) {
+        self.invalidate_registries();
+        let generation = self.generation();
         self.update_known(key, |state| {
             state.login = Login::Fine;
+            state.logged_in = generation;
             state.health = state
                 .usable_connection()
                 .map(|_| McpServerHealth::Connected { tools: state.tools });
         });
-        self.invalidate_registries();
     }
 
     /// A login of `key` failed or was postponed: it needs one, which the
@@ -425,6 +436,31 @@ mod tests {
         );
     }
 
+    /// A build that started before a login completed and then reports the
+    /// login missing does not take the fresh login back: no renewal starts.
+    #[test]
+    fn an_older_build_does_not_undo_a_completed_login() {
+        let states = ServerStates::default();
+        let config = cfg(McpTransport::http("https://remote.example.com/mcp"));
+        let key = ServerKey::new("remote", &config);
+        let needs_login = anyhow::Error::new(mcp_client::AuthorizationRequired {
+            server: "remote".into(),
+            challenge: String::new(),
+        });
+        states.registered(&key, &config, Err(&needs_login), states.generation());
+        assert_eq!(states.take_logins_to_renew(&[]).len(), 1);
+
+        let build_started = states.generation();
+        states.login_completed(&key);
+        states.registered(&key, &config, Err(&needs_login), build_started);
+        assert!(states.take_logins_to_renew(&[]).is_empty());
+        assert_eq!(states.health(&key), None);
+
+        // A build that started after the login does report a missing one.
+        states.registered(&key, &config, Err(&needs_login), states.generation());
+        assert_eq!(states.health(&key), Some(McpServerHealth::NeedsLogin));
+    }
+
     /// Two servers sharing a name keep their own state; the frontends see
     /// the one that changed last.
     #[test]
@@ -439,8 +475,8 @@ mod tests {
             server: "x".into(),
             challenge: String::new(),
         });
-        states.registered(&global_key, &global, Err(&needs_login));
-        states.registered(&project_key, &project, Err(&anyhow::anyhow!("refused")));
+        states.registered(&global_key, &global, Err(&needs_login), 0);
+        states.registered(&project_key, &project, Err(&anyhow::anyhow!("refused")), 0);
         assert!(matches!(
             states.statuses().get("x"),
             Some(McpServerHealth::Failed { .. })
