@@ -84,9 +84,12 @@ impl ServerState {
         }
     }
 
-    /// The live connection.
+    /// The live connection, unless it ended for good: a stdio server whose
+    /// process exited stays dead, an HTTP session reopens on its next
+    /// request.
     fn usable_connection(&self) -> Option<Arc<McpServerConnection>> {
-        self.connection.upgrade()
+        let connection = self.connection.upgrade()?;
+        (!connection.is_closed() || self.config.transport.is_http()).then_some(connection)
     }
 
     /// What the frontends see: `None` while not connected.
@@ -96,8 +99,8 @@ impl ServerState {
             return Some(health);
         }
         // Dropped with the last registry that used it.
-        let connection = self.connection.upgrade()?;
-        if connection.is_closed() {
+        self.connection.upgrade()?;
+        if self.usable_connection().is_none() {
             return Some(McpServerHealth::Failed {
                 error: "The connection to the server closed".to_string(),
             });
@@ -206,7 +209,10 @@ impl ServerStates {
             .clone()
     }
 
-    /// The pooled connection of `key`, if any.
+    /// The pooled connection of `key`, unless there is none or it ended for
+    /// good (see [`ServerState::usable_connection`]). A build that finds a
+    /// stdio server's process exited launches it again; that happens once
+    /// per registry build, never per call.
     pub fn pooled_connection(&self, key: &ServerKey) -> Option<Arc<McpServerConnection>> {
         self.locked().get(key)?.usable_connection()
     }

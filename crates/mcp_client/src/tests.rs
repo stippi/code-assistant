@@ -993,3 +993,62 @@ async fn a_hanging_resource_listing_does_not_hold_up_registration() {
     let servers = registry.extension::<crate::McpResourceServers>().unwrap();
     assert!(servers.get("slow").unwrap().catalog.resources.is_empty());
 }
+
+/// Listing tools reopens an HTTP session that ended, as a rebuilt registry
+/// does with a pooled connection.
+#[tokio::test]
+async fn listing_tools_reopens_an_ended_http_session() {
+    let (url, _server) = spawn_http_server().await;
+    let config = server_config(json!({ "url": url }));
+    let connection = Arc::new(
+        McpServerConnection::connect("http-test", &config, None)
+            .await
+            .unwrap(),
+    );
+    connection.close();
+    assert!(connection.is_closed());
+
+    let mut registry = ToolRegistry::new();
+    let registered = register_connection_tools(&mut registry, connection.clone(), &config, &[])
+        .await
+        .expect("the listing reopens the session");
+    assert_eq!(registered, ["mcp__http-test__echo", "mcp__http-test__fail"]);
+    assert!(!connection.is_closed());
+}
+
+/// Registration lists tools and resources without renewing an expired
+/// login: it may run for a session that has the server switched off. The
+/// listing fails with `AuthorizationRequired`, so the embedder can renew the
+/// login when a session wants the server.
+#[tokio::test]
+async fn registration_never_renews_an_expired_login() {
+    use std::sync::atomic::Ordering;
+    let (url, expired, _server) = spawn_expiring_http_server(|| ResourceServer).await;
+    let config = server_config(json!({ "url": url }));
+    let reauthorizer = Arc::new(FakeReauthorizer {
+        expired: expired.clone(),
+        calls: Default::default(),
+        decline: false,
+    });
+    let connection = Arc::new(
+        McpServerConnection::connect("expiring", &config, None)
+            .await
+            .unwrap()
+            .with_reauthorizer(reauthorizer.clone()),
+    );
+    expired.store(true, Ordering::SeqCst);
+
+    let mut registry = ToolRegistry::new();
+    let error = register_connection_tools(&mut registry, connection, &config, &[])
+        .await
+        .expect_err("the login expired");
+    assert!(
+        error
+            .downcast_ref::<crate::auth::AuthorizationRequired>()
+            .is_some(),
+        "{error:#}"
+    );
+    // Give a resource listing that might still run time to ask.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(reauthorizer.calls.load(Ordering::SeqCst), 0);
+}

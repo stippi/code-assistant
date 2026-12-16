@@ -615,6 +615,241 @@ mod tests {
         (format!("http://{addr}/mcp"), server)
     }
 
+    /// An MCP server offering one tool, `echo`.
+    struct Echo;
+
+    impl rmcp::ServerHandler for Echo {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<rmcp::model::PaginatedRequestParams>,
+            _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+        ) -> Result<rmcp::model::ListToolsResult, rmcp::model::ErrorData> {
+            let schema = serde_json::json!({ "type": "object" });
+            let serde_json::Value::Object(schema) = schema else {
+                unreachable!()
+            };
+            Ok(rmcp::model::ListToolsResult::with_all_items(vec![
+                rmcp::model::Tool::new("echo", "Echo", Arc::new(schema)),
+            ]))
+        }
+    }
+
+    /// [`Echo`] over HTTP. While the returned flag is set, every request gets
+    /// a `401` OAuth challenge, as when the login expired. Returns the URL,
+    /// the flag and the server task.
+    async fn spawn_echo_server() -> (
+        String,
+        Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::response::IntoResponse;
+        use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+        use rmcp::transport::streamable_http_server::tower::{
+            StreamableHttpServerConfig, StreamableHttpService,
+        };
+        use std::sync::atomic::Ordering;
+
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let service = StreamableHttpService::new(
+            || Ok(Echo),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+        let flag = expired.clone();
+        let router =
+            axum::Router::new()
+                .nest_service("/mcp", service)
+                .layer(axum::middleware::from_fn(
+                    move |request: axum::extract::Request, next: axum::middleware::Next| {
+                        let flag = flag.clone();
+                        async move {
+                            if flag.load(Ordering::SeqCst) {
+                                return (
+                                    axum::http::StatusCode::UNAUTHORIZED,
+                                    [("WWW-Authenticate", "Bearer error=\"invalid_token\"")],
+                                    "token expired",
+                                )
+                                    .into_response();
+                            }
+                            next.run(request).await
+                        }
+                    },
+                ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}/mcp"), expired, server)
+    }
+
+    /// The pooled connection of the global server `name`.
+    fn pooled(provider: &ConfigToolRegistry, name: &str) -> Arc<McpServerConnection> {
+        let config = crate::tools::mcp::resolve_mcp_server(name, None).unwrap();
+        provider
+            .servers
+            .pooled_connection(&ServerKey::new(name, &config))
+            .expect("a pooled connection")
+    }
+
+    /// An HTTP server whose session ended still reads as connected — its
+    /// next request reopens it — and a rebuilt registry lists its tools
+    /// again.
+    #[tokio::test]
+    async fn a_rebuild_reopens_an_ended_http_session() {
+        let (url, _expired, server) = spawn_echo_server().await;
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            format!(r#"{{ "servers": {{ "echo": {{ "url": "{url}" }} }} }}"#),
+        )
+        .unwrap();
+        std::fs::write(project.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let provider = ConfigToolRegistry::new();
+                let global = provider.current().await;
+                assert!(global.get("mcp__echo__echo").is_some());
+                pooled(&provider, "echo").close();
+                assert_eq!(
+                    provider.statuses().remove("echo"),
+                    Some(McpServerHealth::Connected { tools: 1 })
+                );
+
+                let rebuilt = provider.current_for(project_request(project.path())).await;
+                assert!(rebuilt.get("mcp__echo__echo").is_some());
+                assert!(!pooled(&provider, "echo").is_closed());
+            },
+        )
+        .await;
+        server.abort();
+    }
+
+    /// A stdio server whose process exited reads as failed, and a rebuilt
+    /// registry launches it again instead of keeping the dead connection.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_rebuild_relaunches_an_exited_stdio_server() {
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        // Configured as stdio; the first connection is an in-process server
+        // over a pipe, pooled by hand, whose end stands for the process
+        // exiting. Launching the command fails.
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            r#"{ "servers": { "pipe": { "command": "unused" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(project.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                use rmcp::ServiceExt;
+                let provider = ConfigToolRegistry::new();
+                let server_config = crate::tools::mcp::resolve_mcp_server("pipe", None).unwrap();
+                let key = ServerKey::new("pipe", &server_config);
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let server = tokio::spawn(async move {
+                    let service = Echo.serve(server_io).await.unwrap();
+                    let _ = service.waiting().await;
+                });
+                let connection = Arc::new(
+                    McpServerConnection::connect_transport("pipe", client_io)
+                        .await
+                        .unwrap(),
+                );
+                provider.servers.connect_lock(&key, &server_config);
+                provider.servers.pool(&key, &connection);
+                provider.servers.registered(
+                    &key,
+                    &server_config,
+                    Ok(&["mcp__pipe__echo".to_string()]),
+                );
+
+                server.abort();
+                let _ = server.await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                assert!(connection.is_closed());
+                assert!(matches!(
+                    provider.statuses().remove("pipe"),
+                    Some(McpServerHealth::Failed { .. })
+                ));
+                assert!(provider.servers.pooled_connection(&key).is_none());
+
+                // The rebuild launches the (here: missing) command again.
+                let _rebuilt = provider.current_for(project_request(project.path())).await;
+                let Some(McpServerHealth::Failed { error }) = provider.statuses().remove("pipe")
+                else {
+                    panic!("expected a failure, got {:?}", provider.statuses());
+                };
+                assert!(error.contains("failed to launch"), "{error}");
+            },
+        )
+        .await;
+    }
+
+    /// A rebuild that finds a pooled server's login expired renews nothing
+    /// for a session that has the server switched off; the login is renewed
+    /// once a session that has it on asks.
+    #[tokio::test]
+    async fn a_rebuild_never_renews_a_login_for_a_session_with_the_server_off() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::Ordering;
+
+        let (url, expired, server) = spawn_echo_server().await;
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            format!(r#"{{ "servers": {{ "echo": {{ "url": "{url}" }} }} }}"#),
+        )
+        .unwrap();
+        std::fs::write(project.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let renewed = Arc::new(StdMutex::new(Vec::<String>::new()));
+                let provider = ConfigToolRegistry::with_login_renewal(false, {
+                    let renewed = renewed.clone();
+                    Box::new(move |name, _| renewed.lock().unwrap().push(name.to_string()))
+                });
+                let _global = provider.current().await;
+                expired.store(true, Ordering::SeqCst);
+
+                let off = RegistryRequest {
+                    session_disabled_mcp_servers: Some(vec!["echo".to_string()]),
+                    ..project_request(project.path())
+                };
+                let registry = provider.current_for(off.clone()).await;
+                assert!(registry.get("mcp__echo__echo").is_none());
+                assert_eq!(
+                    provider.statuses().remove("echo"),
+                    Some(McpServerHealth::NeedsLogin)
+                );
+                assert!(renewed.lock().unwrap().is_empty());
+
+                let on = RegistryRequest {
+                    session_disabled_mcp_servers: Some(Vec::new()),
+                    ..off
+                };
+                let _registry = provider.current_for(on).await;
+                assert_eq!(*renewed.lock().unwrap(), vec!["echo".to_string()]);
+            },
+        )
+        .await;
+        server.abort();
+    }
+
     /// A project server that shares a global server's name is another
     /// server: its failure neither replaces the global server's need for a
     /// login nor gets that login renewed, and restarting it in the project

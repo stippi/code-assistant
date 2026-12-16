@@ -6,7 +6,7 @@
 //! registry, in its [`McpResourceServers`] extension. A server that fails to
 //! start contributes an error status instead of tools.
 
-use crate::client::McpServerConnection;
+use crate::client::{McpServerConnection, Renewal};
 use crate::config::{McpServerConfig, McpServersConfig};
 use crate::resources::{McpResourceServers, ResourceCatalog, ResourceServer};
 use crate::tool::McpTool;
@@ -132,7 +132,9 @@ struct Discovered {
 /// readable, and `list_files` lists them again (with the full timeout).
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// List a server's tools and, alongside, its resources.
+/// List a server's tools and, alongside, its resources. Neither listing
+/// renews an expired login: registries are built for sessions that may have
+/// the server switched off.
 async fn discover(connection: Arc<McpServerConnection>) -> Result<Discovered> {
     let catalog = async {
         if !connection.supports_resources() {
@@ -140,7 +142,8 @@ async fn discover(connection: Arc<McpServerConnection>) -> Result<Discovered> {
         }
         // A failed listing still offers the server's resources: reading may
         // work, and listing again reports the error when the model asks.
-        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, ResourceCatalog::discover(&connection))
+        let listing = ResourceCatalog::discover_with(&connection, Renewal::Never);
+        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, listing)
             .await
             .unwrap_or_else(|_elapsed| Err(anyhow!("no answer within {CATALOG_TIMEOUT:?}")))
             .inspect_err(|error| {
