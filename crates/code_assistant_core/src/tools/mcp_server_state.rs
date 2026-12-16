@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::SystemTime;
 
 use mcp_client::{McpServerConfig, McpServerConnection};
 
@@ -51,7 +52,31 @@ enum Login {
         /// login: set when a connect or listing found it expired, cleared
         /// once a renewal started.
         renew: bool,
+        /// When its token file was last modified as the login was found
+        /// missing: a change means a login was stored outside the app (the
+        /// CLI's `mcp-login`). A refresh cannot change it, since a login
+        /// that is needed does not work.
+        token_modified: Option<SystemTime>,
     },
+}
+
+impl Login {
+    fn needed(renew: bool, config: &McpServerConfig, key: &ServerKey) -> Self {
+        Self::Needed {
+            renew,
+            token_modified: token_modified(key, config),
+        }
+    }
+}
+
+/// When the token file of server `key` was last modified, if it has one.
+fn token_modified(key: &ServerKey, config: &McpServerConfig) -> Option<SystemTime> {
+    if !config.transport.is_http() {
+        return None;
+    }
+    std::fs::metadata(crate::tools::mcp::mcp_oauth_token_path(key.name(), config))
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 /// The state of one server.
@@ -115,6 +140,9 @@ pub(crate) struct ServerStates {
     servers: Mutex<HashMap<ServerKey, ServerState>>,
     /// Counts state changes, see [`ServerState::changed`].
     clock: AtomicU64,
+    /// Counts the events after which a cached registry may lack a server's
+    /// tools or hold a closed connection: completed logins and restarts.
+    generation: AtomicU64,
     /// Where state changes are published, once wired.
     events: OnceLock<EventStream>,
 }
@@ -122,6 +150,38 @@ pub(crate) struct ServerStates {
 impl ServerStates {
     pub fn set_event_stream(&self, events: EventStream) {
         let _ = self.events.set(events);
+    }
+
+    /// Registries built in an older generation are stale.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Make every registry built so far stale.
+    pub fn invalidate_registries(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Make every registry built so far stale if a server that needs a login
+    /// got one stored outside the app since (its token file changed).
+    pub fn notice_logins_stored_elsewhere(&self) {
+        let mut stored = false;
+        for (key, state) in self.locked().iter_mut() {
+            if let Login::Needed {
+                token_modified: seen,
+                ..
+            } = &mut state.login
+            {
+                let now = token_modified(key, &state.config);
+                if now != *seen {
+                    *seen = now;
+                    stored = true;
+                }
+            }
+        }
+        if stored {
+            self.invalidate_registries();
+        }
     }
 
     fn locked(&self) -> MutexGuard<'_, HashMap<ServerKey, ServerState>> {
@@ -251,7 +311,7 @@ impl ServerStates {
                     .is_some() =>
             {
                 state.health = Some(McpServerHealth::NeedsLogin);
-                state.login = Login::Needed { renew: true };
+                state.login = Login::needed(true, config, key);
             }
             Err(error) => {
                 state.health = Some(McpServerHealth::Failed {
@@ -269,11 +329,13 @@ impl ServerStates {
         servers
             .iter_mut()
             .filter(|(key, state)| {
-                state.login == Login::Needed { renew: true }
+                matches!(state.login, Login::Needed { renew: true, .. })
                     && !disabled.iter().any(|name| name == key.name())
             })
             .map(|(key, state)| {
-                state.login = Login::Needed { renew: false };
+                if let Login::Needed { renew, .. } = &mut state.login {
+                    *renew = false;
+                }
                 (key.clone(), state.config.clone())
             })
             .collect()
@@ -281,7 +343,8 @@ impl ServerStates {
 
     /// A login of `key` completed: it needs none any more, and reads as
     /// connected while it has a connection (that renewed its login during a
-    /// call), else as not connected until a build connects it.
+    /// call), else as not connected until a build connects it. Registries
+    /// built meanwhile lack its tools, so they are all stale.
     pub fn login_completed(&self, key: &ServerKey) {
         self.update_known(key, |state| {
             state.login = Login::Fine;
@@ -289,6 +352,7 @@ impl ServerStates {
                 .usable_connection()
                 .map(|_| McpServerHealth::Connected { tools: state.tools });
         });
+        self.invalidate_registries();
     }
 
     /// A login of `key` failed or was postponed: it needs one, which the
@@ -296,7 +360,7 @@ impl ServerStates {
     pub fn login_failed(&self, key: &ServerKey) {
         self.update_known(key, |state| {
             state.health = Some(McpServerHealth::NeedsLogin);
-            state.login = Login::Needed { renew: false };
+            state.login = Login::needed(false, &state.config, key);
         });
     }
 

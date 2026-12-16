@@ -111,38 +111,23 @@ fn adopt_legacy_oauth_tokens(name: &str, server: &McpServerConfig) {
     }
 }
 
-/// A fingerprint of the persisted OAuth tokens (file names + sizes + modified
-/// times, sorted). Included in the tool-registry fingerprint so that
-/// completing an interactive login — which only writes a token file, none of
-/// the config files — invalidates the cached registry and the next agent run
-/// rebuilds it, reconnecting the now-authorized server so its tools appear
-/// without restarting the app.
+/// A fingerprint of which OAuth logins are stored: the names of the token
+/// files, sorted. Part of the tool-registry fingerprint, so a login stored
+/// outside the app (the CLI's `mcp-login`) rebuilds the registries on their
+/// next run. Sizes and times are left out: rmcp rewrites a token file on
+/// every silent refresh, which must not rebuild anything.
 pub fn mcp_oauth_fingerprint() -> String {
-    let dir = mcp_oauth_dir();
-    let mut entries: Vec<String> = match std::fs::read_dir(&dir) {
+    let mut names: Vec<String> = match std::fs::read_dir(mcp_oauth_dir()) {
         Ok(read_dir) => read_dir
             .filter_map(|entry| entry.ok())
-            .map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let (len, modified) = entry
-                    .metadata()
-                    .map(|meta| {
-                        let modified = meta
-                            .modified()
-                            .ok()
-                            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos())
-                            .unwrap_or_default();
-                        (meta.len(), modified)
-                    })
-                    .unwrap_or_default();
-                format!("{name}:{len}:{modified}")
-            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            // The credential store writes through a temporary file.
+            .filter(|name| name.ends_with(".json"))
             .collect(),
         Err(_) => Vec::new(),
     };
-    entries.sort();
-    entries.join("\u{0}")
+    names.sort();
+    names.join("\u{0}")
 }
 
 /// A persistent credential store for one HTTP MCP server's OAuth tokens,

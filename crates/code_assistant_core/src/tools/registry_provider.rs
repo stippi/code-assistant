@@ -55,6 +55,8 @@ type CacheKey = Option<PathBuf>;
 
 struct Cached {
     fingerprint: String,
+    /// The [`ServerStates::generation`] it was built in.
+    generation: u64,
     /// Weak: the cache never keeps a registry (or its MCP connections) alive
     /// on its own — sessions and in-flight runs do, via their `Arc`s.
     registry: Weak<ToolRegistry>,
@@ -204,6 +206,7 @@ impl ConfigToolRegistry {
         project_dir: Option<PathBuf>,
     ) -> Arc<ToolRegistry> {
         let local_mcp_dir: CacheKey = if include_local_mcp { project_dir } else { None };
+        self.servers.notice_logins_stored_elsewhere();
         let fingerprint = Self::fingerprint(local_mcp_dir.as_deref());
         // The lock is held across the (occasional) rebuild so concurrent
         // callers never build the same registry twice; in practice agent runs
@@ -212,6 +215,7 @@ impl ConfigToolRegistry {
         let mut cached = self.cached.lock().await;
         if let Some(entry) = cached.get(&local_mcp_dir)
             && entry.fingerprint == fingerprint
+            && entry.generation == self.servers.generation()
             && let Some(registry) = entry.registry.upgrade()
         {
             return registry;
@@ -223,6 +227,9 @@ impl ConfigToolRegistry {
                 .map(|dir| dir.display().to_string())
                 .unwrap_or_else(|| "the global configuration".to_string())
         );
+        // Read before building: a login completing meanwhile makes this
+        // build stale too.
+        let generation = self.servers.generation();
         let registry = crate::tools::default_registry_with_mcp(
             local_mcp_dir.as_deref(),
             self,
@@ -233,6 +240,7 @@ impl ConfigToolRegistry {
             local_mcp_dir,
             Cached {
                 fingerprint,
+                generation,
                 registry: Arc::downgrade(&registry),
             },
         );
@@ -251,17 +259,19 @@ impl ConfigToolRegistry {
 
     /// Fingerprint of the registry inputs: the tool-relevant config files
     /// (read raw, so a changed *environment* alone does not trigger a rebuild
-    /// — matching process-startup semantics) and, when a local MCP dir is
-    /// included, that directory and its `.mcp.json` contents (so editing it
-    /// re-prompts and rebuilds).
+    /// — matching process-startup semantics), which OAuth logins are stored,
+    /// and, when a local MCP dir is included, that directory and its
+    /// `.mcp.json` contents (so editing it re-prompts and rebuilds).
+    ///
+    /// A login stored by the CLI adds a token file. Token contents and times
+    /// are left out: every silent refresh rewrites the file. A login
+    /// completed in the app, or stored by the CLI in place of a rejected
+    /// one, makes the registries stale through
+    /// [`ServerStates::generation`] instead.
     fn fingerprint(local_mcp_dir: Option<&Path>) -> String {
         let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap_or_default();
         let tools = ToolsConfig::config_path().map(read).unwrap_or_default();
         let mcp = read(crate::tools::mcp::mcp_servers_config_path());
-        // Persisted OAuth tokens are an input to what an HTTP server
-        // contributes: completing a login writes a token file but touches
-        // none of the config files, so include it here or the cached
-        // (pre-auth, tool-less) registry would be reused until restart.
         let oauth = crate::tools::mcp::mcp_oauth_fingerprint();
         let (dir, local) = local_mcp_dir
             .map(|dir| (dir.display().to_string(), read(dir.join(".mcp.json"))))
@@ -322,7 +332,7 @@ impl McpServerControl for ConfigToolRegistry {
         // Every cached registry may hold the closed connection (or lack the
         // failed server); the next run of any project rebuilds, reusing the
         // other servers from the pool.
-        self.cached.lock().await.clear();
+        self.servers.invalidate_registries();
         let registry = self.current_for(req).await;
         // Not part of this registry (e.g. switched off in the configuration):
         // nothing is connecting.
@@ -531,11 +541,12 @@ mod tests {
         .await;
     }
 
-    /// Completing an OAuth login (a new/updated token file under the config
-    /// dir's `mcp-oauth/`) rebuilds the registry, so the authorized server's
-    /// tools appear on the next run without restarting the app.
+    /// A new OAuth token file under the config dir's `mcp-oauth/` (a login
+    /// stored by the CLI, `mcp-login`) rebuilds the registry, so the
+    /// authorized server's tools appear on the next run without restarting
+    /// the app.
     #[tokio::test]
-    async fn oauth_token_change_rebuilds() {
+    async fn a_new_token_file_rebuilds() {
         let config = tempfile::tempdir().unwrap();
         temp_env::async_with_vars(
             [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
@@ -1119,6 +1130,122 @@ mod tests {
                 running.send(Ok(())).unwrap();
                 login.await.unwrap().expect("the joined login succeeded");
                 assert_eq!(provider.statuses().remove("remote"), None);
+            },
+        )
+        .await;
+        server.abort();
+    }
+
+    /// Stored OAuth credentials for `name`, configured as `server`, as a login
+    /// or a refresh writes them; `stamp` sets the file's modification time.
+    fn store_token(name: &str, server: &McpServerConfig, stamp: u64) {
+        let path = crate::tools::mcp::mcp_oauth_token_path(name, server);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{ "client_id": "client-123", "token_response": {{
+                    "access_token": "token-{stamp}", "token_type": "bearer",
+                    "expires_in": 3600, "refresh_token": "refresh" }},
+                    "token_received_at": {stamp} }}"#
+            ),
+        )
+        .unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(stamp);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    /// rmcp saves the credentials on every silent token refresh: that must
+    /// not rebuild the registries (listing everything again, and changing
+    /// the system prompt when a catalog changed).
+    #[tokio::test]
+    async fn a_token_refresh_does_not_rebuild_registries() {
+        let (url, _expired, server) = spawn_echo_server().await;
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            format!(r#"{{ "servers": {{ "echo": {{ "url": "{url}" }} }} }}"#),
+        )
+        .unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let echo = crate::tools::mcp::resolve_mcp_server("echo", None).unwrap();
+                store_token("echo", &echo, 1_000);
+                let provider = ConfigToolRegistry::new();
+                let before = provider.current().await;
+                store_token("echo", &echo, 2_000);
+                let after = provider.current().await;
+                assert!(Arc::ptr_eq(&before, &after), "a refresh keeps the registry");
+            },
+        )
+        .await;
+        server.abort();
+    }
+
+    /// A login completed in the app rebuilds the registries on their next
+    /// run, so the server's tools join them.
+    #[tokio::test]
+    async fn a_login_in_the_app_rebuilds_registries() {
+        let (url, server) = spawn_auth_required_server().await;
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            format!(r#"{{ "servers": {{ "remote": {{ "url": "{url}" }} }} }}"#),
+        )
+        .unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let provider = ConfigToolRegistry::new();
+                let before = provider.current().await;
+                assert!(Arc::ptr_eq(&before, &provider.current().await));
+
+                let remote = crate::tools::mcp::resolve_mcp_server("remote", None).unwrap();
+                let running = crate::tools::mcp_auth::pretend_login_running("remote", &remote);
+                running.send(Ok(())).unwrap();
+                provider.login("remote", &remote).await.unwrap();
+                let after = provider.current().await;
+                assert!(!Arc::ptr_eq(&before, &after), "a login rebuilds");
+            },
+        )
+        .await;
+        server.abort();
+    }
+
+    /// A login the CLI (`mcp-login`, another process) stores in place of one
+    /// the server rejected rebuilds the registries, though the token file
+    /// existed before.
+    #[tokio::test]
+    async fn a_rejected_login_replaced_by_the_cli_rebuilds_registries() {
+        let (url, server) = spawn_auth_required_server().await;
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            format!(r#"{{ "servers": {{ "remote": {{ "url": "{url}" }} }} }}"#),
+        )
+        .unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let remote = crate::tools::mcp::resolve_mcp_server("remote", None).unwrap();
+                store_token("remote", &remote, 1_000);
+                let provider = ConfigToolRegistry::new();
+                let before = provider.current().await;
+                assert_eq!(
+                    provider.statuses().remove("remote"),
+                    Some(McpServerHealth::NeedsLogin)
+                );
+                assert!(Arc::ptr_eq(&before, &provider.current().await));
+
+                store_token("remote", &remote, 2_000);
+                let after = provider.current().await;
+                assert!(!Arc::ptr_eq(&before, &after), "the new login rebuilds");
             },
         )
         .await;
