@@ -1234,21 +1234,17 @@ impl AgentState {
 
         self.remove_active_ui(&arguments.session_id.0).await;
 
-        if let Some(message) = acp_ui.take_last_error() {
-            tracing::error!(
-                "ACP: Prompt completed with UI error for session {}: {}",
-                arguments.session_id.0,
-                message
-            );
-            return Err(to_acp_error(&anyhow::anyhow!(message)));
+        match finished_prompt(&acp_ui) {
+            Ok(stop_reason) => Ok(acp::PromptResponse::new(stop_reason)),
+            Err(message) => {
+                tracing::error!(
+                    "ACP: Prompt completed with UI error for session {}: {}",
+                    arguments.session_id.0,
+                    message
+                );
+                Err(to_acp_error(&anyhow::anyhow!(message)))
+            }
         }
-
-        // The client shows why the answer stops where it does.
-        if acp_ui.take_answer_cut_off() {
-            return Ok(acp::PromptResponse::new(acp::StopReason::MaxTokens));
-        }
-
-        Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
     }
 
     /// Shared handle to the set of sessions with a locally running prompt.
@@ -1266,9 +1262,47 @@ impl AgentState {
     }
 }
 
+/// How a prompt whose turn ran to its end finishes: with the error the turn
+/// reported, else with `MaxTokens` when the answer was cut off at a limit
+/// (the client shows why it stops where it does), else with `EndTurn`.
+fn finished_prompt(acp_ui: &ACPUserUI) -> Result<acp::StopReason, String> {
+    if let Some(message) = acp_ui.take_last_error() {
+        return Err(message);
+    }
+    if acp_ui.take_answer_cut_off() {
+        return Ok(acp::StopReason::MaxTokens);
+    }
+    Ok(acp::StopReason::EndTurn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prompt_ui() -> ACPUserUI {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        ACPUserUI::new(
+            acp::SessionId::new("session-1"),
+            tx,
+            None,
+            code_assistant_core::tools::test_registry(),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_prompt_whose_answer_was_cut_off_ends_with_max_tokens() {
+        let ui = prompt_ui();
+        assert_eq!(finished_prompt(&ui), Ok(acp::StopReason::EndTurn));
+        use code_assistant_core::ui::{UiEvent, UserInterface};
+        ui.send_event(UiEvent::AnswerCutOff {
+            message: "cut off".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(finished_prompt(&ui), Ok(acp::StopReason::MaxTokens));
+        assert_eq!(finished_prompt(&ui), Ok(acp::StopReason::EndTurn));
+    }
 
     #[test]
     fn effort_option_offers_the_model_levels_as_thought_level() {
