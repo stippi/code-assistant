@@ -38,9 +38,11 @@ The user can read, edit and send it; no second model request is needed.
   between, the command waits for that one. When the run is stopped or
   fails, it does not start: `UiEvent::DraftReturned` gives it back to the
   composer, in front of what the user has typed since; a message queued
-  with it stays queued and shown. Taking the pending message back for
-  editing takes the command too. An idle preparation running meanwhile
-  offers no prompt.
+  with it stays queued and shown. *Send now* on the pending card stops the
+  run and then starts the command, after answering a message queued with
+  it; if the run does not stop in time, the command keeps waiting. Taking
+  the pending message back for editing takes the command too. An idle
+  preparation running meanwhile offers no prompt.
 - Frontends give any message back to the composer when queueing it fails,
   since the composer was cleared on send.
 - Attachments sent with the command open the new context together with its

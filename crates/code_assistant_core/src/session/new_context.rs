@@ -131,6 +131,16 @@ impl WaitingCommand {
         &self.message
     }
 
+    /// Taken out of its slot by a caller that starts it itself; the
+    /// receiver closes.
+    pub(crate) fn into_ended(self, finished: bool) -> EndedRun {
+        EndedRun {
+            message: self.message,
+            attachments: self.attachments,
+            finished,
+        }
+    }
+
     /// The run ended; `finished` says whether it ended normally.
     pub(crate) fn settle(self, finished: bool) {
         let _ = self.run_ended.send(EndedRun {

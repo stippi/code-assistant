@@ -127,7 +127,7 @@ impl SessionService {
     /// or give it back to the composer. A boxed `Send` future: the task
     /// that waits in [`Self::queue_new_context`] calls this, which queues
     /// the command again.
-    fn start_waiting_command(
+    pub(super) fn start_waiting_command(
         &self,
         session_id: String,
         ended: EndedRun,
@@ -1379,6 +1379,120 @@ mod tests {
             service.take_pending_message(id).await.unwrap().as_deref(),
             Some("Also this")
         );
+    }
+
+    /// A factory whose first run never gets an answer (`stuck` tells when
+    /// it asked); later runs get `answers`.
+    fn stuck_then(
+        stuck: &crate::mocks::PendingLLMProvider,
+        answers: MockLLMProvider,
+    ) -> crate::session::service::LlmClientFactory {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stuck = stuck.clone();
+        Arc::new(move |_| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Ok(Box::new(stuck.clone()))
+            } else {
+                Ok(Box::new(answers.clone()))
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_now_stops_the_run_and_starts_the_waiting_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stuck = crate::mocks::PendingLLMProvider::default();
+        let (service, _) =
+            test_service_with_llm(tmp.path(), stuck_then(&stuck, answering(&["on it"])));
+        let id = service.create_session(None, None).await.unwrap();
+        let mut subscription = service.subscribe();
+        service
+            .send_user_message(id.clone(), "Build X".into(), vec![], None)
+            .await
+            .unwrap();
+        stuck.entered.notified().await;
+        service
+            .queue_user_message(id.clone(), "/new Write the tests".into(), vec![])
+            .await
+            .unwrap();
+
+        service.send_queued_message_now(id.clone()).await.unwrap();
+        let mut shown = Vec::new();
+        let request_id = next(&mut subscription, &id, |event| match event {
+            UiEvent::DraftReturned { .. } => panic!("the command went back to the composer"),
+            UiEvent::UpdatePendingMessage { message } => {
+                shown.push(message);
+                None
+            }
+            UiEvent::RequestNewContextTarget { request } => Some(request.request_id),
+            _ => None,
+        })
+        .await;
+        assert_eq!(shown.last(), Some(&None), "the card goes: {shown:?}");
+        service
+            .respond_new_context_target(id.clone(), request_id, NewContextTarget::SameSession)
+            .await
+            .unwrap();
+        idle(&mut subscription, &id).await;
+
+        let messages = path(tmp.path(), &id);
+        let last = messages.len() - 1;
+        assert!(
+            messages[last - 1].is_new_context,
+            "{:?}",
+            all_texts(&messages)
+        );
+        assert_eq!(texts(&messages[last - 1]), ["Write the tests"]);
+        assert_eq!(texts(&messages[last]), ["on it"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_now_answers_the_queued_message_before_the_waiting_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stuck = crate::mocks::PendingLLMProvider::default();
+        let (service, _) = test_service_with_llm(
+            tmp.path(),
+            stuck_then(&stuck, answering(&["answered", "on it"])),
+        );
+        let id = service.create_session(None, None).await.unwrap();
+        let mut subscription = service.subscribe();
+        service
+            .send_user_message(id.clone(), "Build X".into(), vec![], None)
+            .await
+            .unwrap();
+        stuck.entered.notified().await;
+        service
+            .queue_user_message(id.clone(), "Also this".into(), vec![])
+            .await
+            .unwrap();
+        service
+            .queue_user_message(id.clone(), "/new Write the tests".into(), vec![])
+            .await
+            .unwrap();
+
+        service.send_queued_message_now(id.clone()).await.unwrap();
+        let request_id = next(&mut subscription, &id, |event| match event {
+            UiEvent::DraftReturned { .. } => panic!("the command went back to the composer"),
+            UiEvent::RequestNewContextTarget { request } => Some(request.request_id),
+            _ => None,
+        })
+        .await;
+        service
+            .respond_new_context_target(id.clone(), request_id, NewContextTarget::SameSession)
+            .await
+            .unwrap();
+        idle(&mut subscription, &id).await;
+
+        let messages = path(tmp.path(), &id);
+        let typed: Vec<String> = messages.iter().map(|m| texts(m).join("")).collect();
+        let n = typed.len();
+        assert!(n >= 4, "{typed:?}");
+        assert_eq!(
+            typed[n - 4..],
+            ["Also this", "answered", "Write the tests", "on it"],
+            "{typed:?}"
+        );
+        assert!(messages[n - 2].is_new_context);
     }
 
     #[tokio::test]
