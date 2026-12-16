@@ -37,6 +37,7 @@ pub mod prompt_caching;
 pub mod provider_config;
 pub mod realtime;
 pub mod recording;
+mod responses;
 pub mod retry;
 pub mod streaming;
 pub mod tool_search;
