@@ -279,6 +279,27 @@ impl ServerStates {
             .collect()
     }
 
+    /// A login of `key` completed: it needs none any more, and reads as
+    /// connected while it has a connection (that renewed its login during a
+    /// call), else as not connected until a build connects it.
+    pub fn login_completed(&self, key: &ServerKey) {
+        self.update_known(key, |state| {
+            state.login = Login::Fine;
+            state.health = state
+                .usable_connection()
+                .map(|_| McpServerHealth::Connected { tools: state.tools });
+        });
+    }
+
+    /// A login of `key` failed or was postponed: it needs one, which the
+    /// user starts.
+    pub fn login_failed(&self, key: &ServerKey) {
+        self.update_known(key, |state| {
+            state.health = Some(McpServerHealth::NeedsLogin);
+            state.login = Login::Needed { renew: false };
+        });
+    }
+
     /// The server's connection is being restarted: forget it, closing it if
     /// still open (calls in flight on it fail).
     pub fn close(&self, key: &ServerKey) {

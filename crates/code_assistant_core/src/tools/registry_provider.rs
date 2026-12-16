@@ -44,7 +44,8 @@ use crate::tools::mcp_server_state::{ServerKey, ServerStates};
 use crate::ui::ui_events::McpServerHealth;
 use anyhow::Result;
 use async_trait::async_trait;
-use mcp_client::{ConnectionProvider, McpServerConfig, McpServerConnection};
+use futures::future::BoxFuture;
+use mcp_client::{ConnectionProvider, McpServerConfig, McpServerConnection, Reauthorizer};
 
 /// Cache key: the directory whose `.mcp.json` the registry includes, `None`
 /// for the global-only registry. Requests without (trusted) local MCP
@@ -59,7 +60,22 @@ struct Cached {
     registry: Weak<ToolRegistry>,
 }
 
-type RenewLogin = Box<dyn Fn(&str, &McpServerConfig) + Send + Sync>;
+/// Starts renewing the login of a server whose connect or listing found it
+/// expired, returning how that ends; `None` when it is not renewed (never
+/// logged in, or automatic renewal is off).
+type RenewAfterConnect =
+    Box<dyn Fn(&str, &McpServerConfig) -> Option<BoxFuture<'static, Result<()>>> + Send + Sync>;
+
+/// The [`Reauthorizer`] of a new connection to a server.
+type MakeReauthorizer = Box<dyn Fn(&McpServerConfig) -> Arc<dyn Reauthorizer> + Send + Sync>;
+
+/// How expired logins are renewed; tests replace it, as no browser may open
+/// there.
+struct LoginRenewal {
+    after_connect: RenewAfterConnect,
+    /// Renews a login that expires while a connection is in use.
+    during_calls: MakeReauthorizer,
+}
 
 /// Rebuilds the tool registry from disk on demand, caching per project by a
 /// fingerprint of the tool-relevant configuration files, and pooling MCP
@@ -68,8 +84,7 @@ pub struct ConfigToolRegistry {
     cached: Mutex<HashMap<CacheKey, Cached>>,
     /// Every MCP server's pooled connection, health and login state.
     servers: Arc<ServerStates>,
-    /// Renews the login of a server, without waiting for it.
-    renew_login: RenewLogin,
+    renewal: LoginRenewal,
     /// Where automatic renewals ask the user first; only for a frontend that
     /// can answer (see [`Self::new_interactive`]).
     login_requests: Option<Arc<LoginRequests>>,
@@ -96,29 +111,35 @@ impl ConfigToolRegistry {
         let consent = login_requests
             .clone()
             .map(|requests| requests as Arc<dyn LoginConsent>);
-        Self::assemble(
-            interactive,
-            login_requests,
-            Box::new(move |name, config| {
-                crate::tools::mcp_auth::reauthorize_in_background(name, config, consent.clone())
+        let consent_during_calls = consent.clone();
+        let renewal = LoginRenewal {
+            after_connect: Box::new(move |name, config| {
+                crate::tools::mcp_auth::renew_expired_login(name, config, consent.clone())
             }),
-        )
+            during_calls: Box::new(move |config| {
+                Arc::new(crate::tools::mcp_auth::AutoReauthorizer::new(
+                    config.clone(),
+                    consent_during_calls.clone(),
+                ))
+            }),
+        };
+        Self::assemble(interactive, login_requests, renewal)
     }
 
     #[cfg(test)]
-    fn with_login_renewal(interactive: bool, renew_login: RenewLogin) -> Arc<Self> {
-        Self::assemble(interactive, None, renew_login)
+    fn with_login_renewal(interactive: bool, renewal: LoginRenewal) -> Arc<Self> {
+        Self::assemble(interactive, None, renewal)
     }
 
     fn assemble(
         interactive: bool,
         login_requests: Option<Arc<LoginRequests>>,
-        renew_login: RenewLogin,
+        renewal: LoginRenewal,
     ) -> Arc<Self> {
         Arc::new(Self {
             cached: Mutex::new(HashMap::new()),
             servers: Arc::default(),
-            renew_login,
+            renewal,
             login_requests,
             interactive,
         })
@@ -159,7 +180,19 @@ impl ConfigToolRegistry {
             .await;
         if let Some(disabled) = &req.session_disabled_mcp_servers {
             for (key, config) in self.servers.take_logins_to_renew(disabled) {
-                (self.renew_login)(key.name(), &config);
+                let Some(renewal) = (self.renewal.after_connect)(key.name(), &config) else {
+                    continue;
+                };
+                let servers = self.servers.clone();
+                tokio::spawn(async move {
+                    match renewal.await {
+                        Ok(()) => servers.login_completed(&key),
+                        Err(error) => {
+                            tracing::warn!(server = key.name(), "Renewing the login: {error:#}");
+                            servers.login_failed(&key);
+                        }
+                    }
+                });
             }
         }
         registry
@@ -317,14 +350,14 @@ impl ConnectionProvider for ConfigToolRegistry {
             .then(|| crate::tools::mcp::mcp_oauth_credential_store(name, config));
         let connection = McpServerConnection::connect(name, config, credentials).await?;
         // A login that expires while the connection is in use is renewed when
-        // a tool call hits it.
-        let consent = self
-            .login_requests
-            .clone()
-            .map(|requests| requests as Arc<dyn LoginConsent>);
-        let connection = Arc::new(connection.with_reauthorizer(Arc::new(
-            crate::tools::mcp_auth::AutoReauthorizer::new(config.clone(), consent),
-        )));
+        // a tool call hits it; the server's state learns how that went.
+        let connection = Arc::new(
+            connection.with_reauthorizer(Arc::new(ReportingReauthorizer {
+                inner: (self.renewal.during_calls)(config),
+                servers: self.servers.clone(),
+                key: key.clone(),
+            })),
+        );
         self.servers.pool(&key, &connection);
         Ok(connection)
     }
@@ -340,10 +373,53 @@ impl ConnectionProvider for ConfigToolRegistry {
     }
 }
 
+/// Tells a server's state how renewing its login during a call went, so its
+/// health shows what the next call will do: needing a login after a renewal
+/// failed or was postponed, connected after one succeeded.
+struct ReportingReauthorizer {
+    inner: Arc<dyn Reauthorizer>,
+    servers: Arc<ServerStates>,
+    key: ServerKey,
+}
+
+#[async_trait]
+impl Reauthorizer for ReportingReauthorizer {
+    async fn reauthorize(&self, server: &str) -> Result<()> {
+        let result = self.inner.reauthorize(server).await;
+        match &result {
+            Ok(()) => self.servers.login_completed(&self.key),
+            Err(_) => self.servers.login_failed(&self.key),
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::ui_events::UiEvent;
+
+    /// Renewals that only call `record`, renewing nothing.
+    fn recording_renewal(
+        record: impl Fn(&str, &McpServerConfig) + Send + Sync + 'static,
+    ) -> LoginRenewal {
+        LoginRenewal {
+            after_connect: Box::new(move |name, config| {
+                record(name, config);
+                None
+            }),
+            during_calls: Box::new(|_| Arc::new(NoRenewal)),
+        }
+    }
+
+    struct NoRenewal;
+
+    #[async_trait]
+    impl Reauthorizer for NoRenewal {
+        async fn reauthorize(&self, server: &str) -> Result<()> {
+            anyhow::bail!("MCP server '{server}' requires authorization")
+        }
+    }
 
     fn project_request(dir: &Path) -> RegistryRequest {
         RegistryRequest {
@@ -821,7 +897,7 @@ mod tests {
                 let renewed = Arc::new(StdMutex::new(Vec::<String>::new()));
                 let provider = ConfigToolRegistry::with_login_renewal(false, {
                     let renewed = renewed.clone();
-                    Box::new(move |name, _| renewed.lock().unwrap().push(name.to_string()))
+                    recording_renewal(move |name, _| renewed.lock().unwrap().push(name.to_string()))
                 });
                 let _global = provider.current().await;
                 expired.store(true, Ordering::SeqCst);
@@ -844,6 +920,147 @@ mod tests {
                 };
                 let _registry = provider.current_for(on).await;
                 assert_eq!(*renewed.lock().unwrap(), vec!["echo".to_string()]);
+            },
+        )
+        .await;
+        server.abort();
+    }
+
+    /// "Logs in" by lifting the server's expiry, unless told to postpone.
+    struct FakeLogin {
+        expired: Arc<std::sync::atomic::AtomicBool>,
+        postpone: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Reauthorizer for FakeLogin {
+        async fn reauthorize(&self, _server: &str) -> Result<()> {
+            use std::sync::atomic::Ordering;
+            if self.postpone.load(Ordering::SeqCst) {
+                anyhow::bail!("logging in again was postponed");
+            }
+            self.expired.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A renewal during a call that fails or is postponed shows the server
+    /// as needing a login (its row offers *Log in*); a successful one shows
+    /// it connected again.
+    #[tokio::test]
+    async fn renewals_during_calls_show_in_the_servers_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (url, expired, server) = spawn_echo_server().await;
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            format!(r#"{{ "servers": {{ "echo": {{ "url": "{url}" }} }} }}"#),
+        )
+        .unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let postpone = Arc::new(AtomicBool::new(true));
+                let provider = ConfigToolRegistry::with_login_renewal(
+                    false,
+                    LoginRenewal {
+                        after_connect: Box::new(|_, _| None),
+                        during_calls: Box::new({
+                            let expired = expired.clone();
+                            let postpone = postpone.clone();
+                            move |_| {
+                                Arc::new(FakeLogin {
+                                    expired: expired.clone(),
+                                    postpone: postpone.clone(),
+                                })
+                            }
+                        }),
+                    },
+                );
+                let _registry = provider.current().await;
+                let connection = pooled(&provider, "echo");
+                expired.store(true, Ordering::SeqCst);
+
+                let error = connection.call_tool("echo", None).await.unwrap_err();
+                assert!(format!("{error:#}").contains("postponed"), "{error:#}");
+                assert_eq!(
+                    provider.statuses().remove("echo"),
+                    Some(McpServerHealth::NeedsLogin)
+                );
+
+                postpone.store(false, Ordering::SeqCst);
+                // `Echo` answers no calls; the login is what counts here.
+                let _ = connection.call_tool("echo", None).await;
+                assert_eq!(
+                    provider.statuses().remove("echo"),
+                    Some(McpServerHealth::Connected { tools: 1 })
+                );
+            },
+        )
+        .await;
+        server.abort();
+    }
+
+    /// A renewal started after a connect found the login expired shows how
+    /// it ended: a failed one keeps the server needing a login, a completed
+    /// one leaves it not connected until the next build connects it.
+    #[tokio::test]
+    async fn renewals_after_a_connect_show_in_the_servers_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (url, server) = spawn_auth_required_server().await;
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("mcp-servers.json"),
+            format!(r#"{{ "servers": {{ "remote": {{ "url": "{url}" }} }} }}"#),
+        )
+        .unwrap();
+        temp_env::async_with_vars(
+            [("CODE_ASSISTANT_CONFIG_DIR", Some(config.path()))],
+            async {
+                let succeed = Arc::new(AtomicBool::new(false));
+                let provider = ConfigToolRegistry::with_login_renewal(
+                    false,
+                    LoginRenewal {
+                        after_connect: Box::new({
+                            let succeed = succeed.clone();
+                            move |_, _| {
+                                let ok = succeed.load(Ordering::SeqCst);
+                                Some(Box::pin(async move {
+                                    if ok {
+                                        Ok(())
+                                    } else {
+                                        Err(anyhow::anyhow!("the browser login failed"))
+                                    }
+                                }))
+                            }
+                        }),
+                        during_calls: Box::new(|_| Arc::new(NoRenewal)),
+                    },
+                );
+                let session = RegistryRequest {
+                    session_disabled_mcp_servers: Some(Vec::new()),
+                    ..RegistryRequest::default()
+                };
+                let settled = || async {
+                    for _ in 0..100 {
+                        tokio::task::yield_now().await;
+                    }
+                };
+
+                let _registry = provider.current_for(session.clone()).await;
+                settled().await;
+                assert_eq!(
+                    provider.statuses().remove("remote"),
+                    Some(McpServerHealth::NeedsLogin)
+                );
+
+                // The next connect finds the login expired again.
+                succeed.store(true, Ordering::SeqCst);
+                let _restarted = provider.restart("remote", session).await;
+                settled().await;
+                assert_eq!(provider.statuses().remove("remote"), None);
             },
         )
         .await;
@@ -874,7 +1091,7 @@ mod tests {
                 let renewed = Arc::new(StdMutex::new(Vec::<McpServerConfig>::new()));
                 let provider = ConfigToolRegistry::with_login_renewal(false, {
                     let renewed = renewed.clone();
-                    Box::new(move |_, config| renewed.lock().unwrap().push(config.clone()))
+                    recording_renewal(move |_, config| renewed.lock().unwrap().push(config.clone()))
                 });
                 let _global = provider.current().await;
                 assert_eq!(
@@ -958,7 +1175,7 @@ mod tests {
                 let renewed = Arc::new(StdMutex::new(Vec::<String>::new()));
                 let provider = ConfigToolRegistry::with_login_renewal(false, {
                     let renewed = renewed.clone();
-                    Box::new(move |name, _| renewed.lock().unwrap().push(name.to_string()))
+                    recording_renewal(move |name, _| renewed.lock().unwrap().push(name.to_string()))
                 });
                 let session = |disabled: &[&str]| RegistryRequest {
                     session_disabled_mcp_servers: Some(

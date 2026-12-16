@@ -288,10 +288,24 @@ pub fn reauthorize_in_background(
     config: &McpServerConfig,
     consent: Option<Arc<dyn LoginConsent>>,
 ) {
-    if mcp::has_mcp_oauth_tokens(server, config) && auto_reauthorize_enabled() {
-        tracing::info!("MCP server '{server}' login expired; re-authorizing");
-        drop(relogin(server, config, consent).0);
+    drop(renew_expired_login(server, config, consent));
+}
+
+/// Start renewing `server`'s expired login like [`reauthorize_in_background`]
+/// and return how it ends, or `None` when it is not renewed: the server was
+/// never logged in, or automatic re-authorization is off. The login runs on
+/// its own whether or not the result is awaited.
+pub(crate) fn renew_expired_login(
+    server: &str,
+    config: &McpServerConfig,
+    consent: Option<Arc<dyn LoginConsent>>,
+) -> Option<BoxFuture<'static, Result<()>>> {
+    if !(mcp::has_mcp_oauth_tokens(server, config) && auto_reauthorize_enabled()) {
+        return None;
     }
+    tracing::info!("MCP server '{server}' login expired; re-authorizing");
+    let login = relogin(server, config, consent).0;
+    Some(async move { login.await.map_err(anyhow::Error::msg) }.boxed())
 }
 
 /// Log the HTTP MCP server `server`, configured as `config`, in through the
