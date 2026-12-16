@@ -130,9 +130,11 @@ round-trip, a recurring source of stalls, is gone):
   via `StreamingCallback::should_continue` and then interrupts.
 - The user's **Stop** of the whole run reaches a blocking command the same
   way: `should_continue` also turns false once the run's token
-  (`ToolContext::cancellation`) is cancelled, so the executor interrupts
-  the process at its next poll (output windows are 2 s) and returns what
-  it printed. The result is marked `stopped` and tells the model the user
+  (`ToolContext::cancellation`) is cancelled, and the streamer's
+  `StreamingCallback::stop_signal` wakes the executor mid-window, so it
+  interrupts the process at once (then drains output for up to 0.5 s) and
+  returns what it printed. The card's flag is still polled between the
+  2-second output windows. The result is marked `stopped` and tells the model the user
   stopped the command. Only executors that poll `should_continue` can be
   interrupted this way: the backend PTY executor and the sandboxed one on
   macOS; `DefaultCommandExecutor` and the ACP terminal executor run the

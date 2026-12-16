@@ -480,7 +480,20 @@ impl PtySession {
         yield_time: Duration,
         stop: impl Future<Output = ()>,
     ) -> CollectedOutput {
-        self.collect(yield_time, |_| {}, stop).await
+        self.collect_output_with_until(yield_time, |_| {}, stop)
+            .await
+    }
+
+    /// [`collect_output_with`](Self::collect_output_with) that also returns
+    /// early once `stop` resolves, like
+    /// [`collect_output_until`](Self::collect_output_until).
+    pub async fn collect_output_with_until(
+        &self,
+        yield_time: Duration,
+        on_chunk: impl FnMut(&[u8]),
+        stop: impl Future<Output = ()>,
+    ) -> CollectedOutput {
+        self.collect(yield_time, on_chunk, stop).await
     }
 
     /// Like [`collect_output`](Self::collect_output), but additionally

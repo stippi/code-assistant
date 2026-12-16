@@ -214,6 +214,15 @@ impl StreamingCallback for ToolOutputStreamer<'_> {
     fn should_continue(&self) -> bool {
         !self.stop_requested()
     }
+
+    /// The run's Stop wakes the executor at once; the card's flag is
+    /// polled between output windows.
+    fn stop_signal(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        match &self.run {
+            Some(run) => Box::pin(run.cancelled()),
+            None => Box::pin(std::future::pending()),
+        }
+    }
 }
 
 // Tool implementation
@@ -1268,7 +1277,10 @@ mod tests {
     }
 
     /// Run a blocking `sleep` on the PTY executor and stop the run once it
-    /// printed; returns the result and how long the call took.
+    /// printed; returns the result and how long the call took after the
+    /// stop. The stop lands just after the executor's 2-second output
+    /// window turned over, so a stop seen only between windows would take
+    /// almost a whole window.
     async fn stop_blocking_sleep(
         fixture: &mut ToolTestFixture,
     ) -> Result<(ExecuteCommandOutput, std::time::Duration)> {
@@ -1278,18 +1290,18 @@ mod tests {
         context.cancellation = Some(cancellation.clone());
         let mut input = blocking_input("echo started; sleep 30");
         let stopper = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
             cancellation.cancel();
+            std::time::Instant::now()
         });
-        let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             ExecuteCommandTool.execute(&mut context, &mut input),
         )
         .await
         .expect("Stop did not end the command")?;
-        stopper.await?;
-        Ok((result, started.elapsed()))
+        let stopped_at = stopper.await?;
+        Ok((result, stopped_at.elapsed()))
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1301,7 +1313,10 @@ mod tests {
 
         let (result, elapsed) = stop_blocking_sleep(&mut fixture).await?;
 
-        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "{elapsed:?}"
+        );
         assert!(!result.success);
         assert!(result.stopped);
         assert!(result.output.contains("started"), "{}", result.output);
@@ -1317,7 +1332,10 @@ mod tests {
 
         let (result, elapsed) = stop_blocking_sleep(&mut fixture).await?;
 
-        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "{elapsed:?}"
+        );
         assert!(result.stopped);
         assert!(result.output.contains("started"), "{}", result.output);
         Ok(())
