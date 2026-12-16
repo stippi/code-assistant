@@ -1,5 +1,10 @@
 # Limiting Tool Use Blocks Implementation Plan
 
+> Current state: the dialects end the stream by returning
+> `llm::StopStreaming` from the streaming callback; every client checks
+> `llm::is_stop_streaming`, keeps the answer so far and reads the rest of the
+> stream only for its usage. The substring match below is the original plan.
+
 ## Problem Analysis
 
 ### Issue
