@@ -1577,3 +1577,40 @@ async fn test_responses_failure_after_output_is_handed_over() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn test_anthropic_failure_after_output_is_handed_over() -> Result<()> {
+    let overloaded = json!({"type": "error",
+        "error": {"type": "overloaded_error", "message": "Overloaded"}});
+    let (url, requests) = create_scripted_sse_server(vec![
+        vec![
+            message_start(),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hel"}}),
+            overloaded.clone(),
+        ],
+        text_reply("Hello"),
+    ])
+    .await;
+    let mut client = AnthropicClient::new("sk-test".into(), "claude-test".into(), url);
+    client.set_retry_policy(quick_retries());
+
+    let error = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await
+        .expect_err("left to the caller");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(error.is::<crate::retry::FailedAfterOutput>(), "{error:#}");
+
+    // Before any output the client retries it itself.
+    let (url, requests) =
+        create_scripted_sse_server(vec![vec![message_start(), overloaded], text_reply("Hello")])
+            .await;
+    let mut client = AnthropicClient::new("sk-test".into(), "claude-test".into(), url);
+    client.set_retry_policy(quick_retries());
+    client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await?;
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    Ok(())
+}
