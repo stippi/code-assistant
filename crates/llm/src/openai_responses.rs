@@ -44,7 +44,7 @@
 //! be automatically included in subsequent requests to maintain reasoning context in stateless mode.
 
 use crate::{
-    ApiError, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
+    ApiError, CallbackRef, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
     recording::{APIRecorder, PlaybackState},
     streaming::{ChunkStream, HttpChunkStream, PlaybackChunkStream},
     types::*,
@@ -986,16 +986,22 @@ impl OpenAIResponsesClient {
 
         let policy = self.retry_policy;
         let mut attempts = 0;
+        let output = utils::OutputTracker::default();
+        let tracking_callback = streaming_callback.map(|cb| output.track(cb.as_ref()));
+        let callback_ref: Option<CallbackRef<'_>> =
+            tracking_callback.as_ref().map(|cb| cb as CallbackRef<'_>);
 
         loop {
-            match self.try_send_request(request, streaming_callback).await {
+            output.reset();
+            match self.try_send_request(request, callback_ref).await {
                 Ok((response, rate_limits)) => {
                     rate_limits.log_status();
                     return Ok(response);
                 }
                 Err(e) => {
-                    utils::handle_retryable_error::<ResponsesRateLimitInfo>(
+                    utils::retry_unless_streamed::<ResponsesRateLimitInfo>(
                         e,
+                        output.streamed_output(),
                         attempts,
                         &policy,
                         streaming_callback,
@@ -1050,7 +1056,7 @@ impl OpenAIResponsesClient {
     async fn try_send_request(
         &mut self,
         request: &ResponsesRequest,
-        streaming_callback: Option<&StreamingCallback>,
+        streaming_callback: Option<CallbackRef<'_>>,
     ) -> Result<(LLMResponse, ResponsesRateLimitInfo)> {
         let mut request_json = serde_json::to_value(request)?;
 
@@ -1154,7 +1160,7 @@ impl OpenAIResponsesClient {
     async fn handle_streaming_response(
         &self,
         response: Response,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
         rate_limits: ResponsesRateLimitInfo,
     ) -> Result<(LLMResponse, ResponsesRateLimitInfo)> {
         let mut chunk_stream = HttpChunkStream::new(response);
@@ -1191,7 +1197,7 @@ impl OpenAIResponsesClient {
     async fn process_chunk_stream(
         &self,
         chunk_stream: &mut dyn ChunkStream,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
         rate_limits: ResponsesRateLimitInfo,
     ) -> Result<(LLMResponse, ResponsesRateLimitInfo)> {
         let mut content_blocks = Vec::new();
@@ -1297,7 +1303,7 @@ struct StreamProcessor<'a> {
     refusal: Option<String>,
     /// Why the response stopped early (`response.incomplete`).
     incomplete_reason: Option<String>,
-    callback: &'a StreamingCallback,
+    callback: CallbackRef<'a>,
 }
 
 impl<'a> StreamProcessor<'a> {
@@ -1305,7 +1311,7 @@ impl<'a> StreamProcessor<'a> {
         client: &'a OpenAIResponsesClient,
         content_blocks: &'a mut Vec<ContentBlock>,
         usage: &'a mut Usage,
-        callback: &'a StreamingCallback,
+        callback: CallbackRef<'a>,
     ) -> Self {
         Self {
             client,
