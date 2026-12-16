@@ -44,6 +44,12 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 /// After the kill, how long to wait for the exit and the last output.
 const KILL_DRAIN: Duration = Duration::from_millis(500);
 
+/// Output a command may keep in memory for its result: a bound against a
+/// command that prints without end, far above what the agent loop moves to
+/// a file (`large_tool_output`, 32 KiB by default), which needs the whole
+/// result.
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Synthetic terminal id reported via `on_terminal_attached`. Frontends key
 /// terminal cards by tool_id (carried by the callback itself), so the id
 /// only signals "a backend terminal now exists for this tool".
@@ -54,6 +60,9 @@ pub(crate) struct RunOptions {
     /// sequences stripped from the text. Otherwise plain pipes.
     pub tty: bool,
     pub timeout: Duration,
+    /// Output kept for the result: its start and its end, each half of
+    /// this; what lies between is replaced by a note saying how much.
+    pub max_output_bytes: usize,
 }
 
 impl RunOptions {
@@ -61,6 +70,7 @@ impl RunOptions {
         Self {
             tty: true,
             timeout: DEFAULT_TIMEOUT,
+            max_output_bytes: MAX_OUTPUT_BYTES,
         }
     }
 
@@ -149,7 +159,7 @@ pub(crate) async fn run_to_end(
         let _ = callback.on_terminal_attached(BACKEND_TERMINAL_ID);
     }
 
-    let mut output = Output::new(options.tty, callback);
+    let mut output = Output::new(options.tty, callback, options.max_output_bytes);
     let interruption = {
         let ending = wait_for_interruption(callback, options.timeout);
         let mut ending = std::pin::pin!(ending);
@@ -250,25 +260,25 @@ fn check_working_dir(working_dir: Option<&PathBuf>) -> Result<()> {
 struct Output<'a> {
     tty: bool,
     callback: Option<&'a dyn StreamingCallback>,
-    collected: Vec<u8>,
+    collected: Collected,
     /// Raw bytes not yet streamed as plain text.
     pending: Vec<u8>,
     last_flush: Instant,
 }
 
 impl<'a> Output<'a> {
-    fn new(tty: bool, callback: Option<&'a dyn StreamingCallback>) -> Self {
+    fn new(tty: bool, callback: Option<&'a dyn StreamingCallback>, max_bytes: usize) -> Self {
         Self {
             tty,
             callback,
-            collected: Vec::new(),
+            collected: Collected::new(max_bytes),
             pending: Vec::new(),
             last_flush: Instant::now(),
         }
     }
 
     fn push(&mut self, bytes: &[u8]) {
-        self.collected.extend_from_slice(bytes);
+        self.collected.push(bytes);
         let Some(callback) = self.callback else {
             return;
         };
@@ -310,17 +320,88 @@ impl<'a> Output<'a> {
     }
 
     fn decode(&self, bytes: &[u8]) -> String {
-        if self.tty {
-            sanitize_terminal_output(bytes)
-        } else {
-            String::from_utf8_lossy(bytes).into_owned()
+        decode(self.tty, bytes)
+    }
+
+    /// Stream what is left and return the text for the result.
+    fn finish(&mut self) -> String {
+        self.flush(true);
+        let tty = self.tty;
+        std::mem::replace(&mut self.collected, Collected::new(0)).finish(|bytes| decode(tty, bytes))
+    }
+}
+
+fn decode(tty: bool, bytes: &[u8]) -> String {
+    if tty {
+        sanitize_terminal_output(bytes)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// The output kept for the result: the first and the last half of
+/// `max_bytes`, and how many bytes in between were dropped.
+struct Collected {
+    head: Vec<u8>,
+    head_cap: usize,
+    tail: std::collections::VecDeque<u8>,
+    tail_cap: usize,
+    omitted: usize,
+}
+
+impl Collected {
+    fn new(max_bytes: usize) -> Self {
+        let head_cap = max_bytes / 2;
+        Self {
+            head: Vec::new(),
+            head_cap,
+            tail: std::collections::VecDeque::new(),
+            tail_cap: max_bytes - head_cap,
+            omitted: 0,
         }
     }
 
-    /// Stream what is left and return the whole text.
-    fn finish(&mut self) -> String {
-        self.flush(true);
-        self.decode(&self.collected)
+    fn push(&mut self, mut bytes: &[u8]) {
+        if self.head.len() < self.head_cap {
+            let take = (self.head_cap - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+        }
+        if bytes.len() >= self.tail_cap {
+            self.omitted += self.tail.len() + bytes.len() - self.tail_cap;
+            self.tail.clear();
+            bytes = &bytes[bytes.len() - self.tail_cap..];
+        }
+        self.tail.extend(bytes);
+        let excess = self.tail.len().saturating_sub(self.tail_cap);
+        if excess > 0 {
+            self.tail.drain(..excess);
+            self.omitted += excess;
+        }
+    }
+
+    /// The text, with a note in place of the dropped middle. Characters
+    /// cut at its edges count as dropped.
+    fn finish(self, decode: impl Fn(&[u8]) -> String) -> String {
+        let mut head = self.head;
+        let tail: Vec<u8> = self.tail.into();
+        if self.omitted == 0 {
+            head.extend_from_slice(&tail);
+            return decode(&head);
+        }
+        let cut = pty_session::decode::incomplete_utf8_suffix(&head);
+        head.truncate(head.len() - cut);
+        let skip = tail
+            .iter()
+            .take(3)
+            .take_while(|&&byte| byte & 0xC0 == 0x80)
+            .count();
+        let missing = self.omitted + cut + skip;
+        format!(
+            "{}\n[... {missing} bytes omitted ...]\n{}",
+            decode(&head),
+            decode(&tail[skip..])
+        )
     }
 }
 
@@ -402,7 +483,7 @@ pub(crate) mod tests {
     pub(crate) fn options(tty: bool) -> RunOptions {
         RunOptions {
             tty,
-            timeout: DEFAULT_TIMEOUT,
+            ..RunOptions::pty()
         }
     }
 
@@ -444,7 +525,11 @@ pub(crate) mod tests {
             let result = run(
                 "echo before-timeout; sleep 30",
                 None,
-                RunOptions { tty, timeout },
+                RunOptions {
+                    tty,
+                    timeout,
+                    ..RunOptions::pty()
+                },
             )
             .await;
             assert_eq!(result.interruption, Some(Interruption::Timeout(timeout)));
@@ -502,7 +587,11 @@ pub(crate) mod tests {
             let run = run(
                 SHELL_AND_CHILD,
                 Some(&recorder),
-                RunOptions { tty, timeout },
+                RunOptions {
+                    tty,
+                    timeout,
+                    ..RunOptions::pty()
+                },
             );
             let (result, pids) = tokio::join!(run, Pids::wait_reported(&recorder));
             assert_eq!(result.interruption, Some(Interruption::Timeout(timeout)));
@@ -536,6 +625,56 @@ pub(crate) mod tests {
             assert_eq!(result.interruption, Some(Interruption::Stop));
             assert!(pids.gone().await, "tty={tty}: {:?} survived", pids.0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn output_beyond_the_bound_keeps_start_and_end_and_counts_the_rest() {
+        // 6 + 10000 * 11 + 4 bytes on pipes.
+        let command = "printf 'START\\n'; yes 0123456789 | head -n 10000; printf 'END\\n'";
+        for tty in MODES {
+            let recorder = Recorder::default();
+            let result = run(
+                command,
+                Some(&recorder),
+                RunOptions {
+                    tty,
+                    max_output_bytes: 1000,
+                    ..RunOptions::pty()
+                },
+            )
+            .await;
+            assert_eq!(result.exit_code, Some(0));
+            let output = &result.output;
+            assert!(
+                output.starts_with("START\n0123456789\n"),
+                "tty={tty}: {output:?}"
+            );
+            assert!(
+                output.ends_with("0123456789\nEND\n"),
+                "tty={tty}: {output:?}"
+            );
+            assert!(output.len() < 1200, "tty={tty}: {}", output.len());
+            if !tty {
+                assert!(
+                    output.contains("\n[... 109010 bytes omitted ...]\n"),
+                    "{output:?}"
+                );
+            } else {
+                assert!(output.contains(" bytes omitted ...]"), "{output:?}");
+            }
+            // Streaming is not bounded: the card sees everything.
+            assert_eq!(recorder.plain().matches("0123456789").count(), 10000);
+        }
+    }
+
+    #[test]
+    fn a_cut_through_a_character_counts_its_bytes_as_omitted() {
+        let mut collected = Collected::new(4);
+        collected.push("aäbcdéf".as_bytes()); // 9 bytes: a C3A4 b c d C3A9 f
+        let text = collected.finish(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        // Head "a" + half of "ä", tail half of "é" + "f": the halves are
+        // omitted, not replaced.
+        assert_eq!(text, "a\n[... 7 bytes omitted ...]\nf");
     }
 
     #[tokio::test(flavor = "multi_thread")]
