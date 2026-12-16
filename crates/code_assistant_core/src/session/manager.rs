@@ -1783,14 +1783,6 @@ impl SessionManager {
                             activity_state: crate::session::instance::SessionActivityState::Idle,
                         },
                     );
-                    if let Some(github) = &github {
-                        crate::session::lifecycle::refresh_branch_after_run(
-                            &manager_for_outcome,
-                            &session_id_clone,
-                            github,
-                        )
-                        .await;
-                    }
                 }
                 Err(e) => {
                     error!("Agent failed for session {}: {:#}", session_id_clone, e);
@@ -1827,8 +1819,8 @@ impl SessionManager {
                 recorder.finish(result.as_ref().err().map(|e| format!("{e:#}")), final_usage);
             }
 
-            // Last, so the command's own run starts after this one has
-            // published its end. A message a stopped or failed run leaves
+            // After the run has published its end, so the command's own run
+            // starts after it. A message a stopped or failed run leaves
             // queued stays shown.
             if let Some(command) = waiting {
                 events_clone.publish_ui(
@@ -1841,6 +1833,18 @@ impl SessionManager {
                     },
                 );
                 command.settle(result.is_ok() && !cancellation.is_cancelled());
+            }
+
+            // Last: its network calls do not hold up the waiting command.
+            if result.is_ok()
+                && let Some(github) = &github
+            {
+                crate::session::lifecycle::refresh_branch_after_run(
+                    &manager_for_outcome,
+                    &session_id_clone,
+                    github,
+                )
+                .await;
             }
 
             result

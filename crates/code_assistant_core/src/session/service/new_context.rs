@@ -124,41 +124,51 @@ impl SessionService {
     }
 
     /// The run a [`WaitingCommand`] waited for has ended: start the command,
-    /// or give it back to the composer.
-    async fn start_waiting_command(&self, session_id: String, ended: EndedRun) {
-        let EndedRun {
-            message,
-            attachments,
-            finished,
-        } = ended;
-        if finished && let Some(command) = NewContextCommand::parse(&message) {
-            let started = self
-                .start_new_context(
-                    session_id.clone(),
-                    message.clone(),
-                    command,
-                    attachments.clone(),
-                    None,
-                )
-                .await;
-            let Err(error) = started else {
-                return;
-            };
-            warn!("Failed to start the waiting command in {session_id}: {error:#}");
+    /// or give it back to the composer. A boxed `Send` future: the task
+    /// that waits in [`Self::queue_new_context`] calls this, which queues
+    /// the command again.
+    fn start_waiting_command(
+        &self,
+        session_id: String,
+        ended: EndedRun,
+    ) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let EndedRun {
+                message,
+                attachments,
+                finished,
+            } = ended;
+            if finished && let Some(command) = NewContextCommand::parse(&message) {
+                // Queued again rather than started: a run that took the
+                // session after it went idle (a wakeup, a monitor event, a
+                // message) is waited for.
+                let queued = self
+                    .queue_new_context(
+                        session_id.clone(),
+                        message.clone(),
+                        command,
+                        attachments.clone(),
+                    )
+                    .await;
+                let Err(error) = queued else {
+                    return;
+                };
+                warn!("Failed to start the waiting command in {session_id}: {error:#}");
+                self.events.publish_ui(
+                    &session_id,
+                    UiEvent::DisplayError {
+                        message: format!("Failed to start {message}: {error:#}"),
+                    },
+                );
+            }
             self.events.publish_ui(
                 &session_id,
-                UiEvent::DisplayError {
-                    message: format!("Failed to start {message}: {error:#}"),
+                UiEvent::DraftReturned {
+                    text: message,
+                    attachments,
                 },
             );
-        }
-        self.events.publish_ui(
-            &session_id,
-            UiEvent::DraftReturned {
-                text: message,
-                attachments,
-            },
-        );
+        })
     }
 
     /// Answer the open target question of `/new` or `/handoff`.
@@ -1369,6 +1379,50 @@ mod tests {
             service.take_pending_message(id).await.unwrap().as_deref(),
             Some("Also this")
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_whose_run_ends_as_another_starts_waits_for_that_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, manager) = test_service_with_manager(tmp.path());
+        let id = service.create_session(None, None).await.unwrap();
+        manager
+            .lock()
+            .await
+            .get_session_mut(&id)
+            .unwrap()
+            .set_activity_state(crate::session::instance::SessionActivityState::AgentRunning);
+        service
+            .queue_user_message(id.clone(), "/handoff".into(), vec![])
+            .await
+            .unwrap();
+        let mut subscription = service.subscribe();
+
+        // The run ends normally, but before the command starts another run
+        // (a wakeup, a monitor event) has taken the session.
+        let command = manager
+            .lock()
+            .await
+            .get_session(&id)
+            .unwrap()
+            .waiting_command
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap();
+        command.settle(true);
+
+        let shown = next(&mut subscription, &id, |event| match event {
+            UiEvent::DraftReturned { .. } => panic!("the command went back to the composer"),
+            UiEvent::DisplayError { message } => panic!("{message}"),
+            UiEvent::UpdatePendingMessage { message } => Some(message),
+            _ => None,
+        })
+        .await;
+        assert_eq!(shown.as_deref(), Some("/handoff"), "waits again");
+        let manager = manager.lock().await;
+        let instance = manager.get_session(&id).unwrap();
+        assert!(instance.waiting_command.lock().unwrap().is_some());
     }
 
     #[tokio::test]
