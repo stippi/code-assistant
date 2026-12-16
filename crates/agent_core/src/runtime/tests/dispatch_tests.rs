@@ -163,7 +163,10 @@ async fn dispatch_interceptors_cannot_bypass_scope_or_permission_checks() {
             f.agent.permissions =
                 tools_core::ToolPermissions::new(tools_core::PermissionTier::AllTools);
         }
-        f.agent.manage_tool_execution(&requests).await.unwrap();
+        f.agent
+            .manage_tool_execution(&requests, None)
+            .await
+            .unwrap();
         assert_eq!(
             attempts.load(Ordering::SeqCst),
             0,
@@ -188,7 +191,10 @@ async fn dispatch_parallel_hooks_and_formatted_inputs_match_sequential_contract(
         successes: successes.clone(),
         intercept: false,
     }));
-    f.agent.manage_tool_execution(&requests).await.unwrap();
+    f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     let successes = successes.lock().unwrap();
     assert_eq!(successes.len(), 2);
@@ -212,7 +218,7 @@ async fn completion_is_checkpointed_while_sibling_waits(parallel: bool) {
     if parallel {
         f.agent.hooks.dispatch = Box::new(Parallel(vec![0, 1]));
     }
-    let task = tokio::spawn(async move { f.agent.manage_tool_execution(&requests).await });
+    let task = tokio::spawn(async move { f.agent.manage_tool_execution(&requests, None).await });
     tokio::time::timeout(Duration::from_secs(2), f.entered.notified())
         .await
         .unwrap();
@@ -254,7 +260,7 @@ async fn dispatch_journals_an_effectful_call_before_it_runs() {
     let requests = vec![request("one", true), request("two", false)];
     let f = fixture(&requests);
     let mut agent = f.agent;
-    let task = tokio::spawn(async move { agent.manage_tool_execution(&requests).await });
+    let task = tokio::spawn(async move { agent.manage_tool_execution(&requests, None).await });
     tokio::time::timeout(Duration::from_secs(2), f.entered.notified())
         .await
         .unwrap();
@@ -292,7 +298,7 @@ async fn dispatch_read_only_calls_checkpoint_once() {
     let mut effectful = fixture(&requests);
     effectful
         .agent
-        .manage_tool_execution(&requests)
+        .manage_tool_execution(&requests, None)
         .await
         .unwrap();
     // Assistant message, started record, outcome, result message.
@@ -305,7 +311,7 @@ async fn dispatch_read_only_calls_checkpoint_once() {
     ));
     read_only
         .agent
-        .manage_tool_execution(&requests)
+        .manage_tool_execution(&requests, None)
         .await
         .unwrap();
     // No started record: the outcome is the first thing the journal sees.
@@ -346,7 +352,7 @@ async fn dispatch_ui_failure_does_not_erase_successful_tool_evidence() {
     let requests = vec![request("one", false)];
     let mut f = fixture(&requests);
     f.agent.ui = Arc::new(FailingUi);
-    let _ = f.agent.manage_tool_execution(&requests).await;
+    let _ = f.agent.manage_tool_execution(&requests, None).await;
     assert!(
         f.saved
             .saved()
@@ -365,7 +371,10 @@ async fn dispatch_parallel_groups_do_not_cross_sequential_barriers() {
     ];
     let mut f = fixture(&requests);
     f.agent.hooks.dispatch = Box::new(Parallel(vec![1, 2]));
-    f.agent.manage_tool_execution(&requests).await.unwrap();
+    f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
     assert_eq!(f.calls.lock().unwrap()[0], "barrier");
 }
 
@@ -389,7 +398,12 @@ async fn dispatch_checkpoint_failure_prevents_further_side_effects() {
     let requests = vec![request("one", false), request("two", false)];
     let mut f = fixture(&requests);
     f.agent.state_persistence = Box::new(FailCompletionSave);
-    assert!(f.agent.manage_tool_execution(&requests).await.is_err());
+    assert!(
+        f.agent
+            .manage_tool_execution(&requests, None)
+            .await
+            .is_err()
+    );
     assert_eq!(
         &*f.calls.lock().unwrap(),
         &["one"],
@@ -440,7 +454,10 @@ async fn large_results_of_any_tool_reach_the_model_as_the_spill_stub() {
     let requests = vec![request("big", false), request("small", false)];
     let mut f = fixture(&requests);
     f.agent.output_spill = Some(Arc::new(SpillBig));
-    f.agent.manage_tool_execution(&requests).await.unwrap();
+    f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
 
     assert_eq!(tool_result_text(&f.agent, "big"), "[stub of big]");
     assert_eq!(tool_result_text(&f.agent, "small"), "result for small");
@@ -494,9 +511,61 @@ async fn results_of_tools_that_need_their_full_output_are_never_spilled() {
         &["test", tools_core::spec::capabilities::FULL_OUTPUT],
     ));
     f.agent.output_spill = Some(Arc::new(SpillBig));
-    f.agent.manage_tool_execution(&requests).await.unwrap();
+    f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
 
     assert_eq!(tool_result_text(&f.agent, "big"), "result for big");
     let saved = f.saved.saved();
     assert!(saved.executions[0].spilled.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_abandons_a_tool_that_outlives_a_stop() {
+    let requests = vec![request("stuck", true), request("next", false)];
+    let f = fixture(&requests);
+    let mut agent = f.agent;
+    let cancellation = agent.cancellation.clone();
+    let task = tokio::spawn(async move {
+        agent.manage_tool_execution(&requests).await.unwrap();
+        agent
+    });
+    f.entered.notified().await;
+    let stopped = tokio::time::Instant::now();
+    cancellation.cancel();
+    // The tool is never released: only abandoning it ends the batch.
+    let agent = task.await.unwrap();
+    assert!(stopped.elapsed() >= super::tool_execution::STOP_GRACE);
+
+    let stuck = agent.journal.find("stuck").expect("journaled");
+    assert!(!stuck.result.is_success());
+    let text = stuck
+        .result
+        .as_render()
+        .render(&mut ResourcesTracker::new());
+    assert!(text.contains("abandoned"), "{text}");
+    assert_eq!(
+        *f.calls.lock().unwrap(),
+        ["stuck"],
+        "nothing runs after the stop"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_lets_a_tool_finish_within_the_stop_grace() {
+    let requests = vec![request("slow", true)];
+    let f = fixture(&requests);
+    let mut agent = f.agent;
+    let cancellation = agent.cancellation.clone();
+    let task = tokio::spawn(async move {
+        agent.manage_tool_execution(&requests).await.unwrap();
+        agent
+    });
+    f.entered.notified().await;
+    cancellation.cancel();
+    tokio::time::sleep(super::tool_execution::STOP_GRACE / 2).await;
+    f.release.notify_one();
+    let agent = task.await.unwrap();
+    assert!(agent.journal.find("slow").unwrap().result.is_success());
 }

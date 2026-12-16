@@ -4,8 +4,6 @@
 //! suggestion cards that users can click to quickly set up common providers.
 //! Some suggestions are context-sensitive (e.g. HAI Proxy only shown for SAP users).
 
-#![allow(dead_code)] // Fields are part of the public API, used by UI code
-
 use code_assistant_core::session::default_model::DefaultModelConfig;
 use llm::model_selection::ModelSelection;
 use llm::provider_config::ModelConfig;
@@ -28,8 +26,6 @@ pub struct ProviderSuggestion {
     /// The provider entries to write to providers.json. The first model of
     /// the first provider becomes the default model if there is none yet.
     pub providers: Vec<ProviderTemplate>,
-    /// Whether this suggestion requires a specific user context (e.g. SAP user).
-    pub context_requirement: ContextRequirement,
 }
 
 /// A field that the user must fill in for a suggestion.
@@ -38,7 +34,9 @@ pub struct SuggestionField {
     pub key: &'static str,
     pub label: &'static str,
     pub placeholder: &'static str,
-    /// If true, display as password/masked input.
+    /// Whether the value is a secret. The settings screen does not mask
+    /// suggestion fields yet, so nothing reads it.
+    #[allow(dead_code)]
     pub is_secret: bool,
     /// Help text shown below the field.
     pub help_text: Option<&'static str>,
@@ -88,15 +86,6 @@ fn base_url(url: &str) -> Map<String, Value> {
     config_of([("base_url", Value::from(url))])
 }
 
-/// What environment context is needed to show this suggestion.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ContextRequirement {
-    /// Always show this suggestion.
-    None,
-    /// Only show for detected SAP users.
-    SapUser,
-}
-
 // ---------------------------------------------------------------------------
 // User environment detection
 // ---------------------------------------------------------------------------
@@ -104,8 +93,6 @@ pub enum ContextRequirement {
 /// Detected user environment info.
 #[derive(Clone, Debug)]
 pub struct UserEnvironment {
-    /// The user's global git email, if configured.
-    pub git_email: Option<String>,
     /// Whether the user appears to be an SAP employee.
     pub is_sap_user: bool,
 }
@@ -125,10 +112,7 @@ impl UserEnvironment {
                 .map(|u| Self::is_sap_username(u))
                 .unwrap_or(false);
 
-        Self {
-            git_email,
-            is_sap_user,
-        }
+        Self { is_sap_user }
     }
 
     /// Get the global git user.email config value.
@@ -246,7 +230,6 @@ fn hai_proxy_suggestion() -> ProviderSuggestion {
                 }],
             ),
         ],
-        context_requirement: ContextRequirement::SapUser,
     }
 }
 
@@ -270,7 +253,6 @@ fn anthropic_suggestion() -> ProviderSuggestion {
             static_config: base_url("https://api.anthropic.com/v1"),
             models: models(&["claude-opus-5-5", "claude-sonnet-5-5"]),
         }],
-        context_requirement: ContextRequirement::None,
     }
 }
 
@@ -294,7 +276,6 @@ fn openai_suggestion() -> ProviderSuggestion {
             static_config: base_url("https://api.openai.com/v1"),
             models: models(&["gpt-5.6"]),
         }],
-        context_requirement: ContextRequirement::None,
     }
 }
 
@@ -312,7 +293,6 @@ fn chatgpt_subscription_suggestion() -> ProviderSuggestion {
             static_config: config_of([("codex_auth", Value::Bool(true))]),
             models: models(&["gpt-6.1-sol"]),
         }],
-        context_requirement: ContextRequirement::None,
     }
 }
 
@@ -385,28 +365,17 @@ pub fn apply_suggestion(
     suggestion: &ProviderSuggestion,
     user_fields: &Map<String, Value>,
 ) -> anyhow::Result<()> {
-    let providers_path = llm::provider_config::ConfigurationSystem::providers_config_path();
-    let mut providers: Map<String, Value> = if providers_path.exists() {
-        let content = std::fs::read_to_string(&providers_path)?;
-        serde_json::from_str(&content).unwrap_or_default()
-    } else {
-        Map::new()
-    };
     let mut selection = ModelSelection::load_or_import()?;
     let mut default_model = DefaultModelConfig::load();
     let had_default = default_model.model.is_some();
 
-    suggestion.apply_to(
-        user_fields,
-        &mut providers,
-        &mut selection,
-        &mut default_model,
-    );
-
-    if let Some(parent) = providers_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&providers_path, serde_json::to_string_pretty(&providers)?)?;
+    llm::provider_config::ConfigurationSystem::save_providers_config(None, |raw| {
+        let providers = raw
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("providers.json does not hold an object"))?;
+        suggestion.apply_to(user_fields, providers, &mut selection, &mut default_model);
+        Ok(())
+    })?;
     selection.save()?;
     if !had_default && default_model.model.is_some() {
         default_model.save()?;
@@ -433,10 +402,7 @@ mod tests {
 
     #[test]
     fn test_suggestions_for_sap_user() {
-        let env = UserEnvironment {
-            git_email: Some("test@sap.com".to_string()),
-            is_sap_user: true,
-        };
+        let env = UserEnvironment { is_sap_user: true };
         let suggestions = get_suggestions(&env);
         assert!(suggestions.iter().any(|s| s.id == "suggestion-hai-proxy"));
         assert!(suggestions.iter().any(|s| s.id == "suggestion-anthropic"));
@@ -446,10 +412,7 @@ mod tests {
 
     #[test]
     fn test_suggestions_for_non_sap_user() {
-        let env = UserEnvironment {
-            git_email: Some("dev@example.com".to_string()),
-            is_sap_user: false,
-        };
+        let env = UserEnvironment { is_sap_user: false };
         let suggestions = get_suggestions(&env);
         assert!(!suggestions.iter().any(|s| s.id == "suggestion-hai-proxy"));
         assert!(suggestions.iter().any(|s| s.id == "suggestion-anthropic"));

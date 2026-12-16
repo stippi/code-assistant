@@ -178,7 +178,6 @@ pub struct BlockView {
     animator: CollapseAnimator,
     content_height: Rc<Cell<Pixels>>,
     /// Current project for parameter filtering (used to detect cross-project tool calls)
-    #[allow(dead_code)]
     current_project: Arc<Mutex<String>>,
     /// Session ID this block belongs to (for collapse-state persistence).
     session_id: Option<String>,

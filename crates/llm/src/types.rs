@@ -58,6 +58,36 @@ impl Usage {
             cache_read_input_tokens: 0,
         }
     }
+
+    /// The tokens of this request that occupy the context window: input and
+    /// cache writes are part of the prompt, cache reads were replayed into
+    /// it, and the output joins it on the next request. Zero when the
+    /// provider reported no usage, e.g. for a stream that was cut short.
+    pub fn context_tokens(&self) -> u32 {
+        self.input_tokens
+            .saturating_add(self.cache_creation_input_tokens)
+            .saturating_add(self.cache_read_input_tokens)
+            .saturating_add(self.output_tokens)
+    }
+
+    /// Usage from a provider whose input count includes the tokens read from
+    /// and written to the prompt cache (OpenAI, Gemini). `input_tokens`
+    /// counts only uncached input, so every token is counted once.
+    pub fn with_cache_in_input(
+        total_input_tokens: u32,
+        output_tokens: u32,
+        cache_read_input_tokens: u32,
+        cache_creation_input_tokens: u32,
+    ) -> Self {
+        Usage {
+            input_tokens: total_input_tokens.saturating_sub(
+                cache_read_input_tokens.saturating_add(cache_creation_input_tokens),
+            ),
+            output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,6 +129,24 @@ impl Default for LLMRequest {
     }
 }
 
+/// The arguments of a tool call as text, for APIs that take them as text:
+/// the input as JSON, or the text the model wrote when that did not parse
+/// (a string input, for example a call cut off at the output limit).
+pub fn tool_arguments_text(input: &serde_json::Value) -> String {
+    match input {
+        serde_json::Value::String(text) => text.clone(),
+        input => input.to_string(),
+    }
+}
+
+/// The input of a tool call for APIs that take only an object: an input
+/// that is not one (arguments that did not parse) goes as an empty object.
+pub fn tool_input_object(input: &serde_json::Value) -> serde_json::Value {
+    match input {
+        serde_json::Value::Object(_) => input.clone(),
+        _ => serde_json::Value::Object(serde_json::Map::new()),
+    }
+}
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Message {
     pub role: MessageRole,
@@ -446,6 +494,52 @@ pub struct RateLimitInfo {
     pub tokens_remaining: Option<u32>,
 }
 
+/// Why the model stopped generating, as the provider reported it (Anthropic
+/// `stop_reason`, Gemini `finishReason`, Chat Completions `finish_reason`,
+/// Responses `status` / `incomplete_details.reason`, Ollama `done_reason`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The model ended its answer, or emitted a stop sequence.
+    Finished,
+    /// The model stopped to have its tool calls run (only providers that
+    /// say so: Anthropic, Chat Completions).
+    ToolUse,
+    /// The answer reached the output token limit of the request and is cut
+    /// off: its last part (text, or a tool call's arguments) is incomplete.
+    OutputLimit,
+    /// The answer filled the model's context window and is cut off like at
+    /// the output limit (Anthropic `model_context_window_exceeded`).
+    ContextWindow,
+    /// The model refused or a content filter stopped the answer after part
+    /// of it was generated. Without any usable part the client fails with
+    /// [`ProviderRefusal`] instead.
+    Refused,
+    /// The streaming callback ended the stream (see
+    /// [`crate::StopStreaming`]); what streamed until then is the answer.
+    StoppedByCallback,
+    /// Any other reason, in the provider's word.
+    Other(String),
+}
+
+impl StopReason {
+    /// Whether the answer was cut off by a token limit, so that its last
+    /// part may be incomplete.
+    pub fn is_cut_off(&self) -> bool {
+        matches!(self, StopReason::OutputLimit | StopReason::ContextWindow)
+    }
+
+    /// The limit a cut-off answer ran into, for messages ("the output
+    /// limit"); `None` when the answer was not cut off.
+    pub fn limit_name(&self) -> Option<&'static str> {
+        match self {
+            StopReason::OutputLimit => Some("the output limit"),
+            StopReason::ContextWindow => Some("the context window"),
+            _ => None,
+        }
+    }
+}
+
 /// Generic response structure
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct LLMResponse {
@@ -454,6 +548,9 @@ pub struct LLMResponse {
     /// Rate limit information from provider headers
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limit_info: Option<RateLimitInfo>,
+    /// Why the model stopped; `None` when the provider did not say.
+    #[serde(default)]
+    pub stop_reason: Option<StopReason>,
 }
 
 impl LLMResponse {

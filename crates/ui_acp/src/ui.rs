@@ -38,6 +38,9 @@ pub struct ACPUserUI {
     // Track if we should continue streaming (atomic for lock-free access from sync callbacks)
     should_continue: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+    /// The turn ended with an answer cut off at a token limit; the prompt
+    /// then ends with `StopReason::MaxTokens`.
+    answer_cut_off: Arc<AtomicBool>,
     // Track last content type for paragraph breaks after hidden tools
     last_content_type: Arc<Mutex<LastContentType>>,
     // Flag indicating a hidden tool completed and we may need a paragraph break
@@ -534,6 +537,7 @@ impl ACPUserUI {
             base_path,
             should_continue: Arc::new(AtomicBool::new(true)),
             last_error: Arc::new(Mutex::new(None)),
+            answer_cut_off: Arc::new(AtomicBool::new(false)),
             last_content_type: Arc::new(Mutex::new(LastContentType::None)),
             needs_paragraph_break_after_hidden_tool: Arc::new(Mutex::new(false)),
             tool_registry,
@@ -695,6 +699,12 @@ impl ACPUserUI {
         tool_calls
             .get(tool_id)
             .map(|state| state.to_update(base_path))
+    }
+
+    /// Whether the turn ended with an answer cut off at a token limit, and
+    /// forget it.
+    pub fn take_answer_cut_off(&self) -> bool {
+        self.answer_cut_off.swap(false, Ordering::SeqCst)
     }
 
     pub fn take_last_error(&self) -> Option<String> {
@@ -1004,6 +1014,10 @@ impl UserInterface for ACPUserUI {
                 // (RollbackStreaming: ACP cannot retract already-sent notifications)
             }
 
+            UiEvent::AnswerCutOff { message } => {
+                tracing::warn!("ACPUserUI: {message}");
+                self.answer_cut_off.store(true, Ordering::SeqCst);
+            }
             UiEvent::DisplayError { message } => {
                 tracing::error!("ACPUserUI: Received DisplayError event: {}", message);
                 if let Ok(mut last_error) = self.last_error.lock() {
@@ -1240,6 +1254,21 @@ mod tests {
             None,
         );
         (ui, rx)
+    }
+
+    /// A turn that ended with a cut-off answer ends the prompt with
+    /// `MaxTokens` instead of failing it.
+    #[tokio::test]
+    async fn an_answer_cut_off_is_remembered_once_and_is_no_error() {
+        let (ui, _rx) = create_ui();
+        ui.send_event(UiEvent::AnswerCutOff {
+            message: "cut off".into(),
+        })
+        .await
+        .unwrap();
+        assert!(ui.take_last_error().is_none());
+        assert!(ui.take_answer_cut_off());
+        assert!(!ui.take_answer_cut_off());
     }
 
     #[test]

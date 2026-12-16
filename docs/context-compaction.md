@@ -51,7 +51,9 @@ would still invalidate the messages block. If the model answers with tool
 calls instead of text anyway, the request is repeated once with a reminder
 appended; a second failure fails the turn rather than storing an empty
 summary. Only text blocks count as the handoff; thinking blocks are
-ignored.
+ignored. A handoff the provider cut off at a token limit
+(`LLMResponse::stop_reason`) fails the turn as well: storing the fragment
+would replace the context with part of the handoff.
 
 ## Storage
 

@@ -184,9 +184,7 @@ impl Gpui {
     pub(crate) async fn handle_app_event(&self, event: UiEvent) {
         // Handle special events that need state management
         match &event {
-            UiEvent::StreamingStarted { request_id, .. } => {
-                // Store the request ID
-                *self.current_request_id.lock().unwrap() = *request_id;
+            UiEvent::StreamingStarted { .. } => {
                 // Clear any existing error/notification when new operation starts
                 *self.current_error.lock().unwrap() = None;
                 *self.transient_status.lock().unwrap() = None;

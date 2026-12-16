@@ -10,21 +10,6 @@ use std::sync::Arc;
 enum ParserState {
     OutsideTool,
     InsideTool,
-    #[allow(dead_code)]
-    CollectingName {
-        partial_name: String,
-        tool_id: String,
-    },
-    #[allow(dead_code)]
-    CollectingType {
-        param_name: String,
-        tool_id: String,
-    },
-    #[allow(dead_code)]
-    CollectingValue {
-        param_name: String,
-        tool_id: String,
-    },
     CollectingMultiline {
         param_name: String,
         content: String,
@@ -462,12 +447,6 @@ impl CaretStreamProcessor {
                 self.get_content_to_emit_multiline()
             }
 
-            ParserState::CollectingValue { .. } => {
-                // During value collection, we can stream the value content
-                // But need to watch for line endings that might indicate parameter end
-                self.get_content_to_emit_value()
-            }
-
             // For other states, be conservative and wait for complete lines
             _ => {
                 if let Some(newline_pos) = self.buffer.find('\n') {
@@ -577,51 +556,11 @@ impl CaretStreamProcessor {
         }
     }
 
-    /// Determines what content to emit when collecting parameter values
-    /// We can stream value content but watch for line boundaries
-    fn get_content_to_emit_value(&self) -> Result<Option<String>, UIError> {
-        // For now, be conservative and wait for complete lines
-        // This could be enhanced to stream value content more aggressively
-        if let Some(newline_pos) = self.buffer.find('\n') {
-            let line_content = &self.buffer[..=newline_pos];
-            return Ok(Some(line_content.to_string()));
-        }
-        Ok(None)
-    }
-
     fn process_line(&mut self, line: &str) -> Result<(), UIError> {
         let state = self.state.clone();
         match state {
             ParserState::OutsideTool => self.process_line_outside_tool(line),
             ParserState::InsideTool => self.process_line_inside_tool(line),
-
-            // New granular states for enhanced streaming
-            ParserState::CollectingName {
-                partial_name: _,
-                tool_id: _,
-            } => {
-                // For now, treat this the same as InsideTool - this could be enhanced later
-                self.state = ParserState::InsideTool;
-                self.process_line_inside_tool(line)
-            }
-
-            ParserState::CollectingType {
-                param_name: _,
-                tool_id: _,
-            } => {
-                // For now, treat this the same as InsideTool - this could be enhanced later
-                self.state = ParserState::InsideTool;
-                self.process_line_inside_tool(line)
-            }
-
-            ParserState::CollectingValue {
-                param_name: _,
-                tool_id: _,
-            } => {
-                // For now, treat this the same as InsideTool - this could be enhanced later
-                self.state = ParserState::InsideTool;
-                self.process_line_inside_tool(line)
-            }
 
             ParserState::CollectingMultiline {
                 param_name,
@@ -824,10 +763,7 @@ impl CaretStreamProcessor {
                     return Ok(());
                 }
                 // Non-whitespace content after blocking - return the blocking error
-                return Err(UIError::IOError(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Tool limit reached - no additional text after complete tool block allowed",
-                )));
+                return Err(tool_limit_reached());
             }
             StreamingState::PreFirstTool => {
                 // Before first tool, emit everything immediately
@@ -837,10 +773,7 @@ impl CaretStreamProcessor {
                         if !self.filter().allow_tool_at_position(name, 1) {
                             // First tool denied - block streaming
                             self.streaming_state = StreamingState::Blocked;
-                            return Err(UIError::IOError(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "Tool limit reached - no additional text after complete tool block allowed",
-                            )));
+                            return Err(tool_limit_reached());
                         }
                         // Emit the tool name fragment
                         self.ui.display_fragment(&fragment)?;
@@ -896,10 +829,7 @@ impl CaretStreamProcessor {
                         } else {
                             // Tool denied - discard buffered content and block
                             self.streaming_state = StreamingState::Blocked;
-                            return Err(UIError::IOError(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "Tool limit reached - no additional text after complete tool block allowed",
-                            )));
+                            return Err(tool_limit_reached());
                         }
                     }
                     DisplayFragment::ToolEnd { .. } => {
@@ -1055,4 +985,12 @@ impl CaretStreamProcessor {
             tool_id: tool_id.to_string(),
         })
     }
+}
+
+/// The error that ends the stream once a complete tool block allows no
+/// further text.
+fn tool_limit_reached() -> UIError {
+    UIError::StopStreaming(llm::StopStreaming::new(
+        "Tool limit reached - no additional text after complete tool block allowed",
+    ))
 }

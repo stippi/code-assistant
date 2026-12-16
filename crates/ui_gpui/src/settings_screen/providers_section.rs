@@ -625,97 +625,89 @@ impl ProvidersSection {
                 .collect::<String>(),
         };
 
-        // Load existing file
-        let config_path = llm::provider_config::ConfigurationSystem::providers_config_path();
-        let mut map: serde_json::Map<String, serde_json::Value> =
-            match std::fs::read_to_string(&config_path) {
-                Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-                Err(_) => serde_json::Map::new(),
-            };
-
         // Get config from the provider-specific form
         let mut config = self.form_holder.to_config_json(cx);
+        let provider_type = self.form_provider_type.clone();
+        let editing = match &self.form_mode {
+            FormMode::Editing(existing_key) => Some(existing_key.clone()),
+            _ => None,
+        };
 
-        // When editing, preserve fields that weren't overwritten
-        if let FormMode::Editing(ref existing_key) = self.form_mode
-            && let Some(existing) = map.get(existing_key)
-            && let Some(existing_config) = existing.get("config").and_then(|c| c.as_object())
-        {
-            if !config.contains_key("api_key")
-                && let Some(existing_key_val) = existing_config.get("api_key")
+        let saved = llm::provider_config::ConfigurationSystem::save_providers_config(None, |raw| {
+            let map = raw
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("providers.json does not hold an object"))?;
+
+            // When editing, preserve fields that weren't overwritten
+            if let Some(existing_key) = &editing
+                && let Some(existing) = map.get(existing_key)
+                && let Some(existing_config) = existing.get("config").and_then(|c| c.as_object())
             {
-                config.insert("api_key".to_string(), existing_key_val.clone());
-            }
-            if (!config.contains_key("client_secret")
-                || config
-                    .get("client_secret")
-                    .and_then(|v: &serde_json::Value| v.as_str())
-                    .map(|s: &str| s.is_empty())
-                    .unwrap_or(false))
-                && let Some(existing_val) = existing_config.get("client_secret")
-            {
-                config.insert("client_secret".to_string(), existing_val.clone());
-            }
-        }
-
-        // Remove empty string values
-        config.retain(|_, v: &mut serde_json::Value| {
-            if let Some(s) = v.as_str() {
-                !s.is_empty()
-            } else {
-                true
-            }
-        });
-
-        // Set default base_url for standard providers if not specified
-        if !config.contains_key("base_url") && !config.contains_key("api_base_url") {
-            let default_url = match self.form_provider_type.as_str() {
-                "anthropic" => Some("https://api.anthropic.com/v1"),
-                "openai" | "openai-responses" => Some("https://api.openai.com/v1"),
-                "ollama" => Some("http://localhost:11434"),
-                "openrouter" => Some("https://openrouter.ai/api/v1"),
-                "vertex" => Some("https://generativelanguage.googleapis.com/v1beta"),
-                "cerebras" => Some("https://api.cerebras.ai/v1"),
-                "groq" => Some("https://api.groq.com/openai/v1"),
-                "mistral-ai" => Some("https://api.mistral.ai/v1"),
-                _ => None,
-            };
-            if let Some(url) = default_url {
-                config.insert(
-                    "base_url".to_string(),
-                    serde_json::Value::String(url.to_string()),
-                );
-            }
-        }
-
-        let mut entry = serde_json::Map::new();
-        entry.insert("label".to_string(), serde_json::Value::String(label));
-        entry.insert(
-            "provider".to_string(),
-            serde_json::Value::String(self.form_provider_type.clone()),
-        );
-        entry.insert("config".to_string(), serde_json::Value::Object(config));
-
-        map.insert(key, serde_json::Value::Object(entry));
-
-        // Ensure parent directory exists
-        if let Some(parent) = config_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-
-        match serde_json::to_string_pretty(&map) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&config_path, json) {
-                    warn!("Failed to write providers.json: {}", e);
-                } else {
-                    debug!("Saved provider to {}", config_path.display());
-                    self.form_mode = FormMode::Hidden;
-                    self.reload();
+                if !config.contains_key("api_key")
+                    && let Some(existing_key_val) = existing_config.get("api_key")
+                {
+                    config.insert("api_key".to_string(), existing_key_val.clone());
+                }
+                if (!config.contains_key("client_secret")
+                    || config
+                        .get("client_secret")
+                        .and_then(|v: &serde_json::Value| v.as_str())
+                        .map(|s: &str| s.is_empty())
+                        .unwrap_or(false))
+                    && let Some(existing_val) = existing_config.get("client_secret")
+                {
+                    config.insert("client_secret".to_string(), existing_val.clone());
                 }
             }
-            Err(e) => {
-                warn!("Failed to serialize providers: {}", e);
+
+            // Remove empty string values
+            config.retain(|_, v: &mut serde_json::Value| {
+                if let Some(s) = v.as_str() {
+                    !s.is_empty()
+                } else {
+                    true
+                }
+            });
+
+            // Set default base_url for standard providers if not specified
+            if !config.contains_key("base_url") && !config.contains_key("api_base_url") {
+                let default_url = match provider_type.as_str() {
+                    "anthropic" => Some("https://api.anthropic.com/v1"),
+                    "openai" | "openai-responses" => Some("https://api.openai.com/v1"),
+                    "ollama" => Some("http://localhost:11434"),
+                    "openrouter" => Some("https://openrouter.ai/api/v1"),
+                    "vertex" => Some("https://generativelanguage.googleapis.com/v1beta"),
+                    "cerebras" => Some("https://api.cerebras.ai/v1"),
+                    "groq" => Some("https://api.groq.com/openai/v1"),
+                    "mistral-ai" => Some("https://api.mistral.ai/v1"),
+                    _ => None,
+                };
+                if let Some(url) = default_url {
+                    config.insert(
+                        "base_url".to_string(),
+                        serde_json::Value::String(url.to_string()),
+                    );
+                }
             }
+
+            let mut entry = serde_json::Map::new();
+            entry.insert("label".to_string(), serde_json::Value::String(label));
+            entry.insert(
+                "provider".to_string(),
+                serde_json::Value::String(provider_type.clone()),
+            );
+            entry.insert("config".to_string(), serde_json::Value::Object(config));
+
+            map.insert(key, serde_json::Value::Object(entry));
+            Ok(())
+        });
+
+        match saved {
+            Ok(()) => {
+                self.form_mode = FormMode::Hidden;
+                self.reload();
+            }
+            Err(e) => warn!("Failed to save providers.json: {e:#}"),
         }
 
         cx.notify();
@@ -723,27 +715,25 @@ impl ProvidersSection {
 
     fn delete_provider(&mut self, key: &str, cx: &mut Context<Self>) {
         let config_path = llm::provider_config::ConfigurationSystem::providers_config_path();
-        let mut map: serde_json::Map<String, serde_json::Value> =
-            match std::fs::read_to_string(&config_path) {
-                Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-                Err(_) => return,
-            };
+        if !config_path.exists() {
+            return;
+        }
 
-        map.remove(key);
-
-        match serde_json::to_string_pretty(&map) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&config_path, json) {
-                    warn!("Failed to write providers.json: {}", e);
-                } else {
-                    debug!("Deleted provider '{}' from {}", key, config_path.display());
-                    self.form_mode = FormMode::Hidden;
-                    self.reload();
+        let deleted =
+            llm::provider_config::ConfigurationSystem::save_providers_config(None, |raw| {
+                if let Some(map) = raw.as_object_mut() {
+                    map.remove(key);
                 }
+                Ok(())
+            });
+
+        match deleted {
+            Ok(()) => {
+                debug!("Deleted provider '{}' from {}", key, config_path.display());
+                self.form_mode = FormMode::Hidden;
+                self.reload();
             }
-            Err(e) => {
-                warn!("Failed to serialize providers: {}", e);
-            }
+            Err(e) => warn!("Failed to save providers.json: {e:#}"),
         }
 
         cx.notify();

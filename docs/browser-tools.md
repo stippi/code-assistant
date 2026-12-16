@@ -87,3 +87,20 @@ Together the definitions are about 12.8k characters (~3.3k tokens).
   a built-in 5×7 bitmap font for the labels (pure, unit-tested).
 - `ax_tree.rs` — the accessibility tree, read through a raw CDP command with
   lenient structs, and its rendering (pure, unit-tested).
+
+## `web_fetch` and `web_search`
+
+These tools (group `web`, see `docs/builtin-tool-toggles.md`) are not
+browser tools and work with the `browser` group off.
+
+- `web_fetch` renders the page in Chrome: `web::fetch_page` opens a
+  throwaway headless `BrowserSession` of its own for each call — not the
+  agent's browser, so no shared cookies or profile and nothing in the browser
+  panel — loads the URL in its tab, reads the HTML of the first
+  `main, article, #content, .content` element (else the body), closes the
+  browser, and converts the HTML to Markdown (`fetch.rs`). The tab's limits
+  apply (navigation 30 s, reading 15 s) and dialogs are answered, so a page
+  that never loads or hangs ends in an error naming the step that timed out.
+- `web_search` starts no browser: `web::SearchClient` sends one HTTP request
+  to DuckDuckGo's HTML result page (30 s timeout) and parses it
+  (`search.rs`). DuckDuckGo's bot check is reported as `SearchBlocked`.

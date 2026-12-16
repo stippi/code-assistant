@@ -1,102 +1,56 @@
-use crate::browser::{BrowserLaunchConfig, LaunchedBrowser};
+//! Web search through DuckDuckGo's HTML result page: one plain HTTP request,
+//! parsed with `scraper`. No browser is involved.
+
 use anyhow::Result;
-use htmd::{Element, HtmlToMarkdown};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use regex::Regex;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use url::Url;
 
-pub struct WebClient {
+/// DuckDuckGo's result page without JavaScript.
+const DUCKDUCKGO_HTML: &str = "https://html.duckduckgo.com/html/";
+
+/// How long one search request may take, connecting and reading included.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Results per DuckDuckGo result page, for the page offset.
+const RESULTS_PER_PAGE: u32 = 20;
+
+/// Searches the web with DuckDuckGo.
+pub struct SearchClient {
     http_client: Client,
-    browser: LaunchedBrowser,
+    endpoint: String,
 }
 
-impl WebClient {
-    pub async fn new() -> Result<Self> {
-        // Ephemeral, headless profile: the old behavior, now expressed through
-        // the shared launch path (see `browser::LaunchedBrowser`).
-        let browser = LaunchedBrowser::launch(BrowserLaunchConfig::default()).await?;
+impl SearchClient {
+    pub fn new() -> Result<Self> {
+        Self::with_endpoint(DUCKDUCKGO_HTML)
+    }
 
+    /// A client that sends its searches to `endpoint` instead of DuckDuckGo.
+    pub(crate) fn with_endpoint(endpoint: impl Into<String>) -> Result<Self> {
+        let http_client = Client::builder().timeout(SEARCH_TIMEOUT).build()?;
         Ok(Self {
-            http_client: Client::new(),
-            browser,
+            http_client,
+            endpoint: endpoint.into(),
         })
     }
 
+    /// The results on result page `page` (1-based) for `query`.
     pub async fn search(&self, query: &str, page: u32) -> Result<Vec<WebSearchResult>> {
         let search_url = format!(
-            "https://html.duckduckgo.com/html/?q={}&s={}",
+            "{}?q={}&s={}",
+            self.endpoint,
             utf8_percent_encode(query, NON_ALPHANUMERIC),
-            (page - 1) * 20
+            page.saturating_sub(1) * RESULTS_PER_PAGE
         );
 
         let resp = self.http_client.get(&search_url).send().await?;
         let status = resp.status().as_u16();
         let html = resp.text().await?;
         parse_search_results(status, &html)
-    }
-
-    pub async fn fetch(&self, url: &str) -> Result<WebPage> {
-        let url = Url::parse(url)?;
-        let page = self.browser.browser.new_page(url.as_str()).await?;
-
-        // Wait for page to load
-        let page = page.wait_for_navigation().await?;
-
-        // Get content either from main content or body
-        let html = if let Ok(main) = page.find_element("main, article, #content, .content").await {
-            main.inner_html().await?.unwrap_or_default()
-        } else {
-            let body = page.find_element("body").await?;
-            body.inner_html().await?.unwrap_or_default()
-        };
-
-        // Convert HTML to Markdown with improved handlers
-        let converter = HtmlToMarkdown::builder()
-            .skip_tags(vec!["script", "style", "noscript"])
-            .add_handler(vec!["svg"], |_: Element| Some("".to_string()))
-            // .add_handler(vec!["img"], |elem: Element| {
-            //     elem.attrs.
-            //     let alt = elem.attr("alt").unwrap_or("Image");
-            //     if !alt.is_empty() {
-            //         Some(format!("[{}]", alt))
-            //     } else {
-            //         Some("".to_string())
-            //     }
-            // })
-            .build();
-        let content = converter.convert(&html).unwrap();
-
-        // Clean up the markdown
-        let image_pattern = Regex::new(r"!\[.*?\]\([^)]*\)\n?").unwrap();
-        let empty_heading_pattern = Regex::new(r"\n*#+ *\n+").unwrap();
-        let relative_link_pattern = Regex::new(r"\[([^\]]+)\]\(/[^)]+\)").unwrap();
-        let multiple_newlines = Regex::new(r"\n{3,}").unwrap();
-        let empty_brackets = Regex::new(r"\[\]").unwrap();
-
-        // Apply cleanup
-        let mut content = image_pattern.replace_all(&content, "").to_string();
-        content = empty_heading_pattern.replace_all(&content, "").to_string();
-        content = multiple_newlines.replace_all(&content, "\n\n").to_string();
-        content = empty_brackets.replace_all(&content, "").to_string();
-
-        // Handle relative links (preserve links as in original code)
-        let base_url = url.origin().ascii_serialization();
-        content = relative_link_pattern
-            .replace_all(&content, |caps: &regex::Captures| {
-                let link_text = &caps[1];
-                let link_url = &caps[0][caps[1].len() + 3..].trim_end_matches(')');
-                format!("[{link_text}]({base_url}{link_url})")
-            })
-            .into_owned();
-
-        Ok(WebPage {
-            url: url.to_string(),
-            content,
-            metadata: PageMetadata::default(),
-        })
     }
 }
 
@@ -163,7 +117,6 @@ fn parse_search_results(status: u16, html: &str) -> Result<Vec<WebSearchResult>>
             url,
             title,
             snippet,
-            metadata: PageMetadata::default(),
         });
     }
     Ok(results)
@@ -174,44 +127,10 @@ pub struct WebSearchResult {
     pub url: String,
     pub title: String,
     pub snippet: String,
-    pub metadata: PageMetadata,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct WebPage {
-    pub url: String,
-    pub content: String,
-    pub metadata: PageMetadata,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PageMetadata {
-    pub date: Option<String>,
-    pub domain_score: u8, // 0-100
-    pub page_type: PageType,
-}
-
-impl Default for PageMetadata {
-    fn default() -> Self {
-        Self {
-            date: None,
-            domain_score: 50, // Neutral score for now
-            page_type: PageType::Other,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum PageType {
-    Documentation,
-    Blog,
-    Forum,
-    Academic,
-    Other,
 }
 
 #[cfg(test)]
-mod search_tests {
+mod tests {
     use super::*;
 
     /// The result page's markup, as DuckDuckGo serves it: titles, snippets,
@@ -263,5 +182,61 @@ mod search_tests {
         let error = parse_search_results(503, "").unwrap_err();
         assert!(!error.is::<SearchBlocked>(), "{error:#}");
         assert!(error.to_string().contains("503"), "{error:#}");
+    }
+
+    /// Serve the canned result page locally, answering with `status`, and
+    /// record the query string of every request.
+    async fn spawn_result_page(
+        status: u16,
+        html: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{StatusCode, Uri};
+        use axum::response::{Html, IntoResponse};
+        use axum::{Router, routing::get};
+
+        let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = queries.clone();
+        let app = Router::new().route(
+            "/html/",
+            get(move |uri: Uri| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock()
+                        .unwrap()
+                        .push(uri.query().unwrap_or_default().to_string());
+                    (StatusCode::from_u16(status).unwrap(), Html(html)).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/html/"), queries)
+    }
+
+    /// A search is one HTTP request: the client needs no browser, sends the
+    /// query and page offset, and reads the results from the answer.
+    #[tokio::test]
+    async fn searches_over_http_without_a_browser() {
+        let (endpoint, queries) =
+            spawn_result_page(200, include_str!("fixtures/ddg_results.html")).await;
+        let client = SearchClient::with_endpoint(endpoint).unwrap();
+
+        let results = client.search("rust lang", 2).await.unwrap();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].url, "https://example-lang.org/");
+        assert_eq!(*queries.lock().unwrap(), ["q=rust%20lang&s=20"]);
+    }
+
+    /// The bot check reaches the caller as [`SearchBlocked`].
+    #[tokio::test]
+    async fn a_blocked_search_over_http_is_search_blocked() {
+        let (endpoint, _) = spawn_result_page(202, include_str!("fixtures/ddg_blocked.html")).await;
+        let client = SearchClient::with_endpoint(endpoint).unwrap();
+
+        let error = client.search("rust lang", 1).await.unwrap_err();
+
+        assert!(error.is::<SearchBlocked>(), "{error:#}");
     }
 }

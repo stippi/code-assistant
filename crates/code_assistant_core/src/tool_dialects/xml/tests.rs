@@ -282,6 +282,7 @@ fn test_flexible_xml_parsing() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     // Use a test request_id
@@ -323,6 +324,7 @@ fn test_replacement_xml_parsing() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     // Use a test request_id
@@ -369,6 +371,7 @@ async fn test_mixed_tool_start_end() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let result = parse_and_truncate_llm_response(&response, 1);
@@ -472,6 +475,7 @@ async fn test_missing_closing_param_tag() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let result = parse_and_truncate_llm_response(&response, 1);
@@ -512,6 +516,7 @@ fn test_ignore_non_tool_tags() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let (result, _truncated_response) = parse_and_truncate_llm_response(&response, 1)?;
@@ -547,6 +552,7 @@ fn test_html_between_tool_tags_should_error() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let result = parse_and_truncate_llm_response(&response, 1);
@@ -593,6 +599,7 @@ fn test_html_inside_parameter_allowed() -> Result<()> {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     };
 
     let (result, _truncated_response) = parse_and_truncate_llm_response(&response, 1)?;

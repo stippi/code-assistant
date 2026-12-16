@@ -19,7 +19,7 @@ impl Gpui {
     /// Apply queued [`UiEvent`]s on the foreground thread until the queue
     /// closes.
     pub(crate) fn spawn_event_loop(&self, cx: &mut gpui_kit::App) -> gpui_kit::Task<()> {
-        let rx = self.event_receiver.lock().unwrap().clone();
+        let rx = self.event_receiver.clone();
         let gpui = self.clone();
         debug!("Starting UI event processing task");
         cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
@@ -305,6 +305,8 @@ impl Gpui {
                     *self.current_session_id.lock().unwrap() = Some(session_id.clone());
                     // Reset activity state when switching sessions - it will be updated by subsequent events
                     *self.current_session_activity_state.lock().unwrap() = None;
+                    // A notice belongs to the run of the session it came from.
+                    *self.answer_notice.lock().unwrap() = None;
 
                     // Clear any stop request for the new session to start fresh
                     self.session_stop_requests
@@ -761,6 +763,13 @@ impl Gpui {
                     } = &activity_state
                     {
                         *self.current_error.lock().unwrap() = Some(message.clone());
+                    } else if activity_state
+                        == code_assistant_core::session::instance::SessionActivityState::Idle
+                    {
+                        // A run that ended with a cut-off answer says so;
+                        // otherwise the banner clears as for any other state.
+                        *self.current_error.lock().unwrap() =
+                            self.answer_notice.lock().unwrap().take();
                     } else {
                         // Clear any session error when state moves away from Errored
                         // (but only if the current error came from this session —
@@ -835,6 +844,12 @@ impl Gpui {
                 crate::terminal::pool::mark_display_terminal_exited(&tool_id, exit_code, cx);
             }
 
+            UiEvent::AnswerCutOff { message } => {
+                // Shown in the error banner when the run ends (the session's
+                // activity state clears the banner); not an error state, so
+                // closing the banner only hides it.
+                *self.answer_notice.lock().unwrap() = Some(message);
+            }
             UiEvent::DisplayError { message } => {
                 debug!("UI: DisplayError event with message: {}", message);
                 // Store the error message in state
@@ -877,7 +892,7 @@ impl Gpui {
 
                 // Schedule auto-dismiss after 3 seconds via a background thread
                 // that sends ClearTransientStatus back through the event channel.
-                let sender = self.event_sender.lock().unwrap().clone();
+                let sender = self.event_sender.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));
                     let _ = sender.try_send(UiEvent::ClearTransientStatus);

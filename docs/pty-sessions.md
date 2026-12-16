@@ -128,3 +128,6 @@ round-trip, a recurring source of stalls, is gone):
   command whose PTY lives in the executor — sets a per-tool cancel flag
   (`TerminalInterrupts`, on the session instance) that the executor polls
   via `StreamingCallback::should_continue` and then interrupts.
+- Stopping the agent interrupts every running blocking command of the
+  session the same way (`TerminalInterrupts::request_all`), so the model
+  sees the output so far. Background commands keep running.

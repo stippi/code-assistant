@@ -355,6 +355,7 @@ mod tests {
                 cache_read_input_tokens: 900,
             },
             rate_limit_info: None,
+            stop_reason: None,
         })
     }
 
