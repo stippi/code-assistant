@@ -555,10 +555,11 @@ struct StreamErrorPayload {
     message: Option<String>,
 }
 
-/// Rate limit information from response headers
+/// Rate limit information from response headers (or, over the WebSocket,
+/// from an error frame)
 #[derive(Debug, Default)]
-struct ResponsesRateLimitInfo {
-    retry_after: Option<Duration>,
+pub(crate) struct ResponsesRateLimitInfo {
+    pub(crate) retry_after: Option<Duration>,
 }
 
 impl RateLimitHandler for ResponsesRateLimitInfo {
@@ -666,7 +667,7 @@ fn stream_error_to_api_error(payload: Option<StreamErrorPayload>) -> anyhow::Err
 
 /// Convert the `response` object of a `response.failed` event into an error
 /// naming the provider's code and message, classified by [`response_error`].
-fn failed_response_error(response: Option<&serde_json::Value>) -> anyhow::Error {
+pub(crate) fn failed_response_error(response: Option<&serde_json::Value>) -> anyhow::Error {
     let error = response.and_then(|r| r.get("error"));
     let field = |name: &str| {
         error

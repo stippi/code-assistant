@@ -149,6 +149,17 @@ mod tests {
             two_retries().classify(&too_long, 0),
             RecoveryAction::ReduceContext
         ));
+        // An in-stream `error` event (and a WebSocket error frame) names
+        // its type as well.
+        let too_long = anyhow::Error::from(llm::ApiError::InvalidRequest(
+            "invalid_request_error (context_length_exceeded): Your input exceeds the context \
+             window."
+                .to_string(),
+        ));
+        assert!(matches!(
+            two_retries().classify(&too_long, 0),
+            RecoveryAction::ReduceContext
+        ));
         let quota = anyhow::Error::from(llm::ApiError::InvalidRequest(
             "insufficient_quota: You exceeded your quota.".to_string(),
         ));
@@ -245,6 +256,39 @@ mod tests {
             two_retries().classify(&err, 0),
             RecoveryAction::Fail
         ));
+    }
+
+    #[test]
+    fn websocket_breaks_are_retried_unless_the_client_gave_up() {
+        // What the WebSocket Responses client returns when the connection
+        // breaks or goes silent.
+        let broken = || {
+            [
+                "WebSocket connection closed by server (code=1006, reason='')",
+                "WebSocket connection closed: WebSocket read error: IO error",
+                "LLM stream stalled: no data received over the WebSocket for 300s",
+            ]
+            .map(|message| anyhow::Error::from(llm::ApiError::NetworkError(message.to_string())))
+        };
+        // After streamed output the client leaves the retry to the loop,
+        // which discards what was shown.
+        for err in broken() {
+            assert!(
+                matches!(
+                    two_retries().classify(&err, 0),
+                    RecoveryAction::RetryStream { attempt: 1, .. }
+                ),
+                "{err}"
+            );
+        }
+        // Otherwise the client retried it itself and gave up.
+        for err in broken() {
+            let err = err.context(RetriesExhausted { retries: 2 });
+            assert!(
+                matches!(two_retries().classify(&err, 0), RecoveryAction::Fail),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

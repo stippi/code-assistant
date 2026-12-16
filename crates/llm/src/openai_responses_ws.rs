@@ -33,8 +33,20 @@
 //! the connection is marked busy before a request goes out and only a terminal event
 //! clears the mark (`ensure_connection` retires a marked socket); output events before
 //! this request's `response.created` fail the request as stale; and a rejected chain or
-//! a stale stream is retried on a fresh connection with the full input (at most three
-//! attempts in all).
+//! a stale stream is sent again on a fresh connection with the full input.
+//!
+//! ## Retries
+//!
+//! Failed requests follow the workspace's retry policy like the HTTP clients
+//! (`utils::handle_retryable_error`, set with `set_retry_policy`): rate limits wait as
+//! long as the error frame names, server errors and broken or silent connections back
+//! off, permanent errors (`context_length_exceeded`, …) fail at once, classified by
+//! the code like in the HTTP client. Each retry reconnects. A reason to start over
+//! that a fresh connection resolves (`Reconnect`: a rejected chain, a stale
+//! response, the connection limit) reconnects once at once without counting against
+//! the policy; a second one in the same request counts like a broken connection.
+//! Once a response has streamed output, a failure goes to the caller instead of
+//! streaming the answer again (see `with_retry_after_partial_output`).
 //!
 //! ## Usage
 //!
@@ -42,10 +54,13 @@
 //! [`OpenAIResponsesWsClient::with_customization`] (custom auth, e.g. Codex OAuth).
 //! It implements the same [`LLMProvider`] trait as all other providers.
 
-use crate::utils::connect_websocket;
+use crate::utils::{self, RESPONSE_START_TIMEOUT, STREAM_IDLE_TIMEOUT, connect_websocket};
 use crate::{
-    LLMProvider, StreamingCallback, StreamingChunk,
-    openai_responses::{ApiKeyAuth, AuthProvider, RequestCustomizer},
+    LLMProvider, RetryPolicy, StreamingCallback, StreamingChunk,
+    openai_responses::{
+        ApiKeyAuth, AuthProvider, RequestCustomizer, ResponsesRateLimitInfo, failed_response_error,
+        response_error,
+    },
     types::*,
 };
 use anyhow::{Context, Result, bail};
@@ -270,7 +285,6 @@ struct WsStreamEvent {
     #[serde(default)]
     error: Option<serde_json::Value>,
     #[serde(default)]
-    #[allow(dead_code)]
     headers: Option<serde_json::Value>,
 }
 
@@ -416,21 +430,6 @@ fn is_model_output(chunk: &StreamingChunk) -> bool {
     )
 }
 
-/// Whether a failed attempt gets another one: only connection errors, only
-/// within the budget, and — unless the client allows re-streaming — only if
-/// the attempt had not yet delivered any model output.
-fn should_retry(
-    is_connection_error: bool,
-    attempts: u32,
-    max_retries: u32,
-    streamed_output: bool,
-    retry_after_partial_output: bool,
-) -> bool {
-    is_connection_error
-        && attempts < max_retries
-        && (retry_after_partial_output || !streamed_output)
-}
-
 /// Frame forwarded from the background reader to the foreground consumer.
 /// Ping/Pong are handled internally by the reader task and never forwarded.
 enum ReaderFrame {
@@ -476,6 +475,14 @@ struct ResponseProgress {
     finished: bool,
 }
 
+/// How long the stream reader waits for the next event: up to the first
+/// event of a response, and between later ones.
+#[derive(Debug, Clone, Copy)]
+struct StreamBounds {
+    start: Duration,
+    idle: Duration,
+}
+
 /// Events that carry or close a response's output. One of these before this
 /// request's own `response.created` can only be the tail of a previous,
 /// abandoned response still arriving on the socket.
@@ -488,21 +495,174 @@ fn is_response_output_event(event_type: &str) -> bool {
         )
 }
 
-/// Request failures worth another attempt on a fresh connection: the socket
-/// itself went bad, or the server's view of the conversation diverged from
-/// ours — it no longer knows the response our incremental input chains to
-/// (`previous_response_not_found`), or it delivered another response's
-/// events on our turn. Dropping the connection resets the incremental
-/// chain, so the retry sends the full input.
-fn is_retryable_request_error(err_msg: &str) -> bool {
-    err_msg.contains("WebSocket connection")
-        || err_msg.contains("connection limit")
-        || err_msg.contains("idle timeout")
-        || err_msg.contains("closed by server")
-        || err_msg.contains("reader task ended")
-        || err_msg.contains("Failed to send WebSocket")
-        || err_msg.contains("previous_response_not_found")
-        || err_msg.contains("Stale WebSocket response")
+/// Why a request is sent again on a fresh connection although the provider
+/// did not fail: this socket, or the server's view of the conversation on it,
+/// is unusable, while a new connection is not. Dropping the connection resets
+/// the incremental chain, so the next attempt sends the full input.
+#[derive(Debug, thiserror::Error)]
+enum Reconnect {
+    /// The server no longer knows the response our incremental input chains
+    /// to (it keeps previous responses only per connection, `store: false`).
+    #[error("previous_response_not_found: {0}")]
+    PreviousResponseNotFound(String),
+    /// Events of another response arrived before this request's own
+    /// `response.created`: the tail of an abandoned response.
+    #[error(
+        "stale WebSocket response event '{0}' before response.created: the connection \
+         still carried a previous response"
+    )]
+    StaleResponse(String),
+    /// The server refuses to go on with this connection
+    /// (`websocket_connection_limit_reached`).
+    #[error("WebSocket connection limit reached: {0}")]
+    ConnectionLimit(String),
+}
+
+impl Reconnect {
+    /// The reconnect an error code calls for, if any.
+    fn for_code(code: &str, message: &str) -> Option<Self> {
+        match code {
+            "previous_response_not_found" => {
+                Some(Self::PreviousResponseNotFound(message.to_string()))
+            }
+            "websocket_connection_limit_reached" => {
+                Some(Self::ConnectionLimit(message.to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The error a top-level `{"type": "error", "status": …}` frame stands for.
+///
+/// The frame is the WebSocket form of a rejected HTTP request: its status
+/// decides like an HTTP status (429 rate limit, 401 authentication, 5xx
+/// server error), otherwise the code is classified like in the HTTP client.
+fn error_frame_error(event: &WsStreamEvent) -> anyhow::Error {
+    let field = |name: &str| {
+        event
+            .error
+            .as_ref()
+            .and_then(|e| e.get(name))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    };
+    let (error_type, code, message) = (field("type"), field("code"), field("message"));
+    if let Some(reconnect) =
+        Reconnect::for_code(code, message).or_else(|| Reconnect::for_code(error_type, message))
+    {
+        return reconnect.into();
+    }
+    let classified = response_error(error_type, code, message);
+    let error = match (event.status, classified) {
+        (Some(429), error) => ApiError::RateLimit(api_error_message(error)),
+        (Some(401), error) => ApiError::Authentication(api_error_message(error)),
+        (Some(500..=599), error @ (ApiError::Overloaded(_) | ApiError::ServiceError(_))) => error,
+        (Some(500..=599), error) => ApiError::ServiceError(api_error_message(error)),
+        (_, error) => error,
+    };
+    ApiErrorContext {
+        error,
+        rate_limits: Some(ResponsesRateLimitInfo {
+            retry_after: named_retry_delay(event.headers.as_ref(), message),
+        }),
+    }
+    .into()
+}
+
+/// The error a `response.failed` event stands for.
+fn failed_event_error(response: Option<&serde_json::Value>) -> anyhow::Error {
+    let field = |name: &str| {
+        response
+            .and_then(|r| r.get("error"))
+            .and_then(|e| e.get(name))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    };
+    match Reconnect::for_code(field("code"), field("message")) {
+        Some(reconnect) => reconnect.into(),
+        None => failed_response_error(response),
+    }
+}
+
+fn api_error_message(error: ApiError) -> String {
+    match error {
+        ApiError::RateLimit(m)
+        | ApiError::Authentication(m)
+        | ApiError::InvalidRequest(m)
+        | ApiError::ServiceError(m)
+        | ApiError::Overloaded(m)
+        | ApiError::NetworkError(m)
+        | ApiError::Unknown(m) => m,
+    }
+}
+
+/// The wait an error frame asks for: its `retry-after` header, else the
+/// "try again in 1.5s" (or "…in 250ms") of the message.
+fn named_retry_delay(headers: Option<&serde_json::Value>, message: &str) -> Option<Duration> {
+    let header = headers.and_then(|h| h.get("retry-after")).and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    });
+    if let Some(seconds) = header {
+        return Some(Duration::from_secs(seconds));
+    }
+    let lower = message.to_lowercase();
+    let rest = &lower[lower.find("try again in ")? + "try again in ".len()..];
+    let number: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let value: f64 = number.parse().ok()?;
+    let unit = rest[number.len()..].trim_start();
+    let seconds = if unit.starts_with("ms") {
+        value / 1000.0
+    } else if unit.starts_with('s') {
+        value
+    } else {
+        return None;
+    };
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+/// A failure of the connection itself; nothing was wrong with the request.
+fn connection_error(message: impl Into<String>) -> anyhow::Error {
+    ApiError::NetworkError(message.into()).into()
+}
+
+/// The error a failed connection attempt stands for. A handshake the server
+/// answered with an HTTP error status is classified like that status in the
+/// HTTP client; anything else is a connection failure.
+fn connect_error(error: anyhow::Error) -> anyhow::Error {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    let Some(WsError::Http(response)) = error.downcast_ref::<WsError>() else {
+        return connection_error(format!("WebSocket connection failed: {error:#}"));
+    };
+    let status = response.status();
+    let body = response
+        .body()
+        .as_deref()
+        .map(String::from_utf8_lossy)
+        .unwrap_or_default();
+    let text = format!("WebSocket handshake rejected ({status}): {body}");
+    let error = match status.as_u16() {
+        429 => ApiError::RateLimit(text),
+        401 => ApiError::Authentication(text),
+        500..=599 => ApiError::ServiceError(text),
+        400..=499 => ApiError::InvalidRequest(text),
+        _ => ApiError::Unknown(text),
+    };
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .map(Duration::from_secs);
+    ApiErrorContext {
+        error,
+        rate_limits: Some(ResponsesRateLimitInfo { retry_after }),
+    }
+    .into()
 }
 
 /// Spawn the background reader task.
@@ -581,18 +741,23 @@ pub struct OpenAIResponsesWsClient {
     last_response_id: Option<String>,
     /// The input items sent in the previous request (for delta computation).
     last_input_items: Vec<WsInputItem>,
-    /// Idle timeout for reading from the WebSocket (per-event).
+    /// How often and how patiently failed requests are sent again.
+    retry_policy: RetryPolicy,
+    /// How long a request may wait for the first event of its response.
+    start_timeout: Duration,
+    /// How long a response may stay silent between two events.
     idle_timeout: Duration,
     /// Whether explicit cache breakpoints may be sent at all. Some backends
     /// (e.g. the ChatGPT/Codex backend) reject `prompt_cache_breakpoint`
     /// even for models that support it on the OpenAI API.
     explicit_cache_enabled: bool,
     /// Whether a request whose response was already partially streamed to
-    /// the callback may be retried after a connection error. A retry
-    /// streams a fresh generation from the start, so a consumer that acts on
-    /// deltas as they arrive (spoken output, say) would deliver the
-    /// beginning twice. Defaults to `true`; such consumers turn it off and
-    /// get the connection error instead.
+    /// the callback may be sent again. A retry streams a fresh generation
+    /// from the start into the same callback, so a consumer that shows or
+    /// speaks deltas as they arrive would deliver the beginning twice.
+    /// Defaults to `false`: the error goes to the caller, as with the HTTP
+    /// client when a stream breaks after output (the agent loop discards the
+    /// partial output and sends the request again itself).
     retry_after_partial_output: bool,
 }
 
@@ -612,9 +777,11 @@ impl OpenAIResponsesWsClient {
             connection: None,
             last_response_id: None,
             last_input_items: Vec::new(),
-            idle_timeout: Duration::from_secs(600), // 10 min default
+            retry_policy: RetryPolicy::default(),
+            start_timeout: RESPONSE_START_TIMEOUT,
+            idle_timeout: STREAM_IDLE_TIMEOUT,
             explicit_cache_enabled: true,
-            retry_after_partial_output: true,
+            retry_after_partial_output: false,
         }
     }
 
@@ -634,9 +801,11 @@ impl OpenAIResponsesWsClient {
             connection: None,
             last_response_id: None,
             last_input_items: Vec::new(),
-            idle_timeout: Duration::from_secs(600),
+            retry_policy: RetryPolicy::default(),
+            start_timeout: RESPONSE_START_TIMEOUT,
+            idle_timeout: STREAM_IDLE_TIMEOUT,
             explicit_cache_enabled: true,
-            retry_after_partial_output: true,
+            retry_after_partial_output: false,
         }
     }
 
@@ -656,8 +825,10 @@ impl OpenAIResponsesWsClient {
 
     /// Allow or forbid retrying a request after part of its response was
     /// already streamed to the callback (see `retry_after_partial_output`).
-    /// With `false`, a connection error mid-response surfaces as an error;
-    /// requests that had not produced any output are still retried.
+    /// With `false` (the default), a failure mid-response surfaces as an
+    /// error; requests that had not produced any output are still retried.
+    /// With `true`, such a failure is retried like any other, under the
+    /// retry policy; for consumers that only use the final response.
     pub fn with_retry_after_partial_output(mut self, enabled: bool) -> Self {
         self.retry_after_partial_output = enabled;
         self
@@ -735,7 +906,7 @@ impl OpenAIResponsesWsClient {
 
         let (ws_stream, response) = connect_websocket(request).await.map_err(|e| {
             warn!("WebSocket connection to {} failed: {:#}", url_str, e);
-            anyhow::anyhow!("WebSocket connection failed: {}", e)
+            connect_error(e)
         })?;
 
         // Log handshake response details for debugging
@@ -980,29 +1151,33 @@ impl OpenAIResponsesWsClient {
             // If this future is dropped before that, the mark stays and
             // `ensure_connection` retires the socket instead of reusing it.
             conn.unfinished_response = true;
-            let mut sink_guard = conn.sink.lock().await;
-            sink_guard
-                .send(WsMessage::Text(request_text.into()))
+            let sent = conn
+                .sink
+                .lock()
                 .await
-                .context("Failed to send WebSocket message")?;
+                .send(WsMessage::Text(request_text.into()))
+                .await;
+            if let Err(e) = sent {
+                self.drop_connection();
+                return Err(connection_error(format!(
+                    "WebSocket connection closed: failed to send the request: {e}"
+                )));
+            }
         }
 
         // Process response events
         let request_start = SystemTime::now();
         let mut progress = ResponseProgress::default();
         let result = {
-            let idle_timeout = self.idle_timeout;
+            let bounds = StreamBounds {
+                start: self.start_timeout,
+                idle: self.idle_timeout,
+            };
             let conn = self
                 .connection
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("No WebSocket connection"))?;
-            Self::process_ws_stream(
-                &mut conn.rx,
-                idle_timeout,
-                streaming_callback,
-                &mut progress,
-            )
-            .await
+            Self::process_ws_stream(&mut conn.rx, bounds, streaming_callback, &mut progress).await
         };
         if let Some(conn) = self.connection.as_mut() {
             conn.unfinished_response = !progress.finished;
@@ -1042,12 +1217,17 @@ impl OpenAIResponsesWsClient {
     /// Read events from the channel (fed by the background reader) until
     /// `response.completed` or error. Returns (LLMResponse, Option<response_id>).
     ///
+    /// Errors are typed for the retry decision: a provider error as
+    /// `ApiErrorContext`, a broken or silent connection as
+    /// `ApiError::NetworkError`, a reason to start over on a fresh connection
+    /// as [`Reconnect`].
+    ///
     /// `progress` records what was established about the response even when
     /// the result is an error: whether its terminal event was consumed
     /// decides if the connection may serve the next request.
     async fn process_ws_stream(
         rx: &mut mpsc::UnboundedReceiver<ReaderFrame>,
-        idle_timeout: Duration,
+        bounds: StreamBounds,
         streaming_callback: Option<CallbackRef<'_>>,
         progress: &mut ResponseProgress,
     ) -> Result<(LLMResponse, Option<String>)> {
@@ -1062,11 +1242,25 @@ impl OpenAIResponsesWsClient {
         // The model's refusal text, when it declined to answer.
         let mut refusal: Option<String> = None;
 
+        let mut received_any = false;
         loop {
-            let frame = tokio::time::timeout(idle_timeout, rx.recv())
+            let timeout = if received_any {
+                bounds.idle
+            } else {
+                bounds.start
+            };
+            let frame = tokio::time::timeout(timeout, rx.recv())
                 .await
-                .context("WebSocket idle timeout")?
-                .ok_or_else(|| anyhow::anyhow!("WebSocket reader task ended unexpectedly"))?;
+                .map_err(|_| {
+                    connection_error(format!(
+                        "LLM stream stalled: no data received over the WebSocket for {}s",
+                        timeout.as_secs()
+                    ))
+                })?
+                .ok_or_else(|| {
+                    connection_error("WebSocket connection closed: reader task ended")
+                })?;
+            received_any = true;
 
             match frame {
                 ReaderFrame::Text(text) => {
@@ -1075,36 +1269,10 @@ impl OpenAIResponsesWsClient {
                     let event: WsStreamEvent = serde_json::from_str(&text)
                         .with_context(|| format!("Failed to parse WS event: {}", text))?;
 
-                    // Handle wrapped WebSocket errors (top-level `"type": "error"`)
+                    // Wrapped WebSocket errors (top-level `"type": "error"`)
                     if event.event_type == "error" {
-                        let status = event.status.unwrap_or(500);
-                        let error_msg = event
-                            .error
-                            .as_ref()
-                            .and_then(|e| e.get("message"))
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("Unknown WebSocket error");
-                        let error_code = event
-                            .error
-                            .as_ref()
-                            .and_then(|e| e.get("code").or_else(|| e.get("type")))
-                            .and_then(|c| c.as_str())
-                            .unwrap_or("unknown");
-
-                        if status == 429 || error_code == "rate_limit_exceeded" {
-                            bail!("{}", ApiError::RateLimit(error_msg.to_string()));
-                        }
-                        if error_code == "websocket_connection_limit_reached" {
-                            // The caller drops the connection on error and
-                            // reconnects on the retry.
-                            bail!("WebSocket connection limit reached, will reconnect");
-                        }
-                        bail!(
-                            "WebSocket error ({}): {} - {}",
-                            status,
-                            error_code,
-                            error_msg
-                        );
+                        warn!("WebSocket error frame: {}", text);
+                        return Err(error_frame_error(&event));
                     }
 
                     // Output arriving before this request's own `response.created`
@@ -1113,11 +1281,7 @@ impl OpenAIResponsesWsClient {
                     // tail of another; fail instead, the caller retires the
                     // connection and retries on a fresh one.
                     if !progress.created && is_response_output_event(&event.event_type) {
-                        bail!(
-                            "Stale WebSocket response event '{}' before response.created \
-                             — the connection still carried a previous response",
-                            event.event_type
-                        );
+                        return Err(Reconnect::StaleResponse(event.event_type).into());
                     }
 
                     match event.event_type.as_str() {
@@ -1328,35 +1492,8 @@ impl OpenAIResponsesWsClient {
                         }
                         "response.failed" => {
                             progress.finished = true;
-                            let error_msg = event
-                                .response
-                                .as_ref()
-                                .and_then(|r| r.get("error"))
-                                .and_then(|e| e.get("message"))
-                                .and_then(|m| m.as_str())
-                                .unwrap_or("Unknown error");
-                            let error_code = event
-                                .response
-                                .as_ref()
-                                .and_then(|r| r.get("error"))
-                                .and_then(|e| e.get("code"))
-                                .and_then(|c| c.as_str())
-                                .unwrap_or("unknown");
-
-                            match error_code {
-                                "rate_limit_exceeded" => {
-                                    bail!("{}", ApiError::RateLimit(error_msg.to_string()));
-                                }
-                                "context_length_exceeded" => {
-                                    bail!("Context length exceeded: {}", error_msg);
-                                }
-                                "insufficient_quota" => {
-                                    bail!("Insufficient quota: {}", error_msg);
-                                }
-                                _ => {
-                                    bail!("Response failed ({}): {}", error_code, error_msg);
-                                }
-                            }
+                            warn!("Response failed: {}", text);
+                            return Err(failed_event_error(event.response.as_ref()));
                         }
                         "response.incomplete" => {
                             progress.finished = true;
@@ -1390,15 +1527,15 @@ impl OpenAIResponsesWsClient {
                         "WebSocket closed by server: code={}, reason='{}'",
                         code, reason
                     );
-                    bail!(
-                        "WebSocket connection closed by server (code={}, reason='{}')",
-                        code,
-                        reason
-                    );
+                    return Err(connection_error(format!(
+                        "WebSocket connection closed by server (code={code}, reason='{reason}')"
+                    )));
                 }
 
                 ReaderFrame::Error(msg) => {
-                    bail!("WebSocket connection error: {}", msg);
+                    return Err(connection_error(format!(
+                        "WebSocket connection closed: {msg}"
+                    )));
                 }
             }
         }
@@ -1676,13 +1813,15 @@ impl LLMProvider for OpenAIResponsesWsClient {
         request: LLMRequest,
         streaming_callback: Option<&StreamingCallback>,
     ) -> Result<LLMResponse> {
-        // Retry loop (at most 3 attempts) for transient WebSocket issues
-        let max_retries = 3u32;
+        let policy = self.retry_policy;
+        // Retries made under the policy.
         let mut attempts = 0u32;
+        // Whether the one reconnect outside the policy was used.
+        let mut reconnected = false;
 
         // Whether the current attempt already forwarded model output to the
         // callback; decides with `retry_after_partial_output` whether a
-        // connection error may be retried.
+        // failure may be retried.
         let streamed_output = Arc::new(AtomicBool::new(false));
         let tracking_callback = streaming_callback.map(|cb| {
             let streamed_output = Arc::clone(&streamed_output);
@@ -1698,32 +1837,45 @@ impl LLMProvider for OpenAIResponsesWsClient {
 
         loop {
             streamed_output.store(false, Ordering::Relaxed);
-            match self.send_ws_request(request.clone(), callback_ref).await {
+            // A request that failed on the socket or in the response has
+            // dropped its connection, so the next attempt connects anew and
+            // sends the full input.
+            let mut error = match self.send_ws_request(request.clone(), callback_ref).await {
                 Ok(response) => return Ok(response),
-                Err(e) => {
-                    attempts += 1;
-                    let err_msg = e.to_string();
+                Err(e) => e,
+            };
 
-                    if should_retry(
-                        !e.is::<ProviderRefusal>() && is_retryable_request_error(&err_msg),
-                        attempts,
-                        max_retries,
-                        streamed_output.load(Ordering::Relaxed),
-                        self.retry_after_partial_output,
-                    ) {
-                        warn!(
-                            "WebSocket error (attempt {}/{}), reconnecting: {}",
-                            attempts, max_retries, e
-                        );
-                        self.drop_connection();
-                        // Brief delay before retry
-                        tokio::time::sleep(Duration::from_millis(500 * attempts as u64)).await;
-                        continue;
-                    }
-                    return Err(e);
+            if let Some(reconnect) = error.downcast_ref::<Reconnect>() {
+                // A fresh connection resolves these, so the first one in a
+                // request reconnects at once and does not count against the
+                // policy. Should it come back on the fresh connection, it
+                // is treated like a broken connection.
+                if !reconnected && !streamed_output.load(Ordering::Relaxed) {
+                    reconnected = true;
+                    info!("Reconnecting the WebSocket: {reconnect}");
+                    continue;
                 }
+                error = connection_error(format!("WebSocket connection closed: {reconnect}"));
             }
+
+            if streamed_output.load(Ordering::Relaxed) && !self.retry_after_partial_output {
+                warn!("WebSocket request failed after streaming output: {error:#}");
+                return Err(error);
+            }
+
+            utils::handle_retryable_error::<ResponsesRateLimitInfo>(
+                error,
+                attempts,
+                &policy,
+                streaming_callback,
+            )
+            .await?;
+            attempts += 1;
         }
+    }
+
+    fn set_retry_policy(&mut self, policy: RetryPolicy) {
+        self.retry_policy = policy;
     }
 }
 
@@ -2336,26 +2488,6 @@ mod tests {
         assert!(client.compute_delta(&items).is_none());
     }
 
-    // -------------------------------------------------------------------------
-    // retry gating
-    // -------------------------------------------------------------------------
-
-    /// A connection error after output was streamed is retried only when the
-    /// client accepts re-streaming; an attempt without output is always
-    /// retried within the budget.
-    #[test]
-    fn test_retry_gating_respects_partial_output_setting() {
-        // Untouched attempt: retried either way.
-        assert!(should_retry(true, 1, 3, false, true));
-        assert!(should_retry(true, 1, 3, false, false));
-        // Output already delivered: only with re-streaming allowed.
-        assert!(should_retry(true, 1, 3, true, true));
-        assert!(!should_retry(true, 1, 3, true, false));
-        // Budget and error class still gate everything.
-        assert!(!should_retry(true, 3, 3, false, true));
-        assert!(!should_retry(false, 1, 3, false, true));
-    }
-
     #[test]
     fn test_model_output_chunks_are_the_ones_a_consumer_acts_on() {
         assert!(is_model_output(&StreamingChunk::Text("a".into())));
@@ -2398,7 +2530,10 @@ mod tests {
         let mut progress = ResponseProgress::default();
         let result = OpenAIResponsesWsClient::process_ws_stream(
             &mut rx,
-            Duration::from_secs(1),
+            StreamBounds {
+                start: Duration::from_secs(1),
+                idle: Duration::from_secs(1),
+            },
             callback,
             &mut progress,
         )
@@ -2481,14 +2616,16 @@ mod tests {
             None,
         )
         .await;
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("Stale WebSocket response"), "got: {err}");
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<Reconnect>(),
+                Some(Reconnect::StaleResponse(_))
+            ),
+            "a stale stream is retried on a fresh connection: {err:#}"
+        );
         assert!(!progress.created);
         assert!(!progress.finished);
-        assert!(
-            is_retryable_request_error(&err),
-            "a stale stream is retried on a fresh connection"
-        );
     }
 
     #[test]
@@ -2503,17 +2640,458 @@ mod tests {
     }
 
     #[test]
-    fn test_rejected_incremental_chain_is_retried() {
+    fn test_rejected_incremental_chain_calls_for_a_reconnect() {
         // The wrapped 400 exactly as the server words it.
-        let err = "WebSocket error (400): previous_response_not_found - Previous response \
-                   with id 'resp_00ad' not found.";
-        assert!(is_retryable_request_error(err));
+        let frame: WsStreamEvent = serde_json::from_value(error_frame(
+            400,
+            "previous_response_not_found",
+            "Previous response with id 'resp_00ad' not found.",
+        ))
+        .unwrap();
+        assert!(matches!(
+            error_frame_error(&frame).downcast_ref::<Reconnect>(),
+            Some(Reconnect::PreviousResponseNotFound(_))
+        ));
         // Other client errors stay final.
-        assert!(!is_retryable_request_error(
-            "WebSocket error (400): invalid_request - bad tool schema"
-        ));
-        assert!(!is_retryable_request_error(
-            "Context length exceeded: too long"
-        ));
+        let frame: WsStreamEvent =
+            serde_json::from_value(error_frame(400, "invalid_request", "bad tool schema")).unwrap();
+        let error = error_frame_error(&frame);
+        assert!(
+            matches!(api_error(&error), ApiError::InvalidRequest(_)),
+            "{error:#}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Retries, against a local WebSocket server
+    // -----------------------------------------------------------------------
+
+    /// A frame the test server closes the connection with instead of sending.
+    fn close_connection() -> serde_json::Value {
+        serde_json::json!({"__test": "close"})
+    }
+
+    fn error_frame(status: u16, code: &str, message: &str) -> serde_json::Value {
+        serde_json::json!({"type": "error", "status": status,
+            "error": {"type": "invalid_request_error", "code": code, "message": message}})
+    }
+
+    fn answer(id: &str, text: &str) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"type": "response.created", "response": {"id": id}}),
+            text_delta(text),
+            serde_json::json!({"type": "response.output_item.done",
+                "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]}}),
+            serde_json::json!({"type": "response.completed", "response": {"id": id, "output": []}}),
+        ]
+    }
+
+    struct TestServer {
+        url: String,
+        /// Every `response.create` the server received, in order.
+        requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        connections: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// A WebSocket server that answers the n-th request (over all
+    /// connections) with `replies[n]`; requests beyond the script get a short
+    /// answer.
+    async fn ws_server(replies: Vec<Vec<serde_json::Value>>) -> TestServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let replies = Arc::new(replies);
+        tokio::spawn({
+            let requests = requests.clone();
+            let connections = connections.clone();
+            async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    let requests = requests.clone();
+                    let replies = replies.clone();
+                    tokio::spawn(async move {
+                        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                        while let Some(Ok(message)) = ws.next().await {
+                            let WsMessage::Text(text) = message else {
+                                continue;
+                            };
+                            let index = {
+                                let mut requests = requests.lock().unwrap();
+                                requests.push(serde_json::from_str(&text).unwrap());
+                                requests.len() - 1
+                            };
+                            let frames = replies
+                                .get(index)
+                                .cloned()
+                                .unwrap_or_else(|| answer("resp_extra", "extra"));
+                            for frame in frames {
+                                if frame == close_connection() {
+                                    let _ = ws.close(None).await;
+                                    return;
+                                }
+                                if ws
+                                    .send(WsMessage::Text(frame.to_string().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        TestServer {
+            url,
+            requests,
+            connections,
+        }
+    }
+
+    /// Retries after a second (the shortest wait the policy allows).
+    fn quick_retries(max_retries: u32) -> crate::RetryPolicy {
+        crate::RetryPolicy {
+            max_retries,
+            max_delay_secs: 0,
+        }
+    }
+
+    fn client_for(server: &TestServer, max_retries: u32) -> OpenAIResponsesWsClient {
+        let mut client = OpenAIResponsesWsClient::new(
+            "sk-test".to_string(),
+            "gpt-5".to_string(),
+            server.url.clone(),
+        );
+        client.set_retry_policy(quick_retries(max_retries));
+        client
+    }
+
+    fn user_request(messages: Vec<Message>) -> LLMRequest {
+        LLMRequest {
+            messages,
+            ..LLMRequest::default()
+        }
+    }
+
+    /// A callback recording every chunk it sees.
+    fn recording_callback() -> (
+        StreamingCallback,
+        Arc<std::sync::Mutex<Vec<StreamingChunk>>>,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback: StreamingCallback = Box::new({
+            let seen = seen.clone();
+            move |chunk: &StreamingChunk| {
+                seen.lock().unwrap().push(chunk.clone());
+                Ok(())
+            }
+        });
+        (callback, seen)
+    }
+
+    fn answer_text(response: &LLMResponse) -> String {
+        response
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn api_error(error: &anyhow::Error) -> &ApiError {
+        error
+            .downcast_ref::<ApiErrorContext<crate::openai_responses::ResponsesRateLimitInfo>>()
+            .map(|ctx| &ctx.error)
+            .or_else(|| error.downcast_ref::<ApiError>())
+            .unwrap_or_else(|| panic!("expected a typed API error, got {error:#}"))
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_frame_is_retried_after_the_wait_it_names() {
+        let rate_limited = serde_json::json!({"type": "error", "status": 429,
+            "error": {"type": "rate_limit_exceeded",
+                "message": "Rate limit reached. Please try again in 1s."}});
+        let server = ws_server(vec![vec![rate_limited], answer("resp_1", "Hello")]).await;
+        let mut client = client_for(&server, 2);
+        let (callback, seen) = recording_callback();
+
+        let response = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), Some(&callback))
+            .await
+            .unwrap();
+
+        assert_eq!(answer_text(&response), "Hello");
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|chunk| matches!(
+                chunk,
+                StreamingChunk::RateLimit {
+                    seconds_remaining: 1
+                }
+            )),
+            "the wait is shown as a rate limit: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn test_rate_limit_frame_names_its_wait() {
+        let event =
+            |frame: serde_json::Value| -> WsStreamEvent { serde_json::from_value(frame).unwrap() };
+        let delay = |frame| {
+            let error = error_frame_error(&event(frame));
+            error
+                .downcast_ref::<ApiErrorContext<crate::openai_responses::ResponsesRateLimitInfo>>()
+                .and_then(|ctx| ctx.rate_limits.as_ref())
+                .map(|limits| limits.get_retry_delay())
+        };
+        assert_eq!(
+            delay(serde_json::json!({"type": "error", "status": 429,
+                "error": {"type": "rate_limit_exceeded", "message": "Slow down."},
+                "headers": {"retry-after": "7"}})),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            delay(serde_json::json!({"type": "error", "status": 429,
+                "error": {"code": "rate_limit_exceeded",
+                    "message": "Rate limit reached. Please try again in 1.5s. Visit …"}})),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            delay(serde_json::json!({"type": "error", "status": 429,
+                "error": {"code": "rate_limit_exceeded", "message": "try again in 250ms"}})),
+            Some(Duration::from_millis(250))
+        );
+        // Nothing named: the default wait for rate limits.
+        assert_eq!(
+            delay(serde_json::json!({"type": "error", "status": 429,
+                "error": {"message": "Too many requests"}})),
+            Some(Duration::from_secs(60))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_server_error_frame_is_retried() {
+        let server = ws_server(vec![
+            vec![error_frame(500, "server_error", "The server had an error")],
+            answer("resp_1", "Hello"),
+        ])
+        .await;
+        let mut client = client_for(&server, 2);
+        let (callback, seen) = recording_callback();
+
+        let response = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), Some(&callback))
+            .await
+            .unwrap();
+
+        assert_eq!(answer_text(&response), "Hello");
+        assert!(
+            seen.lock().unwrap().iter().any(|chunk| matches!(
+                chunk,
+                StreamingChunk::Retrying {
+                    attempt: 1,
+                    max_attempts: 2,
+                    ..
+                }
+            )),
+            "the retry is announced"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_context_length_exceeded_is_not_retried() {
+        let server = ws_server(vec![vec![error_frame(
+            400,
+            "context_length_exceeded",
+            "Your input exceeds the context window of this model.",
+        )]])
+        .await;
+        let mut client = client_for(&server, 2);
+
+        let error = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(server.requests.lock().unwrap().len(), 1, "sent once");
+        assert!(
+            matches!(api_error(&error), ApiError::InvalidRequest(_)),
+            "{error:#}"
+        );
+        assert!(!error.is::<crate::retry::RetriesExhausted>());
+        // The agent loop compacts when the message names the code.
+        assert!(
+            error.to_string().contains("context_length_exceeded"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_context_length_exceeded_in_a_failed_response_is_not_retried() {
+        let failed = serde_json::json!({"type": "response.failed",
+            "response": {"id": "resp_1", "error": {"code": "context_length_exceeded",
+                "message": "Your input exceeds the context window of this model."}}});
+        let server = ws_server(vec![vec![created(), failed]]).await;
+        let mut client = client_for(&server, 2);
+
+        let error = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(server.requests.lock().unwrap().len(), 1, "sent once");
+        assert!(
+            matches!(api_error(&error), ApiError::InvalidRequest(_)),
+            "{error:#}"
+        );
+        assert!(
+            error.to_string().contains("context_length_exceeded"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_the_last_failure_is_marked_exhausted() {
+        let server = ws_server(vec![
+            vec![close_connection()],
+            vec![close_connection()],
+            vec![close_connection()],
+        ])
+        .await;
+        let mut client = client_for(&server, 2);
+
+        let error = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(server.requests.lock().unwrap().len(), 3, "1 + max_retries");
+        assert!(error.is::<crate::retry::RetriesExhausted>(), "{error:#}");
+        assert!(
+            matches!(api_error(&error), ApiError::NetworkError(_)),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rejected_incremental_chain_reconnects_with_the_full_input() {
+        let server = ws_server(vec![
+            answer("resp_1", "Hello"),
+            vec![error_frame(
+                400,
+                "previous_response_not_found",
+                "Previous response with id 'resp_1' not found.",
+            )],
+            answer("resp_2", "Again"),
+        ])
+        .await;
+        let mut client = client_for(&server, 0);
+        let (callback, seen) = recording_callback();
+
+        let first = vec![Message::new_user("Hi")];
+        let response = client
+            .send_message(user_request(first.clone()), Some(&callback))
+            .await
+            .unwrap();
+        let mut second = first;
+        second.push(Message::new_assistant_content(response.content));
+        second.push(Message::new_user("Once more"));
+        let response = client
+            .send_message(user_request(second), Some(&callback))
+            .await
+            .unwrap();
+
+        assert_eq!(answer_text(&response), "Again");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1]["previous_response_id"], "resp_1");
+        assert!(requests[2].get("previous_response_id").is_none());
+        assert_eq!(
+            requests[2]["input"].as_array().unwrap().len(),
+            3,
+            "full input"
+        );
+        assert_eq!(
+            server.connections.load(Ordering::SeqCst),
+            2,
+            "on a fresh connection"
+        );
+        // Not a provider failure: no retry notice, and the policy's zero
+        // retries did not stop it.
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|chunk| matches!(chunk, StreamingChunk::Retrying { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconnects_outside_the_policy_happen_once_per_request() {
+        let stale = vec![text_delta("…der alten Antwort.")];
+        let server = ws_server(vec![stale.clone(), stale.clone(), stale]).await;
+        let mut client = client_for(&server, 0);
+
+        let error = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            2,
+            "one free reconnect, then the policy (no retries) decides"
+        );
+        assert!(error.is::<crate::retry::RetriesExhausted>(), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn test_a_break_after_output_is_left_to_the_caller() {
+        let mut broken = answer("resp_1", "Hel");
+        broken.truncate(2); // created, first delta
+        broken.push(close_connection());
+        let server = ws_server(vec![broken, answer("resp_2", "Hello")]).await;
+        let mut client = client_for(&server, 2);
+        let (callback, _) = recording_callback();
+
+        let error = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), Some(&callback))
+            .await
+            .unwrap_err();
+
+        // Not streamed a second time into the same callback; the agent loop
+        // discards the partial output and sends the request again itself.
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert!(!error.is::<crate::retry::RetriesExhausted>(), "{error:#}");
+        assert!(
+            error.to_string().contains("connection closed"),
+            "recognised by the agent loop as a broken stream: {error}"
+        );
+
+        // A client that may stream again retries it under the policy.
+        let server = ws_server(vec![
+            {
+                let mut broken = answer("resp_1", "Hel");
+                broken.truncate(2);
+                broken.push(close_connection());
+                broken
+            },
+            answer("resp_2", "Hello"),
+        ])
+        .await;
+        let mut client = client_for(&server, 2).with_retry_after_partial_output(true);
+        let response = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), Some(&callback))
+            .await
+            .unwrap();
+        assert_eq!(answer_text(&response), "Hello");
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
     }
 }
