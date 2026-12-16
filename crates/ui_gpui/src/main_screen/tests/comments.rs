@@ -21,6 +21,7 @@ fn comment(file: &str, lines: (usize, usize), text: &str) -> LineComment {
         on_message: false,
         on_file: false,
         excerpt: "let x = y.unwrap();".into(),
+        quote: String::new(),
         text: text.into(),
     }
 }

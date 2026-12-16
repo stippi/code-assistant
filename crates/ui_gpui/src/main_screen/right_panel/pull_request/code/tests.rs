@@ -251,8 +251,14 @@ fn a_selection_becomes_a_pending_review_comment(cx: &mut TestAppContext) {
     arrive(&tab, cx, None, &["src/a.rs"], None);
     // Rows 1 and 2: `-old` (old line 11) and `+new` (new line 11).
     tab.update(cx, |tab, cx| {
-        tab.list.selection.begin("src/a.rs".into(), 1, false);
-        tab.list.selection.extend(&"src/a.rs".into(), 2);
+        tab.list.selection.begin(
+            "src/a.rs".into(),
+            crate::diff::rows::TextPos::line(1),
+            false,
+        );
+        tab.list
+            .selection
+            .extend(&"src/a.rs".into(), crate::diff::rows::TextPos::line(2));
         tab.list.selection.end();
         cx.notify();
     });
@@ -306,7 +312,9 @@ fn row_bounds(
     line: usize,
 ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
     tab.update(cx, |tab, cx| {
-        tab.list.selection.begin(path.into(), line, false);
+        tab.list
+            .selection
+            .begin(path.into(), crate::diff::rows::TextPos::line(line), false);
         tab.list.selection.end();
         tab.list.pill_dismissed = None;
         cx.notify();
@@ -396,7 +404,11 @@ fn a_commit_scope_starts_over_without_comments(cx: &mut TestAppContext) {
     arrive(&tab, cx, None, &["src/lib.rs"], None);
     tab.update_in(cx, |tab, window, cx| {
         assert_eq!(tab.off_diff, [0], "a commit's lines are not the change's");
-        tab.list.selection.begin("src/lib.rs".into(), 1, false);
+        tab.list.selection.begin(
+            "src/lib.rs".into(),
+            crate::diff::rows::TextPos::line(1),
+            false,
+        );
         tab.list.selection.end();
         start_comment(tab, window, cx);
         assert!(tab.list.draft.is_none());
