@@ -68,6 +68,26 @@ pub struct McpServerConnection {
     reconnect: Option<Reconnect>,
     /// Held while recovering, so concurrent failing calls reconnect once.
     recovering: tokio::sync::Mutex<()>,
+    /// Whether a recovery waits for the [`Reauthorizer`] (the user's login,
+    /// minutes): [`Renewal::Never`] does not wait for that.
+    logging_in: tokio::sync::watch::Sender<bool>,
+}
+
+/// Marks a login in progress until dropped, also when the recovering call
+/// is cancelled during the login.
+struct LoggingIn<'a>(&'a tokio::sync::watch::Sender<bool>);
+
+impl<'a> LoggingIn<'a> {
+    fn start(flag: &'a tokio::sync::watch::Sender<bool>) -> Self {
+        flag.send_replace(true);
+        Self(flag)
+    }
+}
+
+impl Drop for LoggingIn<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 /// What reopening an HTTP session needs.
@@ -180,6 +200,7 @@ impl McpServerConnection {
             service: RwLock::new(Arc::new(service)),
             reconnect: None,
             recovering: tokio::sync::Mutex::new(()),
+            logging_in: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -500,7 +521,25 @@ impl McpServerConnection {
             .reconnect
             .as_ref()
             .context("this MCP server cannot reconnect")?;
-        let _recovering = self.recovering.lock().await;
+        let _recovering = match renewal {
+            Renewal::Allowed => self.recovering.lock().await,
+            // Wait for a reconnect (bounded by the connect timeout), not for
+            // a login the user may take minutes to complete.
+            Renewal::Never => {
+                let mut logging_in = self.logging_in.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = logging_in.wait_for(|running| *running) => {
+                        return Err(anyhow::Error::new(AuthorizationRequired {
+                            server: self.name.clone(),
+                            challenge: String::new(),
+                        })
+                        .context("a login for this server is in progress"));
+                    }
+                    guard = self.recovering.lock() => guard,
+                }
+            }
+        };
         if !Arc::ptr_eq(&self.current(), failed) {
             // Another call recovered while this one waited.
             return Ok(Recovery::Reconnected);
@@ -530,7 +569,10 @@ impl McpServerConnection {
                     server = self.name,
                     "MCP server login expired; re-authorizing"
                 );
-                reauthorizer.reauthorize(&self.name).await?;
+                {
+                    let _logging_in = LoggingIn::start(&self.logging_in);
+                    reauthorizer.reauthorize(&self.name).await?;
+                }
                 self.replace(open().await?);
                 Recovery::Reauthorized
             }

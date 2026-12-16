@@ -1052,3 +1052,111 @@ async fn registration_never_renews_an_expired_login() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(reauthorizer.calls.load(Ordering::SeqCst), 0);
 }
+
+/// A login the user is still completing, ended through `finish`.
+struct PendingLogin {
+    expired: Arc<std::sync::atomic::AtomicBool>,
+    calls: std::sync::atomic::AtomicUsize,
+    finish: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::auth::Reauthorizer for PendingLogin {
+    async fn reauthorize(&self, _server: &str) -> anyhow::Result<()> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.finish.notified().await;
+        self.expired
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Listing tools (a registry build) does not wait for a login a tool call
+/// is still running on the same connection: it fails at once with
+/// `AuthorizationRequired`, and the call completes once the login does.
+#[tokio::test]
+async fn listing_tools_does_not_wait_for_a_running_login() {
+    use std::sync::atomic::Ordering;
+    let (url, expired, _server) = spawn_expiring_http_server(|| TestServer).await;
+    let config = server_config(json!({ "url": url }));
+    let login = Arc::new(PendingLogin {
+        expired: expired.clone(),
+        calls: Default::default(),
+        finish: tokio::sync::Notify::new(),
+    });
+    let connection = Arc::new(
+        McpServerConnection::connect("expiring", &config, None)
+            .await
+            .unwrap()
+            .with_reauthorizer(login.clone()),
+    );
+    expired.store(true, Ordering::SeqCst);
+
+    let call = tokio::spawn({
+        let connection = connection.clone();
+        async move { echo(&connection, "waited").await }
+    });
+    while login.calls.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    let listing = tokio::time::timeout(std::time::Duration::from_secs(5), connection.list_tools())
+        .await
+        .expect("the listing waited for the login");
+    let error = listing.expect_err("the login is not done");
+    assert!(
+        error
+            .downcast_ref::<crate::auth::AuthorizationRequired>()
+            .is_some(),
+        "{error:#}"
+    );
+    assert_eq!(login.calls.load(Ordering::SeqCst), 1);
+
+    login.finish.notify_one();
+    let result = call
+        .await
+        .unwrap()
+        .expect("the call completes after the login");
+    assert!(result.contains("waited"), "{result}");
+}
+
+/// Two calls hitting an expired login share one login.
+#[tokio::test]
+async fn concurrent_calls_share_one_login() {
+    use std::sync::atomic::Ordering;
+    let (url, expired, _server) = spawn_expiring_http_server(|| TestServer).await;
+    let config = server_config(json!({ "url": url }));
+    let login = Arc::new(PendingLogin {
+        expired: expired.clone(),
+        calls: Default::default(),
+        finish: tokio::sync::Notify::new(),
+    });
+    let connection = Arc::new(
+        McpServerConnection::connect("expiring", &config, None)
+            .await
+            .unwrap()
+            .with_reauthorizer(login.clone()),
+    );
+    expired.store(true, Ordering::SeqCst);
+    let calls: Vec<_> = (0..2)
+        .map(|i| {
+            let connection = connection.clone();
+            tokio::spawn(async move { echo(&connection, &format!("call {i}")).await })
+        })
+        .collect();
+    while login.calls.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    login.finish.notify_one();
+    // A tool call that saw only the closed transport may have run, so it is
+    // not sent again; the other one is.
+    let mut completed = 0;
+    for call in calls {
+        if call.await.unwrap().is_ok() {
+            completed += 1;
+        }
+    }
+    assert!(completed >= 1);
+    assert_eq!(login.calls.load(Ordering::SeqCst), 1);
+}
