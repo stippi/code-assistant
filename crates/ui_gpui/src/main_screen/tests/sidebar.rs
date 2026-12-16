@@ -92,3 +92,57 @@ fn active_sessions_keep_the_order_the_user_drags_them_into(cx: &mut TestAppConte
     ]));
     assert_eq!(inbox(&test), ["newest", "old", "new", "mid"]);
 }
+
+fn inbox(test: &MainScreenTest) -> Vec<String> {
+    test.main_screen.read_with(&test.cx, |screen, cx| {
+        screen.project_sidebar.read(cx).inbox_ids(cx)
+    })
+}
+
+#[gpui_kit::test]
+fn the_stored_order_survives_a_session_shown_before_the_first_listing(cx: &mut TestAppContext) {
+    let mut test = MainScreenTest::new(cx);
+    // What ui-settings.json holds from the last run: arranged by the user.
+    test.main_screen.update(&mut test.cx, |screen, cx| {
+        screen.project_sidebar.update(cx, |sidebar, _| {
+            sidebar.set_stored_inbox_order(["old", "new", "mid"].map(String::from).to_vec())
+        })
+    });
+
+    // At startup the latest session is loaded before the listing arrives.
+    test.push(UiEvent::UpdateSessionMetadata {
+        metadata: session("mid", 20),
+    });
+    assert_eq!(inbox(&test), ["mid"], "the loaded session shows at once");
+
+    test.push(UiEvent::UpdateChatList {
+        sessions: vec![session("old", 30), session("mid", 20), session("new", 10)],
+    });
+    assert_eq!(
+        inbox(&test),
+        ["old", "new", "mid"],
+        "as the user arranged it"
+    );
+}
+
+#[gpui_kit::test]
+fn a_session_gone_from_a_listing_leaves_the_order(cx: &mut TestAppContext) {
+    let mut test = MainScreenTest::new(cx);
+    let list = |sessions| UiEvent::UpdateChatList { sessions };
+    test.push(list(vec![
+        session("a", 30),
+        session("b", 20),
+        session("c", 10),
+    ]));
+    assert_eq!(inbox(&test), ["c", "b", "a"]);
+
+    // "b" was deleted; when a session with its id shows up again, it is new.
+    test.push(list(vec![session("a", 30), session("c", 10)]));
+    assert_eq!(inbox(&test), ["c", "a"]);
+    test.push(list(vec![
+        session("a", 30),
+        session("b", 20),
+        session("c", 10),
+    ]));
+    assert_eq!(inbox(&test), ["b", "c", "a"], "back on top");
+}

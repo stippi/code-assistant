@@ -4,19 +4,25 @@
 //! the UI settings. A session that enters the inbox (a new one, or one the
 //! user pulled back from the settled ones) goes to the top, newest first,
 //! as before. A session that leaves the inbox leaves the stored order, so
-//! it surfaces at the top again should it come back.
+//! it surfaces at the top again should it come back. Until the first
+//! complete listing, the inbox may hold only the sessions loaded so far;
+//! then nothing leaves.
 
 use std::collections::HashSet;
 use std::time::SystemTime;
 
 /// Bring `order` in line with the inbox's sessions (`inbox`: each id with
-/// when it entered): drop the ids no longer there, and put the new ones at
-/// the top, newest first. Returns whether `order` changed.
-pub fn sync(order: &mut Vec<String>, inbox: &[(String, SystemTime)]) -> bool {
-    let present: HashSet<&str> = inbox.iter().map(|(id, _)| id.as_str()).collect();
-    let before = order.len();
-    order.retain(|id| present.contains(id.as_str()));
-    let mut changed = order.len() != before;
+/// when it entered): drop the ids no longer there (only when `complete`,
+/// the inbox known in full), and put the new ones at the top, newest first.
+/// Returns whether `order` changed.
+pub fn sync(order: &mut Vec<String>, inbox: &[(String, SystemTime)], complete: bool) -> bool {
+    let mut changed = false;
+    if complete {
+        let present: HashSet<&str> = inbox.iter().map(|(id, _)| id.as_str()).collect();
+        let before = order.len();
+        order.retain(|id| present.contains(id.as_str()));
+        changed = order.len() != before;
+    }
 
     let known: HashSet<String> = order.iter().cloned().collect();
     let mut new: Vec<&(String, SystemTime)> =
@@ -61,31 +67,49 @@ mod tests {
         let mut order = Vec::new();
         assert!(sync(
             &mut order,
-            &inbox(&[("old", 1), ("new", 3), ("mid", 2)])
+            &inbox(&[("old", 1), ("new", 3), ("mid", 2)]),
+            true
         ));
         assert_eq!(ids(&order), ["new", "mid", "old"]);
         assert!(!sync(
             &mut order,
-            &inbox(&[("old", 1), ("new", 3), ("mid", 2)])
+            &inbox(&[("old", 1), ("new", 3), ("mid", 2)]),
+            true
         ));
     }
 
     #[test]
     fn moved_sessions_keep_their_place_and_new_ones_come_on_top() {
         let mut order = Vec::new();
-        sync(&mut order, &inbox(&[("a", 3), ("b", 2), ("c", 1)]));
+        sync(&mut order, &inbox(&[("a", 3), ("b", 2), ("c", 1)]), true);
         assert!(move_session(&mut order, "c", "a"));
         assert_eq!(ids(&order), ["c", "a", "b"]);
 
         // "b" was settled, "d" is new.
-        assert!(sync(&mut order, &inbox(&[("a", 3), ("c", 1), ("d", 4)])));
+        assert!(sync(
+            &mut order,
+            &inbox(&[("a", 3), ("c", 1), ("d", 4)]),
+            true
+        ));
         assert_eq!(ids(&order), ["d", "c", "a"]);
 
         // "b" comes back: on top again.
         sync(
             &mut order,
             &inbox(&[("a", 3), ("b", 5), ("c", 1), ("d", 4)]),
+            true,
         );
         assert_eq!(ids(&order), ["b", "d", "c", "a"]);
+    }
+
+    #[test]
+    fn before_a_complete_listing_no_session_leaves() {
+        let mut order = vec!["old".to_string(), "new".to_string(), "mid".to_string()];
+        // Only the session loaded at startup is known yet.
+        assert!(!sync(&mut order, &inbox(&[("mid", 2)]), false));
+        assert_eq!(ids(&order), ["old", "new", "mid"]);
+        // One not in the order yet still comes on top.
+        assert!(sync(&mut order, &inbox(&[("mid", 2), ("fresh", 9)]), false));
+        assert_eq!(ids(&order), ["fresh", "old", "new", "mid"]);
     }
 }

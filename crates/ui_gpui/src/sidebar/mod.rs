@@ -69,6 +69,10 @@ pub struct SessionSidebar {
     sessions: Vec<ChatMetadata>,
     /// Whether a session list arrived yet; until then no project is new.
     sessions_loaded: bool,
+    /// Whether `sessions` came from a complete listing. Before the first
+    /// one it may hold only the sessions loaded so far, so a session it
+    /// lacks may still exist and keeps its place in the inbox order.
+    sessions_listed: bool,
     lifecycles: HashMap<String, SessionLifecycle>,
     /// Row entities by session id, shared by both views.
     items: HashMap<String, Entity<SessionListItem>>,
@@ -115,6 +119,7 @@ impl SessionSidebar {
         Self {
             sessions: Vec::new(),
             sessions_loaded: false,
+            sessions_listed: false,
             lifecycles: HashMap::new(),
             items: HashMap::new(),
             inbox: Vec::new(),
@@ -139,18 +144,26 @@ impl SessionSidebar {
         }
     }
 
-    /// Replace the session list and every lifecycle record.
+    /// Replace the session list and every lifecycle record. `listed`: the
+    /// sessions come from (or include) a complete listing, not only the
+    /// ones loaded before the first listing arrived.
     pub fn update_sessions(
         &mut self,
         sessions: Vec<ChatMetadata>,
         lifecycles: HashMap<String, SessionLifecycle>,
+        listed: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.sessions_loaded && self.sessions == sessions && self.lifecycles == lifecycles {
+        if self.sessions_loaded
+            && self.sessions == sessions
+            && self.lifecycles == lifecycles
+            && (self.sessions_listed || !listed)
+        {
             return;
         }
         self.sessions = sessions;
         self.sessions_loaded = true;
+        self.sessions_listed |= listed;
         self.lifecycles = lifecycles;
         self.sync_items(cx);
         self.relayout(cx);
@@ -243,7 +256,11 @@ impl SessionSidebar {
             })
             .collect();
         // Before the first listing nothing is known; the stored order waits.
-        if self.sessions_loaded && session_order::sync(&mut self.inbox_order, &inbox) {
+        // Until a complete listing arrived, a session missing from the list
+        // may only not be loaded yet: it keeps its place.
+        if self.sessions_loaded
+            && session_order::sync(&mut self.inbox_order, &inbox, self.sessions_listed)
+        {
             let order = self.inbox_order.clone();
             crate::update_ui_settings(cx, |settings| settings.sidebar.inbox_order = order);
         }
@@ -642,6 +659,12 @@ impl SessionSidebar {
             .iter()
             .map(|item| item.read(cx).session_id().to_string())
             .collect()
+    }
+
+    /// Replace the stored inbox order, as the UI settings would bring it.
+    #[cfg(test)]
+    pub(crate) fn set_stored_inbox_order(&mut self, order: Vec<String>) {
+        self.inbox_order = order;
     }
 
     /// One inbox row, which the user drags to move it. Dragging another

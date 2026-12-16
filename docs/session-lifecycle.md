@@ -149,7 +149,9 @@ After that only the user moves a session, by dragging its row onto
 another; a line above or below the target shows where it lands. The order
 persists in `ui-settings.json` (`sidebar.inbox_order`,
 `sidebar/session_order.rs`); a session that leaves the inbox leaves the
-stored order. Activity changes emphasis, not position. When nothing is
+stored order. Until the first complete session listing has arrived (the
+session loaded at startup can come first), no session leaves it. Activity
+changes emphasis, not position. When nothing is
 left, a link leads to the projects view.
 
 **Projects.** A folder per project, holding all its sessions, settled ones
