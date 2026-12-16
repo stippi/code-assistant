@@ -1397,9 +1397,16 @@ mod tests {
     async fn stop_blocking_sleep(
         fixture: &mut ToolTestFixture,
     ) -> Result<(ExecuteCommandOutput, std::time::Duration)> {
+        stop_blocking_sleep_on(fixture, &command_executor::PtyCommandExecutor).await
+    }
+
+    async fn stop_blocking_sleep_on(
+        fixture: &mut ToolTestFixture,
+        executor: &dyn command_executor::CommandExecutor,
+    ) -> Result<(ExecuteCommandOutput, std::time::Duration)> {
         let cancellation = tools_core::RunCancellation::default();
         let mut context = fixture.context();
-        context.command_executor = &command_executor::PtyCommandExecutor;
+        context.command_executor = executor;
         context.cancellation = Some(cancellation.clone());
         let mut input = blocking_input("echo started; sleep 30");
         let stopper = tokio::spawn(async move {
@@ -1444,6 +1451,24 @@ mod tests {
         let mut fixture = session_mode_fixture(dir.path());
 
         let (result, elapsed) = stop_blocking_sleep(&mut fixture).await?;
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "{elapsed:?}"
+        );
+        assert!(result.stopped);
+        assert!(result.output.contains("started"), "{}", result.output);
+        Ok(())
+    }
+
+    /// Sub-agents run commands through the plain executor, without a card.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_ends_a_blocking_command_on_the_plain_executor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut fixture = session_mode_fixture(dir.path());
+
+        let (result, elapsed) =
+            stop_blocking_sleep_on(&mut fixture, &command_executor::DefaultCommandExecutor).await?;
 
         assert!(
             elapsed < std::time::Duration::from_millis(1500),
