@@ -20,6 +20,7 @@
 
 mod buffer;
 mod cursor_query;
+pub mod decode;
 mod manager;
 mod session;
 

@@ -185,6 +185,9 @@ pub struct PtySession {
     _master: Option<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
     /// See [`PtySpawnConfig::keep_alive`]. The Mutex exists for `Sync`.
     _keep_alive: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    /// The incomplete end of the last window (a character, CRLF or escape
+    /// sequence cut by the window's end), decoded with the next window.
+    carry: Mutex<Vec<u8>>,
     started_at: Instant,
     tty: bool,
 }
@@ -347,6 +350,7 @@ impl PtySession {
             }),
             _master: Some(Mutex::new(pair.master)),
             _keep_alive: Mutex::new(config.keep_alive),
+            carry: Mutex::new(Vec::new()),
             started_at: Instant::now(),
             tty: true,
         })
@@ -416,6 +420,7 @@ impl PtySession {
             }),
             _master: None,
             _keep_alive: Mutex::new(config.keep_alive),
+            carry: Mutex::new(Vec::new()),
             started_at: Instant::now(),
             tty: false,
         })
@@ -523,6 +528,9 @@ impl PtySession {
         // window's total stays capped no matter how chatty the process is.
         let mut window = HeadTailBuffer::new(self.max_buffer_bytes);
         let mut omitted_bytes = 0usize;
+        if let Ok(mut carry) = self.carry.lock() {
+            window.append(&std::mem::take(&mut *carry));
+        }
 
         loop {
             // Arm the notification before draining: an append landing
@@ -558,11 +566,19 @@ impl PtySession {
             }
         }
 
-        let raw = window.take_bytes();
+        let status = self.status();
+        let mut raw = window.take_bytes();
+        if status == PtySessionStatus::Running {
+            let keep = crate::decode::incomplete_terminal_suffix(&raw.bytes);
+            let rest = raw.bytes.split_off(raw.bytes.len() - keep);
+            if let Ok(mut carry) = self.carry.lock() {
+                *carry = rest;
+            }
+        }
         CollectedOutput {
             output: sanitize_terminal_output(&raw.bytes),
             omitted_bytes: omitted_bytes + raw.omitted_bytes,
-            status: self.status(),
+            status,
         }
     }
 
@@ -861,6 +877,51 @@ mod tests {
             "sink should have received the output"
         );
         assert!(raw.contains(&0x1b), "sink should receive raw ANSI escapes");
+    }
+
+    /// Collect windows until the raw stream has shown `needle`, returning
+    /// the plain text of those windows.
+    async fn collect_until_raw(session: &PtySession, needle: &[u8]) -> String {
+        let mut raw = Vec::new();
+        let mut text = String::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !raw.windows(needle.len()).any(|w| w == needle) {
+                let out = session
+                    .collect_output_with(Duration::from_millis(100), |bytes| {
+                        raw.extend_from_slice(bytes)
+                    })
+                    .await;
+                text.push_str(&out.output);
+            }
+        })
+        .await
+        .expect("the raw bytes should arrive");
+        text
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_character_split_across_two_windows_arrives_whole() {
+        // "ä" is C3 A4; the first byte ends one window, the second starts
+        // the next (the command waits for a line in between; echo is off so
+        // the line does not show up in the output).
+        let session = PtySession::spawn(shell(
+            "stty -echo; printf 'x\\303'; read -r line; printf '\\244y\\n'",
+            true,
+        ))
+        .unwrap();
+        let mut text = collect_until_raw(&session, b"x\xc3").await;
+        session.write(b"\n").unwrap();
+        let rest = session.collect_output(Duration::from_secs(10)).await;
+        text.push_str(&rest.output);
+        assert!(text.contains("x\u{e4}y"), "{text:?}");
+        assert!(!text.contains('\u{fffd}'), "{text:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_bytes_are_replaced_not_dropped() {
+        let session = PtySession::spawn(shell("printf 'a\\377b\\n'", false)).unwrap();
+        let out = session.collect_output(Duration::from_secs(10)).await;
+        assert_eq!(out.output, "a\u{fffd}b\n");
     }
 
     #[tokio::test(flavor = "multi_thread")]
