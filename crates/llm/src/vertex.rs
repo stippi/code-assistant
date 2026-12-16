@@ -1,5 +1,5 @@
 use crate::{
-    ApiError, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
+    ApiError, CallbackRef, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
     recording::APIRecorder,
     streaming::{Recorded, SseReader},
     types::*,
@@ -197,6 +197,9 @@ struct VertexResponse {
     #[serde(rename = "responseId")]
     #[allow(dead_code)]
     response_id: Option<String>,
+    /// Sent in place of a chunk when the answer fails after it started.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -649,7 +652,7 @@ pub fn sanitize_google_schema(schema: &serde_json::Value) -> serde_json::Value {
 }
 
 fn emit_vertex_input_json_snapshot(
-    callback: &StreamingCallback,
+    callback: CallbackRef<'_>,
     tool: &ActiveVertexToolCall,
     input: &serde_json::Value,
 ) -> Result<()> {
@@ -660,7 +663,7 @@ fn emit_vertex_input_json_snapshot(
     })
 }
 
-fn emit_vertex_tool_start(callback: &StreamingCallback, tool: &ActiveVertexToolCall) -> Result<()> {
+fn emit_vertex_tool_start(callback: CallbackRef<'_>, tool: &ActiveVertexToolCall) -> Result<()> {
     callback(&StreamingChunk::InputJson {
         content: String::new(),
         tool_name: Some(tool.name.clone()),
@@ -693,7 +696,7 @@ fn start_vertex_tool_call(
     request_id: u64,
     name: String,
     thought_signature: Option<String>,
-    callback: &StreamingCallback,
+    callback: CallbackRef<'_>,
 ) -> Result<usize> {
     finish_last_block(&mut state.content_blocks);
 
@@ -753,7 +756,7 @@ fn handle_vertex_function_call(
     thought_signature: Option<String>,
     state: &mut VertexStreamingState,
     request_id: u64,
-    callback: &StreamingCallback,
+    callback: CallbackRef<'_>,
 ) -> Result<()> {
     let has_name = function_call
         .name
@@ -828,7 +831,7 @@ fn handle_vertex_function_call(
 
 fn finish_open_vertex_tool_calls(
     state: &mut VertexStreamingState,
-    callback: &StreamingCallback,
+    callback: CallbackRef<'_>,
 ) -> Result<()> {
     for tool in &mut state.active_tool_calls {
         if tool.completed {
@@ -1208,9 +1211,12 @@ impl VertexClient {
     ) -> Result<LLMResponse> {
         let policy = self.retry_policy;
         let mut attempts = 0;
+        let output = utils::OutputTracker::default();
+        let tracking_callback = streaming_callback.map(|cb| output.track(cb.as_ref()));
 
         loop {
-            match if let Some(callback) = streaming_callback {
+            output.reset();
+            match if let Some(callback) = &tracking_callback {
                 self.try_send_request_streaming(request, request_id, callback)
                     .await
             } else {
@@ -1221,8 +1227,9 @@ impl VertexClient {
                     return Ok(response);
                 }
                 Err(e) => {
-                    utils::handle_retryable_error::<VertexRateLimitInfo>(
+                    utils::retry_unless_streamed::<VertexRateLimitInfo>(
                         e,
+                        output.streamed_output(),
                         attempts,
                         &policy,
                         streaming_callback,
@@ -1310,7 +1317,7 @@ impl VertexClient {
         &self,
         request: &VertexRequest,
         request_id: u64,
-        streaming_callback: &StreamingCallback,
+        streaming_callback: CallbackRef<'_>,
     ) -> Result<(LLMResponse, VertexRateLimitInfo)> {
         let mut request_json = serde_json::to_value(request)?;
 
@@ -1384,18 +1391,22 @@ impl VertexClient {
         &self,
         chunk_stream: &mut dyn crate::streaming::ChunkStream,
         request_id: u64,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
     ) -> Result<LLMResponse> {
         let mut state = VertexStreamingState::new();
 
         // Take the payload of one SSE event into the response.
         let process_event = |data: &str,
                              state: &mut VertexStreamingState,
-                             callback: &StreamingCallback,
+                             callback: CallbackRef<'_>,
                              request_id: u64|
          -> Result<()> {
             debug!("Received data line: {}", data);
             if let Ok(response) = serde_json::from_str::<VertexResponse>(data) {
+                if let Some(error) = &response.error {
+                    warn!("Stream error: {data}");
+                    return Err(utils::stream_error(error).into());
+                }
                 // Remember a blocked prompt or a filtered candidate; the
                 // end of the stream decides whether it replaces the answer.
                 if let Some(block) = response.block() {

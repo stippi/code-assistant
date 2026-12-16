@@ -1464,6 +1464,19 @@ async fn test_openai_content_filter_rejection_is_a_refusal_without_retry() -> Re
 async fn create_scripted_sse_server(
     replies: Vec<Vec<serde_json::Value>>,
 ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    create_scripted_server(replies, |event| match event["type"].as_str() {
+        Some(event_type) => format!("event: {event_type}\ndata: {event}\n\n"),
+        None => format!("data: {event}\n\n"),
+    })
+    .await
+}
+
+/// An endpoint that answers the n-th request with `replies[n]`, each event
+/// framed by `frame`, and records every request body.
+async fn create_scripted_server(
+    replies: Vec<Vec<serde_json::Value>>,
+    frame: fn(&serde_json::Value) -> String,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
     let replies = Arc::new(replies);
@@ -1482,12 +1495,7 @@ async fn create_scripted_sse_server(
                     .get(index)
                     .into_iter()
                     .flatten()
-                    .map(|event| {
-                        format!(
-                            "event: {}\ndata: {event}\n\n",
-                            event["type"].as_str().unwrap()
-                        )
-                    })
+                    .map(frame)
                     .collect();
                 axum::response::Response::builder()
                     .status(axum::http::StatusCode::OK)
@@ -1615,4 +1623,113 @@ async fn test_anthropic_failure_after_output_is_handed_over() -> Result<()> {
         .await?;
     assert_eq!(requests.lock().unwrap().len(), 2);
     Ok(())
+}
+
+fn chat_chunk(delta: serde_json::Value, finish_reason: Option<&str>) -> serde_json::Value {
+    json!({"object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]})
+}
+
+fn chat_answer(text: &str) -> Vec<serde_json::Value> {
+    vec![
+        chat_chunk(json!({"role": "assistant", "content": text}), None),
+        chat_chunk(json!({}), Some("stop")),
+    ]
+}
+
+/// An error object in a Chat Completions stream is a provider error: retried
+/// before output, handed to the agent loop after it.
+#[tokio::test]
+async fn test_chat_completions_stream_error_is_retried_like_an_http_error() -> Result<()> {
+    let failure = json!({"error": {"message": "The server had an error",
+        "type": "server_error", "param": null, "code": null}});
+    let (url, requests) = create_scripted_sse_server(vec![
+        vec![
+            chat_chunk(json!({"role": "assistant", "content": "Hel"}), None),
+            failure.clone(),
+        ],
+        chat_answer("Hello"),
+    ])
+    .await;
+    let mut client = crate::OpenAIClient::new("sk-test".into(), "gpt-4o".into(), url);
+    client.set_retry_policy(quick_retries());
+    let error = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await
+        .expect_err("left to the caller");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(error.is::<crate::retry::FailedAfterOutput>(), "{error:#}");
+    assert!(
+        matches!(
+            error.downcast_ref::<ApiError>(),
+            Some(ApiError::ServiceError(_))
+        ),
+        "{error:#}"
+    );
+
+    let (url, requests) =
+        create_scripted_sse_server(vec![vec![failure], chat_answer("Hello")]).await;
+    let mut client = crate::OpenAIClient::new("sk-test".into(), "gpt-4o".into(), url);
+    client.set_retry_policy(quick_retries());
+    let response = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await?;
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert!(matches!(&response.content[..], [ContentBlock::Text { text, .. }] if text == "Hello"));
+    Ok(())
+}
+
+fn vertex_chunk(text: &str) -> serde_json::Value {
+    json!({"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}]})
+}
+
+#[tokio::test]
+async fn test_vertex_stream_error_is_retried_like_an_http_error() -> Result<()> {
+    let failure = json!({"error": {"code": 503, "message": "The model is overloaded.",
+        "status": "UNAVAILABLE"}});
+    let (url, requests) = create_scripted_sse_server(vec![
+        vec![vertex_chunk("Hel"), failure.clone()],
+        vec![vertex_chunk("Hello")],
+    ])
+    .await;
+    let mut client = crate::VertexClient::new("key".into(), "gemini-test".into(), url);
+    client.set_retry_policy(quick_retries());
+    let error = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await
+        .expect_err("left to the caller");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(error.is::<crate::retry::FailedAfterOutput>(), "{error:#}");
+
+    let (url, requests) =
+        create_scripted_sse_server(vec![vec![failure], vec![vertex_chunk("Hello")]]).await;
+    let mut client = crate::VertexClient::new("key".into(), "gemini-test".into(), url);
+    client.set_retry_policy(quick_retries());
+    client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await?;
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+/// Ollama never retries; the error it streams arrives typed.
+#[tokio::test]
+async fn test_ollama_stream_error_is_a_provider_error() {
+    let (url, _) = create_scripted_server(
+        vec![vec![
+            json!({"message": {"role": "assistant", "content": "Hel"}, "done": false}),
+            json!({"error": "model runner has unexpectedly stopped"}),
+        ]],
+        |event| format!("{event}\n"),
+    )
+    .await;
+    let mut client = crate::OllamaClient::new("llama-test".into(), url);
+    let error = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await
+        .expect_err("a stream error");
+    assert!(
+        matches!(error.downcast_ref::<ApiError>(), Some(ApiError::ServiceError(m)) if m.contains("unexpectedly stopped")),
+        "{error:#}"
+    );
 }

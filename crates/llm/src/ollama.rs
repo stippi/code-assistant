@@ -16,7 +16,7 @@ struct OllamaRequest {
     tools: Option<Vec<serde_json::Value>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct OllamaMessage {
     #[serde(default)]
     role: String,
@@ -30,10 +30,15 @@ struct OllamaMessage {
 
 #[derive(Debug, Deserialize)]
 struct OllamaResponse {
+    #[serde(default)]
     message: OllamaMessage,
     #[allow(dead_code)]
     done_reason: Option<String>,
+    #[serde(default)]
     done: bool,
+    /// Sent in place of a chunk when the answer fails after it started.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
     #[serde(default)]
     prompt_eval_count: u32,
     #[serde(default)]
@@ -357,6 +362,10 @@ impl OllamaClient {
         while let Some(line) = lines.next_line().await? {
             if let Ok(chunk_response) = serde_json::from_str::<OllamaResponse>(&line) {
                 debug!("Received stream event '{line}'");
+                if let Some(error) = &chunk_response.error {
+                    warn!("Stream error: {line}");
+                    return Err(utils::stream_error(error).into());
+                }
                 // Handle text content
                 if !chunk_response.message.content.is_empty() {
                     // Add or extend text block

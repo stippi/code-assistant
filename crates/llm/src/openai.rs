@@ -1,5 +1,5 @@
 use crate::{
-    ApiError, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
+    ApiError, CallbackRef, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
     responses::output::refusal_error, types::*, utils,
 };
 use anyhow::Result;
@@ -154,9 +154,14 @@ struct OpenAIResponseMessage {
 
 #[derive(Debug, Deserialize)]
 struct OpenAIStreamResponse {
+    #[serde(default)]
     choices: Vec<OpenAIStreamChoice>,
     #[serde(default)]
     usage: Option<OpenAIUsage>,
+    /// Sent in place of (OpenAI) or along with (OpenRouter) a chunk when the
+    /// answer fails after it started.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -687,9 +692,12 @@ impl OpenAIClient {
     ) -> Result<LLMResponse> {
         let policy = self.retry_policy;
         let mut attempts = 0;
+        let output = utils::OutputTracker::default();
+        let tracking_callback = streaming_callback.map(|cb| output.track(cb.as_ref()));
 
         loop {
-            let result = if let Some(callback) = streaming_callback {
+            output.reset();
+            let result = if let Some(callback) = &tracking_callback {
                 self.try_send_request_streaming(request, callback).await
             } else {
                 self.try_send_request(request).await
@@ -701,8 +709,9 @@ impl OpenAIClient {
                     return Ok(response);
                 }
                 Err(e) => {
-                    utils::handle_retryable_error::<OpenAIRateLimitInfo>(
+                    utils::retry_unless_streamed::<OpenAIRateLimitInfo>(
                         e,
+                        output.streamed_output(),
                         attempts,
                         &policy,
                         streaming_callback,
@@ -765,7 +774,7 @@ impl OpenAIClient {
     async fn try_send_request_streaming(
         &self,
         request: &OpenAIRequest,
-        streaming_callback: &StreamingCallback,
+        streaming_callback: CallbackRef<'_>,
     ) -> Result<(LLMResponse, OpenAIRateLimitInfo)> {
         let mut request_json = serde_json::to_value(request.clone().into_streaming())?;
 
@@ -812,7 +821,7 @@ impl OpenAIClient {
     /// usable came back.
     async fn process_chunk_stream(
         chunk_stream: &mut dyn crate::streaming::ChunkStream,
-        streaming_callback: &StreamingCallback,
+        streaming_callback: CallbackRef<'_>,
     ) -> Result<LLMResponse> {
         let mut content_blocks: Vec<ContentBlock> = Vec::new();
         let mut current_tool: Option<OpenAIToolCallDelta> = None;
@@ -824,12 +833,16 @@ impl OpenAIClient {
             data: &str,
             content_blocks: &mut Vec<ContentBlock>,
             current_tool: &mut Option<OpenAIToolCallDelta>,
-            callback: &StreamingCallback,
+            callback: CallbackRef<'_>,
             usage: &mut Option<OpenAIUsage>,
             stop: &mut StreamStop,
         ) -> Result<()> {
             if let Ok(chunk_response) = serde_json::from_str::<OpenAIStreamResponse>(data) {
                 debug!("Received stream event: '{}'", data);
+                if let Some(error) = &chunk_response.error {
+                    warn!("Stream error: {data}");
+                    return Err(utils::stream_error(error).into());
+                }
 
                 if let Some(delta) = chunk_response.choices.first() {
                     // Shown only when nothing else was answered; see

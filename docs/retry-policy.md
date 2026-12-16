@@ -30,11 +30,15 @@ run.
   retry). The factory hands each client the policy
   (`LLMProvider::set_retry_policy`); only Ollama, which runs locally, does not
   retry. When a client gives up on an error it could have retried, it marks
-  it `llm::retry::RetriesExhausted`.
+  it `llm::retry::RetriesExhausted`. An error a provider streams after the
+  response started (an `error` event or an `{"error": ...}` chunk) counts
+  like the HTTP error of the same kind (`utils::stream_error`): a numeric
+  code like that status, a named type or code like in the Responses table
+  (`responses::error::response_error`), a bare message as a server error.
 - **The WebSocket Responses client** follows the same policy. An error frame
   counts like the HTTP status it carries (a 429 waits as long as the frame
   names, from its `retry-after` header or "try again in …"), the error code
-  is classified like in the HTTP client (`openai_responses::response_error`),
+  is classified like in the HTTP client (`responses::error::response_error`),
   and a closed, failed or silent connection counts as a network error. Every
   retry opens a new connection. Three reasons to start over are not the
   provider failing and a new connection resolves them: the server no longer
