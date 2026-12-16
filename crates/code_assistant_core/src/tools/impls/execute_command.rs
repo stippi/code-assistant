@@ -351,9 +351,9 @@ impl Tool for ExecuteCommandTool {
                 Some(&sandbox_request),
             )
             .await;
-        // An executor that interrupts on request returns a failed result;
-        // one that finished first returns its own outcome.
-        let stopped = callback.stop_requested() && result.as_ref().is_ok_and(|r| !r.success);
+        let stopped = result
+            .as_ref()
+            .is_ok_and(|r| r.interruption == Some(command_executor::Interruption::Stop));
 
         // Always stop tracking the cancel flag, whether the command
         // succeeded, failed, or was interrupted.
@@ -802,6 +802,23 @@ mod tests {
         let rendered = result.render(&mut ResourcesTracker::new());
         assert!(rendered.contains("Status: Failed\nExit code: 3\n"));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_executor_decides_whether_a_command_was_stopped() -> Result<()> {
+        let mut fixture = ToolTestFixture::with_command_responses(vec![Ok(
+            CommandOutput::interrupted(command_executor::Interruption::Stop, Some(130), "partial"),
+        )]);
+        let mut context = fixture.context();
+        let mut input = blocking_input("make");
+        input.project = "test".to_string();
+
+        let result = ExecuteCommandTool.execute(&mut context, &mut input).await?;
+
+        assert!(result.stopped);
+        assert!(!result.success);
+        assert_eq!(result.output, "partial");
         Ok(())
     }
 

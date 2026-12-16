@@ -10,13 +10,26 @@ pub use pty_executor::PtyCommandExecutor;
 pub use sandboxed_executor::SandboxedCommandExecutor;
 pub use shell::{Shell, ShellKind, shell};
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct CommandOutput {
     pub success: bool,
     /// The process's exit code; `None` when it was killed by a signal,
     /// interrupted, or the backend reports no code.
     pub exit_code: Option<i32>,
     pub output: String,
+    /// Set when the command did not end by itself: it was ended at its
+    /// timeout or at a stop request, and `output` is what it printed until
+    /// then.
+    pub interruption: Option<Interruption>,
+}
+
+/// Why a command was ended before it finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interruption {
+    /// It ran longer than this timeout.
+    Timeout(std::time::Duration),
+    /// The caller asked to stop it (`StreamingCallback::should_continue`).
+    Stop,
 }
 
 impl CommandOutput {
@@ -26,6 +39,22 @@ impl CommandOutput {
             success: exit_code == Some(0),
             exit_code,
             output: output.into(),
+            interruption: None,
+        }
+    }
+
+    /// A process that was ended for `interruption`; never a success.
+    /// `exit_code` is what it reported when it went, if anything.
+    pub fn interrupted(
+        interruption: Interruption,
+        exit_code: Option<i32>,
+        output: impl Into<String>,
+    ) -> Self {
+        Self {
+            success: false,
+            exit_code,
+            output: output.into(),
+            interruption: Some(interruption),
         }
     }
 

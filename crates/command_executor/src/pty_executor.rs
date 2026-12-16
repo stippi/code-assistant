@@ -15,7 +15,8 @@
 //! callbacks (`on_terminal_attached` / `on_terminal_exit`).
 
 use crate::{
-    CommandExecutor, CommandOutput, PtySpawnSpec, SandboxCommandRequest, StreamingCallback,
+    CommandExecutor, CommandOutput, Interruption, PtySpawnSpec, SandboxCommandRequest,
+    StreamingCallback,
 };
 use anyhow::{Result, anyhow};
 use pty_session::{PtySession, PtySessionStatus, PtySpawnConfig};
@@ -106,11 +107,11 @@ pub(crate) async fn run_pty_streaming(
             }
             // Dropping `session` on return kills any process that
             // ignored the interrupt.
-            return Ok(CommandOutput {
-                success: false,
+            return Ok(CommandOutput::interrupted(
+                Interruption::Stop,
                 exit_code,
                 output,
-            });
+            ));
         }
 
         let now = tokio::time::Instant::now();
