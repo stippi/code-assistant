@@ -8,6 +8,8 @@ pub mod system_message;
 pub mod xml;
 
 #[cfg(test)]
+mod display_tests;
+#[cfg(test)]
 mod tests;
 
 pub use caret::CaretDialect;

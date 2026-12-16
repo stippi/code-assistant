@@ -19,6 +19,7 @@ pub fn hidden_tools() -> HiddenTools {
 pub struct TestUI {
     fragments: Arc<Mutex<VecDeque<DisplayFragment>>>,
     raw_fragments: Arc<Mutex<Vec<DisplayFragment>>>, // Added to record raw fragments
+    notices: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestUI {
@@ -26,6 +27,7 @@ impl TestUI {
         Self {
             fragments: Arc::new(Mutex::new(VecDeque::new())),
             raw_fragments: Arc::new(Mutex::new(Vec::new())), // Initialize new field
+            notices: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -76,6 +78,11 @@ impl TestUI {
         }
     }
 
+    /// The rate limit and retry notices the processor passed on, in order.
+    pub fn get_notices(&self) -> Vec<String> {
+        self.notices.lock().unwrap().clone()
+    }
+
     // Method to get the raw, unmerged fragments
     pub fn get_raw_fragments(&self) -> Vec<DisplayFragment> {
         self.raw_fragments.lock().unwrap().clone()
@@ -112,12 +119,22 @@ impl UserInterface for TestUI {
         true
     }
 
-    fn notify_rate_limit(&self, _seconds_remaining: u64) {
-        // Test implementation does nothing with rate limit notifications
+    fn notify_rate_limit(&self, seconds_remaining: u64) {
+        self.notices
+            .lock()
+            .unwrap()
+            .push(format!("rate limit {seconds_remaining}"));
     }
 
     fn clear_rate_limit(&self) {
-        // Test implementation does nothing with rate limit clearing
+        self.notices.lock().unwrap().push("rate limit clear".into());
+    }
+
+    fn notify_retrying(&self, reason: &str, attempt: u32, max_attempts: u32) {
+        self.notices
+            .lock()
+            .unwrap()
+            .push(format!("retrying {attempt}/{max_attempts}: {reason}"));
     }
 }
 
@@ -137,9 +154,17 @@ impl agent_core::AgentUi for TestUI {
         true
     }
 
-    fn notify_rate_limit(&self, _seconds_remaining: u64) {}
+    fn notify_rate_limit(&self, seconds_remaining: u64) {
+        UserInterface::notify_rate_limit(self, seconds_remaining)
+    }
 
-    fn clear_rate_limit(&self) {}
+    fn clear_rate_limit(&self) {
+        UserInterface::clear_rate_limit(self)
+    }
+
+    fn notify_retrying(&self, reason: &str, attempt: u32, max_attempts: u32) {
+        UserInterface::notify_retrying(self, reason, attempt, max_attempts)
+    }
 }
 
 /// Helper function to split text into small chunks for testing tag handling

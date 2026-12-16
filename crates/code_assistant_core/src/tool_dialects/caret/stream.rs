@@ -115,8 +115,25 @@ impl StreamProcessorTrait for CaretStreamProcessor {
                         duration_seconds: None,
                     })?;
             }
-            _ => {
-                // Other chunk types are not handled by caret processor
+            StreamingChunk::Thinking(text) => {
+                self.ui
+                    .display_fragment(&DisplayFragment::thinking_text(text.clone()))?;
+            }
+            StreamingChunk::RateLimit { seconds_remaining } => {
+                self.ui.notify_rate_limit(*seconds_remaining);
+            }
+            StreamingChunk::RateLimitClear => {
+                self.ui.clear_rate_limit();
+            }
+            StreamingChunk::Retrying {
+                reason,
+                attempt,
+                max_attempts,
+            } => {
+                self.ui.notify_retrying(reason, *attempt, *max_attempts);
+            }
+            StreamingChunk::InputJson { .. } => {
+                // The caret syntax offers no native tools.
             }
         }
         Ok(())
