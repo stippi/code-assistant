@@ -202,3 +202,58 @@ fn a_native_tool_value_cut_off_is_shown() {
         "{fragments:?}"
     );
 }
+
+/// A complete tool block of each text syntax: a write, which allows nothing
+/// after it, or a read, which may be followed by more.
+fn tool_block(syntax: ToolSyntax, write: bool) -> &'static str {
+    match (syntax, write) {
+        (ToolSyntax::Xml, true) => {
+            "<tool:write_file>\n<param:project>p</param:project>\n<param:path>a</param:path>\n<param:content>x</param:content>\n</tool:write_file>\n"
+        }
+        (ToolSyntax::Xml, false) => {
+            "<tool:read_files>\n<param:project>p</param:project>\n<param:paths>a</param:paths>\n</tool:read_files>\n"
+        }
+        (_, true) => "^^^write_file\nproject: p\npath: a\ncontent ---\nx\n--- content\n^^^\n",
+        (_, false) => "^^^read_files\nproject: p\npaths: [\na\n]\n^^^\n",
+    }
+}
+
+#[test]
+fn thinking_after_a_tool_block_follows_the_chaining_rules_like_text() {
+    for syntax in [ToolSyntax::Xml, ToolSyntax::Caret] {
+        // After a write, nothing more is shown: the stream ends
+        let (mut after_write, _ui) = processor(syntax);
+        after_write
+            .process(&StreamingChunk::Text(tool_block(syntax, true).into()))
+            .unwrap();
+        let error = after_write
+            .process(&StreamingChunk::Thinking("And now".into()))
+            .unwrap_err();
+        assert!(
+            matches!(error, agent_core::UIError::StopStreaming(_)),
+            "{syntax:?}"
+        );
+
+        // After a read, it waits like text for the end of the answer
+        let (mut processor, ui) = processor(syntax);
+        processor
+            .process(&StreamingChunk::Text(tool_block(syntax, false).into()))
+            .unwrap();
+        processor
+            .process(&StreamingChunk::Thinking("And now".into()))
+            .unwrap();
+        assert!(
+            !ui.get_fragments()
+                .contains(&DisplayFragment::thinking_text("And now")),
+            "{syntax:?}"
+        );
+        processor
+            .process(&StreamingChunk::StreamingComplete)
+            .unwrap();
+        assert_eq!(
+            ui.get_fragments().last(),
+            Some(&DisplayFragment::thinking_text("And now")),
+            "{syntax:?}"
+        );
+    }
+}

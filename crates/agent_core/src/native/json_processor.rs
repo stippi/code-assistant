@@ -1,5 +1,6 @@
+use crate::fragments::{self, HiddenToolFilter};
 use crate::ui::{AgentUi, DisplayFragment, HiddenTools, StreamProcessorTrait, UIError};
-use llm::{ContentBlock, Message, MessageContent, StreamingChunk};
+use llm::{Message, StreamingChunk};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -32,8 +33,6 @@ struct JsonProcessorState {
     tool_id: String,
     /// Tool name for the current parsing context
     tool_name: String,
-    /// Track if the current tool is hidden
-    current_tool_hidden: bool,
     /// Track if we're inside thinking tags for text chunks
     in_thinking: bool,
     /// Track if we're at the beginning of a block (thinking/content) for text chunks
@@ -58,7 +57,6 @@ impl Default for JsonProcessorState {
             buffer: String::new(),
             tool_id: String::new(),
             tool_name: String::new(),
-            current_tool_hidden: false,
             in_thinking: false,
 
             at_block_start: false,
@@ -78,32 +76,7 @@ pub struct JsonStreamProcessor {
     state: JsonProcessorState,
     ui: Arc<dyn AgentUi>,
     hidden_tools: HiddenTools,
-}
-
-impl JsonStreamProcessor {
-    /// Emit a fragment through this central function that handles hidden tool filtering
-    fn emit_fragment(&mut self, fragment: DisplayFragment) -> Result<(), UIError> {
-        // Filter out tool-related fragments for hidden tools
-        if self.state.current_tool_hidden {
-            match &fragment {
-                DisplayFragment::ToolName { .. } | DisplayFragment::ToolParameter { .. } => {
-                    // Skip tool-related fragments for hidden tools
-                    return Ok(());
-                }
-                DisplayFragment::ToolEnd { .. } => {
-                    // Emit HiddenToolCompleted so UI can handle paragraph breaks
-                    return self
-                        .ui
-                        .display_fragment(&DisplayFragment::HiddenToolCompleted);
-                }
-                _ => {
-                    // Allow non-tool fragments even when current tool is hidden
-                }
-            }
-        }
-
-        self.ui.display_fragment(&fragment)
-    }
+    hidden: HiddenToolFilter,
 }
 
 impl JsonStreamProcessor {
@@ -111,7 +84,16 @@ impl JsonStreamProcessor {
         Self {
             state: JsonProcessorState::default(),
             ui,
+            hidden: HiddenToolFilter::new(hidden_tools.clone()),
             hidden_tools,
+        }
+    }
+
+    /// Show `fragment`, unless it belongs to a hidden tool
+    fn emit_fragment(&mut self, fragment: DisplayFragment) -> Result<(), UIError> {
+        match self.hidden.apply(fragment) {
+            Some(fragment) => self.ui.display_fragment(&fragment),
+            None => Ok(()),
         }
     }
 }
@@ -119,37 +101,11 @@ impl JsonStreamProcessor {
 impl StreamProcessorTrait for JsonStreamProcessor {
     fn process(&mut self, chunk: &StreamingChunk) -> Result<(), UIError> {
         match chunk {
-            StreamingChunk::Thinking(text) => self
-                .ui
-                .display_fragment(&DisplayFragment::thinking_text(text.clone())),
-
-            StreamingChunk::RateLimit { seconds_remaining } => {
-                // Notify UI about rate limit with countdown
-                self.ui.notify_rate_limit(*seconds_remaining);
-                Ok(())
-            }
-
-            StreamingChunk::RateLimitClear => {
-                // Clear rate limit notification
-                self.ui.clear_rate_limit();
-                Ok(())
-            }
-
-            StreamingChunk::Retrying {
-                reason,
-                attempt,
-                max_attempts,
-            } => {
-                self.ui.notify_retrying(reason, *attempt, *max_attempts);
-                Ok(())
-            }
-
             StreamingChunk::InputJson {
                 content,
                 tool_name,
                 tool_id,
             } => {
-                // If there's text in the buffer from previous Text chunks, process it first.
                 // Text held back at the end of the text before the call (a
                 // possible tag start) is text: no tag continues across a call.
                 if self.state.json_parsing_state == JsonParsingState::ExpectOpenBrace {
@@ -187,11 +143,6 @@ impl StreamProcessorTrait for JsonStreamProcessor {
                             // Send the tool name to UI
                             // Ensure tool_name is valid before sending fragment
                             if !self.state.tool_name.is_empty() {
-                                // Check if tool is hidden and update state
-                                self.state.current_tool_hidden =
-                                    (self.hidden_tools)(&self.state.tool_name);
-
-                                // Emit fragment (will be filtered if tool is hidden)
                                 self.emit_fragment(DisplayFragment::tool_name(
                                     self.state.tool_name.clone(),
                                     self.state.tool_id.clone(),
@@ -233,23 +184,14 @@ impl StreamProcessorTrait for JsonStreamProcessor {
 
             StreamingChunk::Text(text) => self.process_text_with_thinking_tags(text, false),
 
-            StreamingChunk::ReasoningStarted => {
-                self.ui.display_fragment(&DisplayFragment::ReasoningStarted)
-            }
-
-            StreamingChunk::ReasoningSummaryStart => self
-                .ui
-                .display_fragment(&DisplayFragment::ReasoningSummaryStart),
-
-            StreamingChunk::ReasoningSummaryDelta(delta) => self
-                .ui
-                .display_fragment(&DisplayFragment::ReasoningSummaryDelta(delta.clone())),
-
-            StreamingChunk::ReasoningComplete => {
-                self.ui
-                    .display_fragment(&DisplayFragment::ReasoningComplete {
-                        duration_seconds: None,
-                    })
+            chunk => {
+                if fragments::forward_notice(self.ui.as_ref(), chunk) {
+                    return Ok(());
+                }
+                match fragments::reasoning_fragment(chunk) {
+                    Some(fragment) => self.emit_fragment(fragment),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -258,137 +200,11 @@ impl StreamProcessorTrait for JsonStreamProcessor {
         &mut self,
         message: &Message,
     ) -> Result<Vec<DisplayFragment>, UIError> {
-        let mut fragments = Vec::new();
-
-        // User messages show their text as typed, then their images; blocks
-        // (e.g. queued messages) stay separate paragraphs instead of being
-        // glued together
-        if message.role == llm::MessageRole::User {
-            let text = match &message.content {
-                MessageContent::Text(text) => text.clone(),
-                MessageContent::Structured(blocks) => blocks
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            };
-            if !text.trim().is_empty() {
-                fragments.push(DisplayFragment::PlainText(text));
-            }
-            if let MessageContent::Structured(blocks) = &message.content {
-                fragments.extend(DisplayFragment::images(blocks));
-            }
-            return Ok(fragments);
-        }
-
-        match &message.content {
-            MessageContent::Text(text) => {
-                // Process text for thinking tags, similar to process_text_with_thinking_tags
-                // but collect fragments instead of sending to UI
-                fragments.extend(self.extract_fragments_from_text(text, message.request_id)?);
-            }
-            MessageContent::Structured(blocks) => {
-                for block in blocks {
-                    match block {
-                        ContentBlock::Thinking { thinking, .. } => {
-                            fragments.push(DisplayFragment::ThinkingText {
-                                text: thinking.clone(),
-                                duration_seconds: block.duration().map(|d| d.as_secs_f64()),
-                            });
-                        }
-                        ContentBlock::Text { text, .. } => {
-                            // Process text for any thinking tags
-                            fragments.extend(
-                                self.extract_fragments_from_text(text, message.request_id)?,
-                            );
-                        }
-                        ContentBlock::ToolUse {
-                            id, name, input, ..
-                        } => {
-                            // Check if tool is hidden
-                            let tool_hidden = (self.hidden_tools)(name);
-
-                            if tool_hidden {
-                                // Emit HiddenToolCompleted so UI can handle paragraph breaks
-                                // (same as during live streaming)
-                                fragments.push(DisplayFragment::HiddenToolCompleted);
-                            } else {
-                                // Add tool name fragment with duration from the ToolUse block
-                                fragments.push(DisplayFragment::ToolName {
-                                    name: name.clone(),
-                                    id: id.clone(),
-                                    duration_seconds: block.duration().map(|d| d.as_secs_f64()),
-                                });
-
-                                // Parse JSON input into tool parameters
-                                if let Some(obj) = input.as_object() {
-                                    for (key, value) in obj {
-                                        let value_str = if value.is_string() {
-                                            // Remove quotes from string values
-                                            value.as_str().unwrap_or("").to_string()
-                                        } else {
-                                            // For non-string values, serialize as JSON
-                                            value.to_string()
-                                        };
-
-                                        fragments.push(DisplayFragment::ToolParameter {
-                                            name: key.clone(),
-                                            value: value_str,
-                                            tool_id: id.clone(),
-                                        });
-                                    }
-                                }
-
-                                // Add tool end fragment
-                                fragments.push(DisplayFragment::ToolEnd { id: id.clone() });
-                            }
-                        }
-                        ContentBlock::ToolResult { .. } => {
-                            // Tool results are typically not part of assistant messages
-                            // but we could handle them if needed
-                        }
-                        // Tools the provider ran itself (tool search) are not
-                        // shown, neither here nor while streaming.
-                        ContentBlock::ServerToolUse { .. }
-                        | ContentBlock::ServerToolResult { .. } => {}
-                        ContentBlock::RedactedThinking { summary, .. } => {
-                            // Generate reasoning summary fragments for each item, emitting raw content
-                            // exactly as it would come from streaming API
-                            for item in summary {
-                                fragments.push(DisplayFragment::ReasoningSummaryStart);
-                                match item {
-                                    llm::ReasoningSummaryItem::SummaryText { text } => {
-                                        fragments.push(DisplayFragment::ReasoningSummaryDelta(
-                                            text.clone(),
-                                        ));
-                                    }
-                                }
-                            }
-                            // End with reasoning complete if we had items
-                            if !summary.is_empty() {
-                                fragments.push(DisplayFragment::ReasoningComplete {
-                                    duration_seconds: block.duration().map(|d| d.as_secs_f64()),
-                                });
-                            }
-                        }
-                        ContentBlock::Image {
-                            media_type, data, ..
-                        } => {
-                            // Images in assistant messages - preserve for display
-                            fragments.push(DisplayFragment::Image {
-                                media_type: media_type.clone(),
-                                data: data.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(fragments)
+        Ok(fragments::message_fragments(
+            message,
+            &self.hidden_tools,
+            |text| self.extract_fragments_from_text(text),
+        ))
     }
 }
 
@@ -1112,11 +928,7 @@ impl JsonStreamProcessor {
     }
 
     /// Extract fragments from text without sending to UI (used for session loading)
-    fn extract_fragments_from_text(
-        &mut self,
-        text: &str,
-        _request_id: Option<u64>,
-    ) -> Result<Vec<DisplayFragment>, UIError> {
+    fn extract_fragments_from_text(&self, text: &str) -> Vec<DisplayFragment> {
         let mut fragments = Vec::new();
 
         // Local state for processing this text
@@ -1249,6 +1061,6 @@ impl JsonStreamProcessor {
             }
         }
 
-        Ok(fragments)
+        fragments
     }
 }

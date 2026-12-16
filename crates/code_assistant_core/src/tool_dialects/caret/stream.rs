@@ -1,8 +1,9 @@
 //! Caret-style tool invocation processor for streaming responses
+use crate::tool_dialects::tool_gate::ToolGate;
 use crate::tools::core::ToolRegistry;
-use crate::tools::tool_use_filter::{SmartToolFilter, ToolUseFilter};
+use agent_core::fragments::{self, HiddenToolFilter};
 use agent_core::ui::{AgentUi, DisplayFragment, HiddenTools, StreamProcessorTrait, UIError};
-use llm::{Message, MessageContent, StreamingChunk};
+use llm::{Message, StreamingChunk};
 use regex::Regex;
 use std::sync::Arc;
 
@@ -23,20 +24,6 @@ enum ParserState {
     },
 }
 
-/// Streaming state for managing tool filtering and buffering
-#[derive(Debug, PartialEq, Clone)]
-enum StreamingState {
-    /// Stream everything immediately (before any tools)
-    PreFirstTool,
-    /// Buffer content between tools until next tool is evaluated
-    BufferingAfterTool {
-        last_tool_name: String,
-        buffered_fragments: Vec<DisplayFragment>,
-    },
-    /// Stop streaming (tool was denied)
-    Blocked,
-}
-
 pub struct CaretStreamProcessor {
     ui: Arc<dyn AgentUi>,
     request_id: u64,
@@ -47,14 +34,12 @@ pub struct CaretStreamProcessor {
     multiline_start_regex: Regex,
     multiline_end_regex: Regex,
     current_tool_id: String,
-    current_tool_name: String,
-    current_tool_hidden: bool,
     /// Whitespace at the end of the plain text so far, shown once more
     /// text follows; dropped before a tool block and at the end
     held_whitespace: String,
     hidden_tools: HiddenTools,
-    registry: Arc<ToolRegistry>,
-    streaming_state: StreamingState,
+    hidden: HiddenToolFilter,
+    gate: ToolGate,
 }
 
 impl CaretStreamProcessor {
@@ -74,18 +59,11 @@ impl CaretStreamProcessor {
             multiline_start_regex: Regex::new(r"^([a-zA-Z0-9_]+)\s+---$").unwrap(),
             multiline_end_regex: Regex::new(r"^---\s+([a-zA-Z0-9_]+)$").unwrap(),
             current_tool_id: String::new(),
-            current_tool_name: String::new(),
-            current_tool_hidden: false,
             held_whitespace: String::new(),
+            hidden: HiddenToolFilter::new(hidden_tools.clone()),
             hidden_tools,
-            registry,
-            streaming_state: StreamingState::PreFirstTool,
+            gate: ToolGate::new(registry),
         }
-    }
-
-    /// The chaining-rules filter, freshly borrowed from the registry.
-    fn filter(&self) -> impl ToolUseFilter + '_ {
-        SmartToolFilter::new(self.registry.as_ref())
     }
 }
 
@@ -94,194 +72,35 @@ impl StreamProcessorTrait for CaretStreamProcessor {
         match chunk {
             StreamingChunk::Text(text) => {
                 self.buffer.push_str(text);
-                self.process_buffer()?;
+                self.process_buffer()
             }
             StreamingChunk::StreamingComplete => {
                 self.finish_buffer()?;
-                // Emit any remaining buffered fragments since no more content is coming
-                self.flush_buffered_content()?;
+                self.gate.finish(self.ui.as_ref())
             }
-            StreamingChunk::ReasoningStarted => {
-                self.ui
-                    .display_fragment(&DisplayFragment::ReasoningStarted)?;
-            }
-            StreamingChunk::ReasoningSummaryStart => {
-                self.ui
-                    .display_fragment(&DisplayFragment::ReasoningSummaryStart)?;
-            }
-            StreamingChunk::ReasoningSummaryDelta(delta) => {
-                self.ui
-                    .display_fragment(&DisplayFragment::ReasoningSummaryDelta(delta.clone()))?;
-            }
-            StreamingChunk::ReasoningComplete => {
-                // Pass through reasoning complete
-                self.ui
-                    .display_fragment(&DisplayFragment::ReasoningComplete {
-                        duration_seconds: None,
-                    })?;
-            }
-            StreamingChunk::Thinking(text) => {
-                self.ui
-                    .display_fragment(&DisplayFragment::thinking_text(text.clone()))?;
-            }
-            StreamingChunk::RateLimit { seconds_remaining } => {
-                self.ui.notify_rate_limit(*seconds_remaining);
-            }
-            StreamingChunk::RateLimitClear => {
-                self.ui.clear_rate_limit();
-            }
-            StreamingChunk::Retrying {
-                reason,
-                attempt,
-                max_attempts,
-            } => {
-                self.ui.notify_retrying(reason, *attempt, *max_attempts);
-            }
-            StreamingChunk::InputJson { .. } => {
-                // The caret syntax offers no native tools.
+            // The caret syntax offers no native tools
+            StreamingChunk::InputJson { .. } => Ok(()),
+            chunk => {
+                if fragments::forward_notice(self.ui.as_ref(), chunk) {
+                    return Ok(());
+                }
+                match fragments::reasoning_fragment(chunk) {
+                    Some(fragment) => self.emit_fragment(fragment),
+                    None => Ok(()),
+                }
             }
         }
-        Ok(())
     }
 
     fn extract_fragments_from_message(
         &mut self,
         message: &Message,
     ) -> Result<Vec<DisplayFragment>, UIError> {
-        let mut fragments = Vec::new();
-
-        // For User messages, don't process caret syntax - just create a single PlainText fragment
-        if message.role == llm::MessageRole::User {
-            match &message.content {
-                MessageContent::Text(text) => {
-                    if !text.trim().is_empty() {
-                        fragments.push(DisplayFragment::PlainText(text.clone()));
-                    }
-                }
-                MessageContent::Structured(blocks) => {
-                    // For structured user messages, combine all text into a single
-                    // fragment; blocks (e.g. queued messages) stay separate paragraphs
-                    let combined_text = blocks
-                        .iter()
-                        .filter_map(|block| match block {
-                            llm::ContentBlock::Text { text, .. } => Some(text.as_str()),
-                            // Include tool result content for user messages
-                            llm::ContentBlock::ToolResult { content, .. } => {
-                                Some(content.text_content())
-                            }
-                            _ => None, // Skip other block types for user messages
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    if !combined_text.trim().is_empty() {
-                        fragments.push(DisplayFragment::PlainText(combined_text));
-                    }
-                    fragments.extend(DisplayFragment::images(blocks));
-                }
-            }
-        } else {
-            // For Assistant messages, process normally with caret syntax parsing
-            match &message.content {
-                MessageContent::Text(text) => {
-                    // Process text for caret syntax
-                    fragments.extend(self.extract_fragments_from_text(text, message.request_id)?);
-                }
-                MessageContent::Structured(blocks) => {
-                    for block in blocks {
-                        match block {
-                            llm::ContentBlock::Thinking { thinking, .. } => {
-                                fragments.push(DisplayFragment::ThinkingText {
-                                    text: thinking.clone(),
-                                    duration_seconds: block.duration().map(|d| d.as_secs_f64()),
-                                });
-                            }
-                            llm::ContentBlock::Text { text, .. } => {
-                                // Process text for caret syntax
-                                fragments.extend(
-                                    self.extract_fragments_from_text(text, message.request_id)?,
-                                );
-                            }
-                            llm::ContentBlock::ToolUse {
-                                id, name, input, ..
-                            } => {
-                                // Check if tool is hidden
-                                let tool_hidden = (self.hidden_tools)(name);
-
-                                if tool_hidden {
-                                    // Emit HiddenToolCompleted so UI can handle paragraph breaks
-                                    // (same as during live streaming)
-                                    fragments.push(DisplayFragment::HiddenToolCompleted);
-                                } else {
-                                    // Convert JSON ToolUse to caret-style fragments
-                                    fragments.push(DisplayFragment::ToolName {
-                                        name: name.clone(),
-                                        id: id.clone(),
-                                        duration_seconds: block.duration().map(|d| d.as_secs_f64()),
-                                    });
-
-                                    // Parse JSON input into caret-style tool parameters
-                                    if let Some(obj) = input.as_object() {
-                                        for (key, value) in obj {
-                                            let value_str = if value.is_string() {
-                                                value.as_str().unwrap_or("").to_string()
-                                            } else {
-                                                value.to_string()
-                                            };
-
-                                            fragments.push(DisplayFragment::ToolParameter {
-                                                name: key.clone(),
-                                                value: value_str,
-                                                tool_id: id.clone(),
-                                            });
-                                        }
-                                    }
-
-                                    fragments.push(DisplayFragment::ToolEnd { id: id.clone() });
-                                }
-                            }
-                            llm::ContentBlock::ServerToolUse { .. }
-                            | llm::ContentBlock::ServerToolResult { .. } => {
-                                // Tools the provider ran itself (tool search) are not shown.
-                            }
-                            llm::ContentBlock::ToolResult { .. } => {
-                                // Tool results are typically not part of assistant messages
-                            }
-                            llm::ContentBlock::RedactedThinking { summary, .. } => {
-                                // Generate reasoning summary fragments for each item, emitting raw content
-                                // exactly as it would come from streaming API
-                                for item in summary {
-                                    fragments.push(DisplayFragment::ReasoningSummaryStart);
-                                    match item {
-                                        llm::ReasoningSummaryItem::SummaryText { text } => {
-                                            fragments.push(DisplayFragment::ReasoningSummaryDelta(
-                                                text.clone(),
-                                            ));
-                                        }
-                                    }
-                                }
-                                // End with reasoning complete if we had items
-                                if !summary.is_empty() {
-                                    fragments.push(DisplayFragment::ReasoningComplete {
-                                        duration_seconds: block.duration().map(|d| d.as_secs_f64()),
-                                    });
-                                }
-                            }
-                            llm::ContentBlock::Image {
-                                media_type, data, ..
-                            } => {
-                                // Images in assistant messages - preserve for display
-                                fragments.push(DisplayFragment::Image {
-                                    media_type: media_type.clone(),
-                                    data: data.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(fragments)
+        Ok(fragments::message_fragments(
+            message,
+            &self.hidden_tools,
+            |text| self.extract_fragments_from_text(text, message.request_id),
+        ))
     }
 }
 
@@ -291,7 +110,7 @@ impl CaretStreamProcessor {
         &self,
         text: &str,
         request_id: Option<u64>,
-    ) -> Result<Vec<DisplayFragment>, UIError> {
+    ) -> Vec<DisplayFragment> {
         let mut fragments = Vec::new();
         let lines: Vec<&str> = text.lines().collect();
         let mut current_pos = 0;
@@ -314,7 +133,7 @@ impl CaretStreamProcessor {
 
                 // Parse the tool block
                 if let Some((tool_fragments, tool_end_idx)) =
-                    self.parse_tool_block(&lines[absolute_tool_start..], request_id, tool_counter)?
+                    self.parse_tool_block(&lines[absolute_tool_start..], request_id, tool_counter)
                 {
                     fragments.extend(tool_fragments);
                     current_pos = absolute_tool_start + tool_end_idx + 1; // +1 to skip the ^^^ line
@@ -337,7 +156,7 @@ impl CaretStreamProcessor {
             }
         }
 
-        Ok(fragments)
+        fragments
     }
 
     /// Find the next tool start pattern in the given lines
@@ -359,9 +178,9 @@ impl CaretStreamProcessor {
         lines: &[&str],
         request_id: u64,
         tool_counter: u64,
-    ) -> Result<Option<(Vec<DisplayFragment>, usize)>, UIError> {
+    ) -> Option<(Vec<DisplayFragment>, usize)> {
         if lines.is_empty() {
-            return Ok(None);
+            return None;
         }
 
         // First line should be ^^^tool_name
@@ -391,7 +210,7 @@ impl CaretStreamProcessor {
                 // Parse parameters between start and end
                 let param_lines = &lines[1..end_idx];
                 let param_content = param_lines.join("\n");
-                let params = self.parse_tool_parameters(&param_content)?;
+                let params = self.parse_tool_parameters(&param_content);
 
                 for (name, value) in params {
                     fragments.push(DisplayFragment::ToolParameter {
@@ -404,11 +223,11 @@ impl CaretStreamProcessor {
                 // Add tool end fragment
                 fragments.push(DisplayFragment::ToolEnd { id: tool_id });
 
-                return Ok(Some((fragments, end_idx)));
+                return Some((fragments, end_idx));
             }
         }
 
-        Ok(None)
+        None
     }
     fn process_buffer(&mut self) -> Result<(), UIError> {
         loop {
@@ -676,11 +495,6 @@ impl CaretStreamProcessor {
             let tool_name = caps.get(1).unwrap().as_str();
             self.tool_counter += 1; // Increment first, so first tool gets counter 1
             self.current_tool_id = format!("tool-{}-{}", self.request_id, self.tool_counter);
-            self.current_tool_name = tool_name.to_string();
-
-            // Check if tool is hidden and update state
-            self.current_tool_hidden = (self.hidden_tools)(tool_name);
-
             let tool_id = self.current_tool_id.clone();
             self.send_tool_start(tool_name, &tool_id)?;
             self.state = ParserState::InsideTool;
@@ -695,8 +509,6 @@ impl CaretStreamProcessor {
             let tool_id = self.current_tool_id.clone();
             self.send_tool_end(&tool_id)?;
             self.state = ParserState::OutsideTool;
-            // Clear current tool info
-            self.current_tool_name.clear();
             // Note: Any trailing newlines after this will be buffered and trimmed naturally
         } else if let Some(caps) = self.multiline_start_regex.captures(line) {
             let param_name = caps.get(1).unwrap().as_str().to_string();
@@ -723,7 +535,7 @@ impl CaretStreamProcessor {
         Ok(())
     }
 
-    fn parse_tool_parameters(&self, content: &str) -> Result<Vec<(String, String)>, UIError> {
+    fn parse_tool_parameters(&self, content: &str) -> Vec<(String, String)> {
         let mut params = Vec::new();
         let mut lines = content.lines().peekable();
         while let Some(line) = lines.next() {
@@ -757,221 +569,16 @@ impl CaretStreamProcessor {
                 params.push((param_name.to_string(), content.trim_end().to_string()));
             }
         }
-        Ok(params)
+        params
     }
 
-    /// Emit fragments through this central function that handles filtering and buffering
+    /// Show `fragment` unless it belongs to a hidden tool, as far as the
+    /// tool blocks before it allow
     fn emit_fragment(&mut self, fragment: DisplayFragment) -> Result<(), UIError> {
-        // Filter out tool-related fragments for hidden tools
-        if self.current_tool_hidden {
-            match &fragment {
-                DisplayFragment::ToolName { .. }
-                | DisplayFragment::ToolParameter { .. }
-                | DisplayFragment::ToolOutput { .. }
-                | DisplayFragment::ToolTerminalOutput { .. }
-                | DisplayFragment::ToolTerminal { .. } => {
-                    // Skip tool-related fragments for hidden tools
-                    return Ok(());
-                }
-                DisplayFragment::ToolEnd { .. } => {
-                    // Emit HiddenToolCompleted so UI can handle paragraph breaks
-                    return self
-                        .emit_fragment_to_streaming_state(DisplayFragment::HiddenToolCompleted);
-                }
-                _ => {
-                    // Allow non-tool fragments even when current tool is hidden
-                }
-            }
+        match self.hidden.apply(fragment) {
+            Some(fragment) => self.gate.emit(self.ui.as_ref(), fragment),
+            None => Ok(()),
         }
-
-        self.emit_fragment_to_streaming_state(fragment)
-    }
-
-    /// Send fragment to streaming state machine (handles buffering logic)
-    fn emit_fragment_to_streaming_state(
-        &mut self,
-        fragment: DisplayFragment,
-    ) -> Result<(), UIError> {
-        match &self.streaming_state {
-            StreamingState::Blocked => {
-                // Already blocked, check if this is just whitespace and ignore silently
-                if let DisplayFragment::PlainText(text) = &fragment
-                    && text.trim().is_empty()
-                {
-                    return Ok(());
-                }
-                // Non-whitespace content after blocking - return the blocking error
-                return Err(tool_limit_reached());
-            }
-            StreamingState::PreFirstTool => {
-                // Before first tool, emit everything immediately
-                match &fragment {
-                    DisplayFragment::ToolName { name, .. } => {
-                        // First tool starting - check if it's allowed (should always be allowed)
-                        if !self.filter().allow_tool_at_position(name, 1) {
-                            // First tool denied - block streaming
-                            self.streaming_state = StreamingState::Blocked;
-                            return Err(tool_limit_reached());
-                        }
-                        // Emit the tool name fragment
-                        self.ui.display_fragment(&fragment)?;
-                    }
-                    DisplayFragment::ToolEnd { .. } => {
-                        // Tool ended - emit fragment and check if we should buffer after this tool
-                        self.ui.display_fragment(&fragment)?;
-
-                        // Get the tool name from current_tool_id or extract from somewhere
-                        let tool_name = self.extract_tool_name_from_current_context();
-
-                        if self.filter().allow_content_after_tool(&tool_name, 1) {
-                            // Transition to buffering state
-                            self.streaming_state = StreamingState::BufferingAfterTool {
-                                last_tool_name: tool_name,
-                                buffered_fragments: Vec::new(),
-                            };
-                        } else {
-                            // No content allowed after this tool - block
-                            self.streaming_state = StreamingState::Blocked;
-                        }
-                    }
-                    _ => {
-                        // Regular fragment - emit immediately
-                        self.ui.display_fragment(&fragment)?;
-                    }
-                }
-            }
-            StreamingState::BufferingAfterTool {
-                last_tool_name,
-                buffered_fragments,
-            } => {
-                match &fragment {
-                    DisplayFragment::ToolName { name, .. } => {
-                        // New tool starting - check if it's allowed
-                        let tool_count = self.tool_counter + 1; // Next tool count
-                        if self
-                            .filter()
-                            .allow_tool_at_position(name, tool_count as usize)
-                        {
-                            // Tool allowed - emit all buffered fragments first
-                            let mut buffered = buffered_fragments.clone();
-                            for buffered_fragment in buffered.drain(..) {
-                                self.ui.display_fragment(&buffered_fragment)?;
-                            }
-                            // Then emit the tool name fragment
-                            self.ui.display_fragment(&fragment)?;
-                            // Update state to continue buffering after this tool
-                            self.streaming_state = StreamingState::BufferingAfterTool {
-                                last_tool_name: name.clone(),
-                                buffered_fragments: Vec::new(),
-                            };
-                        } else {
-                            // Tool denied - discard buffered content and block
-                            self.streaming_state = StreamingState::Blocked;
-                            return Err(tool_limit_reached());
-                        }
-                    }
-                    DisplayFragment::ToolEnd { .. } => {
-                        // Tool ended - emit fragment and check if we should continue buffering
-                        self.ui.display_fragment(&fragment)?;
-
-                        let tool_name = last_tool_name.clone();
-                        let tool_count = self.tool_counter as usize;
-
-                        if self
-                            .filter()
-                            .allow_content_after_tool(&tool_name, tool_count)
-                        {
-                            // Continue buffering
-                            self.streaming_state = StreamingState::BufferingAfterTool {
-                                last_tool_name: tool_name,
-                                buffered_fragments: Vec::new(),
-                            };
-                        } else {
-                            // No content allowed after this tool - block
-                            self.streaming_state = StreamingState::Blocked;
-                        }
-                    }
-                    DisplayFragment::ToolParameter { .. } => {
-                        // Tool parameter - emit immediately (we've already decided to allow the tool)
-                        self.ui.display_fragment(&fragment)?;
-                    }
-
-                    DisplayFragment::PlainText(_)
-                    | DisplayFragment::ThinkingText { .. }
-                    | DisplayFragment::ContextDivider { .. } => {
-                        // Text or thinking - buffer it until we know if next tool is allowed
-                        if let StreamingState::BufferingAfterTool {
-                            buffered_fragments, ..
-                        } = &mut self.streaming_state
-                        {
-                            buffered_fragments.push(fragment);
-                        }
-                    }
-                    DisplayFragment::Image { .. } => {
-                        // Image - buffer it until we know if next tool is allowed
-                        if let StreamingState::BufferingAfterTool {
-                            buffered_fragments, ..
-                        } = &mut self.streaming_state
-                        {
-                            buffered_fragments.push(fragment);
-                        }
-                    }
-                    DisplayFragment::ReasoningStarted
-                    | DisplayFragment::ReasoningSummaryStart
-                    | DisplayFragment::ReasoningSummaryDelta(_) => {
-                        // Reasoning summary - buffer it until we know if next tool is allowed
-                        if let StreamingState::BufferingAfterTool {
-                            buffered_fragments, ..
-                        } = &mut self.streaming_state
-                        {
-                            buffered_fragments.push(fragment);
-                        }
-                    }
-                    DisplayFragment::ToolOutput { .. }
-                    | DisplayFragment::ToolTerminalOutput { .. }
-                    | DisplayFragment::ToolTerminalExited { .. }
-                    | DisplayFragment::ToolTerminal { .. } => {
-                        // Tool output - emit immediately (we've already decided to allow the tool)
-                        self.ui.display_fragment(&fragment)?;
-                    }
-
-                    DisplayFragment::ReasoningComplete { .. } => {
-                        // Reasoning complete - buffer it until we know if next tool is allowed
-                        if let StreamingState::BufferingAfterTool {
-                            buffered_fragments, ..
-                        } = &mut self.streaming_state
-                        {
-                            buffered_fragments.push(fragment);
-                        }
-                    }
-                    DisplayFragment::HiddenToolCompleted => {
-                        // Hidden tool completed - emit immediately for UI to handle paragraph breaks
-                        self.ui.display_fragment(&fragment)?;
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Extract tool name from current context (helper method)
-    fn extract_tool_name_from_current_context(&self) -> String {
-        self.current_tool_name.clone()
-    }
-
-    /// Flush any buffered content when streaming completes
-    fn flush_buffered_content(&mut self) -> Result<(), UIError> {
-        if let StreamingState::BufferingAfterTool {
-            buffered_fragments, ..
-        } = &mut self.streaming_state
-        {
-            // Emit all buffered fragments since no more tools are coming
-            for fragment in buffered_fragments.drain(..) {
-                self.ui.display_fragment(&fragment)?;
-            }
-        }
-        Ok(())
     }
 
     fn send_plain_text(&mut self, text: &str) -> Result<(), UIError> {
@@ -1029,12 +636,4 @@ impl CaretStreamProcessor {
             tool_id: tool_id.to_string(),
         })
     }
-}
-
-/// The error that ends the stream once a complete tool block allows no
-/// further text.
-fn tool_limit_reached() -> UIError {
-    UIError::StopStreaming(llm::StopStreaming::new(
-        "Tool limit reached - no additional text after complete tool block allowed",
-    ))
 }
