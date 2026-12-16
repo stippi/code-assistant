@@ -9,6 +9,7 @@ use crate::types::ToolError;
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 pub fn parse_caret_tool_invocations(
     text: &str,
@@ -18,25 +19,19 @@ pub fn parse_caret_tool_invocations(
     registry: &ToolRegistry,
 ) -> Result<(Vec<ToolRequest>, String)> {
     let mut tool_requests = Vec::new();
-    let tool_regex = regex::Regex::new(r"(?m)^\^\^\^([a-zA-Z0-9_]+)$").unwrap();
-    let multiline_start_regex = regex::Regex::new(r"(?m)^([a-zA-Z0-9_]+)\s+---\s*$").unwrap();
-    let multiline_end_regex = regex::Regex::new(r"(?m)^---\s+([a-zA-Z0-9_]+)\s*$").unwrap();
-    let tool_end_regex = regex::Regex::new(r"(?m)^\^\^\^$").unwrap();
+    // The opening fence; whitespace may follow the name, as in the stream
+    // processor
+    let tool_regex = regex::Regex::new(r"(?m)^\^\^\^([a-zA-Z0-9_]+)[^\S\n]*$").unwrap();
 
     let mut remaining_text = text;
     let mut truncation_pos = text.len(); // Default to end of text
     let mut current_offset = 0; // Track position in original text
 
-    while let Some(tool_match) = tool_regex.find(remaining_text) {
+    while let Some(captures) = tool_regex.captures(remaining_text) {
+        let tool_match = captures.get(0).expect("the whole match");
+        let tool_name = captures.get(1).expect("the name group").as_str();
         // Calculate absolute positions in original text
         let tool_start_abs = current_offset + tool_match.start();
-
-        // Extract tool name
-        let tool_name = tool_regex
-            .captures(&remaining_text[tool_match.start()..])
-            .and_then(|caps| caps.get(1))
-            .map(|m| m.as_str())
-            .ok_or_else(|| ToolError::ParseError("Failed to extract tool name".to_string()))?;
 
         // Check filter before processing this tool
         let tool_index = tool_requests.len() + 1;
@@ -52,38 +47,21 @@ pub fn parse_caret_tool_invocations(
             return Err(ToolError::UnknownTool(tool_name.to_string()).into());
         }
 
-        // Find the end of this tool block
+        // The block runs to its closing fence, or to the end of the text
         let tool_start = tool_match.end();
-        let remaining_after_tool = &remaining_text[tool_start..];
-
-        let (tool_content, tool_end_pos, tool_end_abs) =
-            if let Some(end_match) = tool_end_regex.find(remaining_after_tool) {
-                let content = &remaining_after_tool[..end_match.start()];
-                let end_pos = tool_start + end_match.end();
-                let end_abs = current_offset + end_pos;
-                (content, Some(end_pos), end_abs)
-            } else {
-                // No end found, treat rest as tool content
-                let end_abs = text.len();
-                (remaining_after_tool, None, end_abs)
-            };
-
-        // Parse parameters from tool content (returns raw HashMap)
-        let raw_params = parse_caret_tool_parameters_raw(
-            tool_content,
-            &multiline_start_regex,
-            &multiline_end_regex,
-        )?;
+        let block = parse_caret_block(&remaining_text[tool_start..]);
+        let tool_end_pos = block.fence_end.map(|end| tool_start + end);
+        let tool_end_abs = tool_end_pos.map_or(text.len(), |end| current_offset + end);
 
         // Convert parameters to JSON using schema-based approach if tool exists, otherwise use fallback
         let tool_params = if registry.get(tool_name).is_some() {
             // Use schema-based conversion for registered tools
-            convert_params_to_json(tool_name, &raw_params, registry).map_err(|e| {
+            convert_params_to_json(tool_name, &block.params, registry).map_err(|e| {
                 ToolError::ParseError(format!("Error converting caret parameters to JSON: {e}"))
             })?
         } else {
             // Fallback to legacy conversion for unregistered tools (mainly for tests)
-            convert_raw_params_to_json_fallback(&raw_params)
+            convert_raw_params_to_json_fallback(&block.params)
         };
 
         // Generate a unique tool ID: tool-<request_id>-<tool_index_in_request>
@@ -128,85 +106,113 @@ pub fn parse_caret_tool_invocations(
     Ok((tool_requests, truncated_text.to_string()))
 }
 
-fn parse_caret_tool_parameters_raw(
-    content: &str,
-    multiline_start_regex: &regex::Regex,
-    multiline_end_regex: &regex::Regex,
-) -> Result<HashMap<String, Vec<String>>> {
+/// The parameters of a tool block, and where it ends.
+struct CaretBlock {
+    params: HashMap<String, Vec<String>>,
+    /// The end of the closing fence line (before its newline) in the text
+    /// after the opening fence; `None` when the block is not closed
+    fence_end: Option<usize>,
+}
+
+enum BlockState {
+    Parameters,
+    Multiline { name: String, content: String },
+    Array { name: String, elements: Vec<String> },
+}
+
+/// Parse the tool block that `body`, the text after its opening fence,
+/// starts with. A line `^^^` closes the block only between parameters:
+/// inside a multi-line parameter or an array it is part of the value, as
+/// in the stream processor.
+fn parse_caret_block(body: &str) -> CaretBlock {
+    static MULTILINE_START: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^([a-zA-Z0-9_]+)\s+---\s*$").unwrap());
+    static MULTILINE_END: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^---\s+([a-zA-Z0-9_]+)\s*$").unwrap());
+
     let mut params: HashMap<String, Vec<String>> = HashMap::new();
-    let lines: Vec<&str> = content.lines().collect();
-    let mut i = 0;
+    let mut state = BlockState::Parameters;
+    let mut offset = 0;
 
-    while i < lines.len() {
-        let line = lines[i].trim();
+    for raw_line in body.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        // The line without its line ending, like `str::lines`
+        let line = match raw_line.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            None => raw_line,
+        };
 
-        if line.is_empty() {
-            i += 1;
-            continue;
-        }
-
-        // Check for simple key: value parameters
-        if let Some((key, value)) = parse_simple_caret_parameter(line) {
-            // Handle array syntax: key: [
-            if value == "[" {
-                let mut array_content = Vec::new();
-                i += 1;
-
-                // Collect array elements until ]
-                while i < lines.len() {
-                    let array_line = lines[i].trim();
-                    if array_line == "]" {
-                        break;
-                    }
-                    if !array_line.is_empty() {
-                        array_content.push(array_line.to_string());
-                    }
-                    i += 1;
+        state = match state {
+            BlockState::Parameters => {
+                if line.trim_end() == "^^^" {
+                    return CaretBlock {
+                        params,
+                        fence_end: Some(line_start + line.len()),
+                    };
                 }
-
-                params.insert(key, array_content);
-            } else {
-                params.entry(key).or_default().push(value);
-            }
-            i += 1;
-            continue;
-        }
-
-        // Check for multiline parameter start
-        if let Some(caps) = multiline_start_regex.captures(line) {
-            if let Some(param_name) = caps.get(1) {
-                let mut multiline_content = String::new();
-                i += 1;
-
-                // Collect content until end marker
-                while i < lines.len() {
-                    if let Some(end_caps) = multiline_end_regex.captures(lines[i])
-                        && let Some(end_param) = end_caps.get(1)
-                        && end_param.as_str() == param_name.as_str()
-                    {
-                        break;
+                let line = line.trim();
+                if let Some((key, value)) = parse_simple_caret_parameter(line) {
+                    if value == "[" {
+                        BlockState::Array {
+                            name: key,
+                            elements: Vec::new(),
+                        }
+                    } else {
+                        params.entry(key).or_default().push(value);
+                        BlockState::Parameters
                     }
-
-                    if !multiline_content.is_empty() {
-                        multiline_content.push('\n');
+                } else if let Some(captures) = MULTILINE_START.captures(line) {
+                    BlockState::Multiline {
+                        name: captures[1].to_string(),
+                        content: String::new(),
                     }
-                    multiline_content.push_str(lines[i]);
-                    i += 1;
+                } else {
+                    BlockState::Parameters
                 }
-
-                params
-                    .entry(param_name.as_str().to_string())
-                    .or_default()
-                    .push(multiline_content);
             }
-            i += 1;
-            continue;
-        }
-
-        i += 1;
+            BlockState::Multiline { name, mut content } => {
+                let ends_here = MULTILINE_END
+                    .captures(line)
+                    .is_some_and(|captures| captures[1] == name);
+                if ends_here {
+                    params.entry(name).or_default().push(content);
+                    BlockState::Parameters
+                } else {
+                    if !content.is_empty() {
+                        content.push('\n');
+                    }
+                    content.push_str(line);
+                    BlockState::Multiline { name, content }
+                }
+            }
+            BlockState::Array { name, mut elements } => {
+                let element = line.trim();
+                if element == "]" {
+                    params.insert(name, elements);
+                    BlockState::Parameters
+                } else {
+                    if !element.is_empty() {
+                        elements.push(element.to_string());
+                    }
+                    BlockState::Array { name, elements }
+                }
+            }
+        };
     }
 
-    Ok(params)
+    // A value left open runs to the end of the text
+    match state {
+        BlockState::Parameters => {}
+        BlockState::Multiline { name, content } => params.entry(name).or_default().push(content),
+        BlockState::Array { name, elements } => {
+            params.insert(name, elements);
+        }
+    }
+    CaretBlock {
+        params,
+        fence_end: None,
+    }
 }
 
 /// Convert raw parameters to JSON without schema validation (fallback for unregistered tools)

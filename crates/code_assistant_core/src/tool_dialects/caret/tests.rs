@@ -564,3 +564,65 @@ fn test_original_caret_issue_reproduction() -> Result<()> {
 
     Ok(())
 }
+
+/// The tool requests and the stored answer the caret dialect makes of `text`.
+fn extract(text: &str) -> Result<(Vec<crate::tools::ToolRequest>, String)> {
+    let response = LLMResponse {
+        content: vec![ContentBlock::new_text(text)],
+        usage: Usage::zero(),
+        rate_limit_info: None,
+        stop_reason: None,
+    };
+    let (requests, stored) = crate::tool_dialects::dialect_for(ToolSyntax::Caret)
+        .extract_requests(&response, 123, 0, &crate::tools::test_registry())?;
+    let stored = stored
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    Ok((requests, stored))
+}
+
+#[test]
+fn a_fence_line_inside_a_multiline_parameter_is_content() -> Result<()> {
+    let text = concat!(
+        "Writing the doc:\n",
+        "^^^write_file\n",
+        "project: test\n",
+        "path: syntax.md\n",
+        "content ---\n",
+        "A block:\n",
+        "^^^read_files\n",
+        "paths: [\n",
+        "a\n",
+        "]\n",
+        "^^^\n",
+        "The end.\n",
+        "--- content\n",
+        "^^^\n",
+    );
+    let (requests, stored) = extract(text)?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].name, "write_file");
+    assert_eq!(
+        requests[0].input["content"],
+        "A block:\n^^^read_files\npaths: [\na\n]\n^^^\nThe end."
+    );
+    assert_eq!(stored, text.trim_end());
+    Ok(())
+}
+
+#[test]
+fn fences_with_trailing_whitespace_open_and_close_a_block() -> Result<()> {
+    let text = "^^^read_files  \nproject: test\npaths: [\na.rs\n]\n^^^ \t\nAfter.";
+    let (requests, stored) = extract(text)?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].name, "read_files");
+    assert_eq!(requests[0].input["paths"], serde_json::json!(["a.rs"]));
+    // Text after the last block is cut off as after any read
+    assert_eq!(stored, text.strip_suffix("\nAfter.").unwrap());
+    Ok(())
+}
