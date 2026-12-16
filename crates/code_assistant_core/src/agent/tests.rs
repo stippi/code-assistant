@@ -2840,6 +2840,215 @@ async fn test_image_limit_rejection_compacts_within_the_named_limit() -> Result<
     Ok(())
 }
 
+/// An agent whose project "shots" holds two PNG files, for runs that view
+/// images with `view_images`.
+fn image_viewing_agent(
+    responses: Vec<Result<LLMResponse, anyhow::Error>>,
+) -> Result<(Agent, MockLLMProvider, Arc<MockUI>, tempfile::TempDir)> {
+    let dir = tempdir()?;
+    for name in ["first.png", "second.png"] {
+        image::RgbImage::new(2, 2).save(dir.path().join(name))?;
+    }
+    let mock_llm = MockLLMProvider::new(responses);
+    let mock_llm_ref = mock_llm.clone();
+    let project_manager = MockProjectManager::default().with_project_path(
+        "shots",
+        dir.path().to_path_buf(),
+        Box::new(Explorer::new(dir.path().to_path_buf())),
+    );
+    let ui = Arc::new(MockUI::default());
+    let components = AgentComponents::new(
+        Box::new(mock_llm),
+        Arc::new(project_manager),
+        Arc::new(create_command_executor_mock()),
+        ui.clone(),
+        Box::new(NoOpStatePersistence),
+        crate::tools::test_registry(),
+    );
+    let session_config = SessionConfig {
+        init_path: Some(dir.path().to_path_buf()),
+        initial_project: String::new(),
+        tool_syntax: ToolSyntax::Native,
+        use_diff_blocks: false,
+        sandbox_policy: SandboxPolicy::DangerFullAccess,
+        ..SessionConfig::default()
+    };
+    let mut agent = Agent::new(components, session_config);
+    agent.disable_naming_reminders();
+    agent.set_test_session_metadata(
+        "session-1".to_string(),
+        SessionModelConfig::new_for_tests("test-model".to_string()),
+    );
+    Ok((agent, mock_llm_ref, ui, dir))
+}
+
+fn view_image_response(id: &str, path: &str) -> LLMResponse {
+    create_test_response(
+        id,
+        "view_images",
+        serde_json::json!({ "project": "shots", "paths": [path] }),
+        "Looking at it",
+    )
+}
+
+/// Images anywhere in a request: attachments and tool results.
+fn images_in(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|message| match &message.content {
+            MessageContent::Structured(blocks) => blocks
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::Image { .. } => 1,
+                    ContentBlock::ToolResult { content, .. } => content.images().len(),
+                    _ => 0,
+                })
+                .sum(),
+            MessageContent::Text(_) => 0,
+        })
+        .sum()
+}
+
+/// How often the note for an image left out for a text-only model appears.
+fn no_image_notes(messages: &[Message]) -> usize {
+    format!("{messages:?}")
+        .matches("[Image omitted: this model does not take images]")
+        .count()
+}
+
+fn no_image_input() -> anyhow::Error {
+    anyhow::anyhow!(
+        "Invalid request: Invalid content type. image_url is only supported by certain models."
+    )
+}
+
+/// A model without image input rejects a request that carries an image.
+/// The same request goes again with a note in place of the image, without
+/// compaction; later images of the run are left out without another
+/// rejection. The history keeps the images.
+#[tokio::test]
+async fn test_a_model_without_image_input_gets_the_request_without_images() -> Result<()> {
+    let (mut agent, mock_llm, _ui, _dir) = image_viewing_agent(vec![
+        Ok(idle_response()),
+        Ok(view_image_response("view-2", "second.png")),
+        Err(no_image_input()),
+        Ok(view_image_response("view-1", "first.png")),
+    ])?;
+    agent.append_message(Message::new_user("What do the screenshots show?"))?;
+
+    agent.run_single_iteration().await?;
+
+    let requests = mock_llm.get_requests();
+    assert_eq!(requests.len(), 4, "view, rejected, again without, view");
+    assert_eq!(images_in(&requests[1].messages), 1);
+    assert_eq!(no_image_notes(&requests[1].messages), 0);
+    // The same request again, the image replaced by the note.
+    assert_eq!(images_in(&requests[2].messages), 0);
+    assert_eq!(no_image_notes(&requests[2].messages), 1);
+    assert_eq!(requests[2].messages.len(), requests[1].messages.len());
+    // The second image is left out right away.
+    assert_eq!(images_in(&requests[3].messages), 0);
+    assert_eq!(no_image_notes(&requests[3].messages), 2);
+
+    let history = agent.message_history_for_tests();
+    assert!(!history.iter().any(|message| message.is_compaction_summary));
+    assert_eq!(
+        images_in(&agent.render_tool_results_in_messages()),
+        0,
+        "left out until the run ends"
+    );
+    Ok(())
+}
+
+/// A new run tries images once more (another model may run it); the
+/// stored tool results still hold them.
+#[tokio::test]
+async fn test_a_new_run_sends_images_again() -> Result<()> {
+    let (mut agent, mock_llm, _ui, _dir) = image_viewing_agent(vec![
+        Ok(idle_response()),
+        Ok(idle_response()),
+        Err(no_image_input()),
+        Ok(view_image_response("view-1", "first.png")),
+    ])?;
+    agent.append_message(Message::new_user("What does the screenshot show?"))?;
+    agent.run_single_iteration().await?;
+
+    agent.append_message(Message::new_user("And now?"))?;
+    agent.run_single_iteration().await?;
+
+    let requests = mock_llm.get_requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(images_in(&requests[2].messages), 0);
+    assert_eq!(
+        images_in(&requests[3].messages),
+        1,
+        "the next run tries again"
+    );
+    Ok(())
+}
+
+/// Rejected again although the request carried no image, the turn fails
+/// with the provider's error.
+#[tokio::test]
+async fn test_a_rejection_without_images_fails_the_turn() -> Result<()> {
+    let (mut agent, mock_llm, _ui, _dir) =
+        image_viewing_agent(vec![Err(no_image_input()), Err(no_image_input())])?;
+    agent.append_message(user_message_with_images("What is on this?", 1))?;
+
+    let error = agent.run_single_iteration().await.unwrap_err();
+
+    assert!(error.to_string().contains("image_url is only supported"));
+    let requests = mock_llm.get_requests();
+    assert_eq!(requests.len(), 2, "sent again once");
+    assert_eq!(images_in(&requests[1].messages), 0);
+    Ok(())
+}
+
+/// The user learns that the model did not get the images they attached.
+#[tokio::test]
+async fn test_the_user_learns_that_attached_images_were_left_out() -> Result<()> {
+    let (mut agent, _mock_llm, ui, _dir) =
+        image_viewing_agent(vec![Ok(idle_response()), Err(no_image_input())])?;
+    agent.append_message(user_message_with_images("What is on this?", 1))?;
+
+    agent.run_single_iteration().await?;
+
+    assert!(ui.events().iter().any(|event| matches!(
+        event,
+        UiEvent::ShowTransientStatus { message } if message.contains("does not take images")
+    )));
+    Ok(())
+}
+
+/// A compaction in a run that left images out carries none either.
+#[tokio::test]
+async fn test_a_compaction_after_leaving_images_out_carries_none() -> Result<()> {
+    let mut near_the_limit = create_test_response(
+        "list-1",
+        "list_projects",
+        serde_json::json!({}),
+        "Checking projects",
+    );
+    near_the_limit.usage.input_tokens = 95;
+    let (mut agent, mock_llm) = compaction_test_agent(vec![
+        Ok(idle_response()),
+        Ok(text_response("handoff text")),
+        Ok(near_the_limit),
+        Err(no_image_input()),
+    ]);
+    agent.set_test_image_limit(10);
+    agent.append_message(user_message_with_images("What is on this?", 1))?;
+
+    agent.run_single_iteration().await?;
+
+    let requests = mock_llm.get_requests();
+    assert_eq!(requests.len(), 4, "rejected, again without, handoff, retry");
+    assert!(message_text(&requests[3].messages[0]).starts_with("<handoff>"));
+    assert_eq!(images_in(&requests[2].messages), 0);
+    assert_eq!(no_image_notes(&requests[2].messages), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_compacts_before_a_queued_image_reaches_the_image_limit() -> Result<()> {
     let (mut agent, mock_llm) =
