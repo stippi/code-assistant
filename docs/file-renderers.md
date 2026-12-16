@@ -36,8 +36,10 @@ switches between them and **Text**, which every text file has. Images
   style (`SelectionFormat::SourceAcrossStyles`). A selection of some cells
   of a table copies just those cells (`shared/copied_tables.rs`): the text
   view writes the whole table with the other cells empty, and the copy
-  drops the empty rows and columns. Cmd/Ctrl-C does the same everywhere in
-  the window (`main_screen/selection_guard.rs`).
+  drops the empty rows and columns. Only a table spelled as the text view
+  writes it (a delimiter row of `:--`, `:-:`, `--:`) is touched, so a table
+  in a code block stays as it is, unless it is spelled exactly so. Cmd/Ctrl-C
+  does the same everywhere in the window (`main_screen/selection_guard.rs`).
 - **The selection stays in the panel.** The window has one text selection
   that runs through all selectable text, so a drag from the chat could go on
   selecting this file. A layer over the right panel holds back the pointer
