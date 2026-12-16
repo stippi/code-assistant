@@ -359,8 +359,16 @@ impl OllamaClient {
         let mut chunk_stream = crate::streaming::HttpChunkStream::new(response)
             .with_first_chunk_timeout(utils::STREAM_IDLE_TIMEOUT);
         let mut lines = LineReader::new(&mut chunk_stream);
-        while let Some(line) = lines.next_line().await? {
-            if let Ok(chunk_response) = serde_json::from_str::<OllamaResponse>(&line) {
+        /// Take one line of the stream into the response.
+        fn process_line(
+            line: &str,
+            content_blocks: &mut Vec<ContentBlock>,
+            tool_counter: &mut u32,
+            final_eval_counts: &mut (u32, u32),
+            streaming_callback: &StreamingCallback,
+            request_id: u64,
+        ) -> Result<()> {
+            if let Ok(chunk_response) = serde_json::from_str::<OllamaResponse>(line) {
                 debug!("Received stream event '{line}'");
                 if let Some(error) = &chunk_response.error {
                     warn!("Stream error: {line}");
@@ -405,7 +413,7 @@ impl OllamaClient {
                 // Handle tool calls - only collect complete tool calls from the response
                 if let Some(chunk_tool_calls) = chunk_response.message.tool_calls {
                     for tool_call in &chunk_tool_calls {
-                        tool_counter += 1;
+                        *tool_counter += 1;
                         let tool_id = format!("tool-{request_id}-{tool_counter}");
 
                         // Create tool block immediately
@@ -433,7 +441,7 @@ impl OllamaClient {
 
                 // Update eval counts from the final response
                 if chunk_response.done {
-                    final_eval_counts =
+                    *final_eval_counts =
                         (chunk_response.prompt_eval_count, chunk_response.eval_count);
 
                     // Complete any active blocks
@@ -448,6 +456,26 @@ impl OllamaClient {
                 }
             } else {
                 warn!("Failed to parse chunk line '{}'", line);
+            }
+            Ok(())
+        }
+
+        while let Some(line) = lines.next_line().await? {
+            let processed = process_line(
+                &line,
+                &mut content_blocks,
+                &mut tool_counter,
+                &mut final_eval_counts,
+                streaming_callback,
+                request_id,
+            );
+            match processed {
+                Ok(()) => {}
+                Err(e) if crate::is_stop_streaming(&e) => {
+                    debug!("Stopping the stream early ({e:#})");
+                    break;
+                }
+                Err(e) => return Err(e),
             }
         }
 

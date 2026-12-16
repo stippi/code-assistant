@@ -1733,3 +1733,132 @@ async fn test_ollama_stream_error_is_a_provider_error() {
         "{error:#}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A callback that stops the stream keeps the answer so far
+// ---------------------------------------------------------------------------
+
+/// A callback that ends the stream once the text has said "STOP", like a
+/// text tool dialect after a complete tool block, and the text it saw.
+fn stopping_callback() -> (StreamingCallback, Arc<Mutex<String>>) {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let callback: StreamingCallback = Box::new({
+        let seen = seen.clone();
+        move |chunk: &StreamingChunk| {
+            if let StreamingChunk::Text(text) = chunk {
+                let mut seen = seen.lock().unwrap();
+                if seen.contains("STOP") {
+                    return Err(crate::StopStreaming::new("text after the tool block").into());
+                }
+                seen.push_str(text);
+            }
+            Ok(())
+        }
+    });
+    (callback, seen)
+}
+
+/// The text blocks of `response`, joined.
+fn response_text(response: &LLMResponse) -> String {
+    response
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every client stops reading when the callback says so and returns what
+/// streamed until then (the refused chunk included, as the clients keep a
+/// chunk before they hand it on), without sending the request again.
+#[tokio::test]
+async fn test_every_client_stops_where_the_callback_says() -> Result<()> {
+    type Client = fn(String) -> Box<dyn LLMProvider>;
+    let anthropic = {
+        let mut events = vec![
+            message_start(),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello STOP"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " refused"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " never"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ];
+        events.extend(message_end());
+        events
+    };
+    let chat = vec![
+        chat_chunk(json!({"role": "assistant", "content": "Hello STOP"}), None),
+        chat_chunk(json!({"content": " refused"}), None),
+        chat_chunk(json!({"content": " never"}), None),
+        chat_chunk(json!({}), Some("stop")),
+    ];
+    let vertex = vec![
+        vertex_chunk("Hello STOP"),
+        vertex_chunk(" refused"),
+        vertex_chunk(" never"),
+    ];
+    let responses = vec![
+        json!({"type": "response.created", "response": {"id": "resp_1"}}),
+        json!({"type": "response.output_item.added",
+            "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hello STOP"}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": " refused"}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": " never"}),
+        json!({"type": "response.output_item.done",
+            "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Hello STOP refused never"}]}}),
+        json!({"type": "response.completed",
+            "response": {"id": "resp_1", "status": "completed", "output": []}}),
+    ];
+    let ollama = vec![
+        json!({"message": {"role": "assistant", "content": "Hello STOP"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": " refused"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": " never"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": ""}, "done": true}),
+    ];
+
+    let cases: Vec<(&str, Vec<serde_json::Value>, Client)> = vec![
+        ("anthropic", anthropic, |url| {
+            Box::new(AnthropicClient::new("sk".into(), "claude-test".into(), url))
+        }),
+        ("chat completions", chat, |url| {
+            Box::new(crate::OpenAIClient::new("sk".into(), "gpt-4o".into(), url))
+        }),
+        ("vertex", vertex, |url| {
+            Box::new(crate::VertexClient::new(
+                "key".into(),
+                "gemini-test".into(),
+                url,
+            ))
+        }),
+        ("responses", responses, |url| {
+            Box::new(crate::OpenAIResponsesClient::new(
+                "sk".into(),
+                "gpt-5".into(),
+                url,
+            ))
+        }),
+    ];
+    for (name, events, client) in cases {
+        let (url, requests) = create_scripted_sse_server(vec![events.clone(), events]).await;
+        let (callback, seen) = stopping_callback();
+        let response = client(url)
+            .send_message(hello_request(), Some(&callback))
+            .await?;
+        assert_eq!(response_text(&response), "Hello STOP refused", "{name}");
+        assert_eq!(*seen.lock().unwrap(), "Hello STOP", "{name}");
+        assert_eq!(requests.lock().unwrap().len(), 1, "{name}");
+    }
+
+    let (url, requests) = create_scripted_server(vec![ollama], |event| format!("{event}\n")).await;
+    let (callback, seen) = stopping_callback();
+    let response = crate::OllamaClient::new("llama-test".into(), url)
+        .send_message(hello_request(), Some(&callback))
+        .await?;
+    assert_eq!(response_text(&response), "Hello STOP refused", "ollama");
+    assert_eq!(*seen.lock().unwrap(), "Hello STOP", "ollama");
+    assert_eq!(requests.lock().unwrap().len(), 1, "ollama");
+    Ok(())
+}

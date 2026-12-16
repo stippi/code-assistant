@@ -464,7 +464,14 @@ impl OpenAIResponsesClient {
             SseReader::new(chunk_stream).record(self.recorder.as_ref(), Recorded::Lines);
         let mut stream = ResponseStream::new(Some(callback));
         while let Some(data) = reader.next_data().await? {
-            process_event(&mut stream, &data)?;
+            if let Err(e) = process_event(&mut stream, &data) {
+                if !crate::is_stop_streaming(&e) {
+                    return Err(e);
+                }
+                debug!("Stopping the stream early ({e:#})");
+                stream.stop();
+                break;
+            }
         }
 
         // The stream may end without `response.completed`.

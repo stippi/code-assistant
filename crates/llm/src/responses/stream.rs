@@ -75,6 +75,15 @@ struct ReasoningState {
     finished: bool,
 }
 
+/// The text of the message being streamed, kept until its item arrives in
+/// final form, so a stream that is stopped early keeps it.
+#[derive(Debug)]
+struct StreamedMessage {
+    id: String,
+    text: String,
+    phase: Option<MessagePhase>,
+}
+
 /// The response a stream of events builds up, forwarding its deltas to the
 /// callback.
 ///
@@ -94,6 +103,7 @@ pub(crate) struct ResponseStream<'a> {
     refusal: Option<String>,
     /// Why the response stopped early (`response.incomplete`).
     incomplete_reason: Option<String>,
+    message: Option<StreamedMessage>,
 }
 
 impl<'a> ResponseStream<'a> {
@@ -108,6 +118,7 @@ impl<'a> ResponseStream<'a> {
             reasoning: ReasoningState::default(),
             refusal: None,
             incomplete_reason: None,
+            message: None,
         }
     }
 
@@ -128,6 +139,11 @@ impl<'a> ResponseStream<'a> {
             }
             "response.output_text.delta" => {
                 if let Some(delta) = event.delta {
+                    if let Some(message) = &mut self.message
+                        && event.item_id.as_ref().is_none_or(|id| *id == message.id)
+                    {
+                        message.text.push_str(&delta);
+                    }
                     self.emit(StreamingChunk::Text(delta))?;
                 }
             }
@@ -222,6 +238,25 @@ impl<'a> ResponseStream<'a> {
         Ok(())
     }
 
+    /// End the response where the stream was stopped (the callback returned
+    /// [`crate::StopStreaming`]): keep the text of the message being
+    /// streamed and close the reasoning, without calling the callback again.
+    pub(crate) fn stop(&mut self) {
+        self.callback = None;
+        if let Some(message) = self.message.take()
+            && !message.text.is_empty()
+        {
+            self.content.push(ContentBlock::Text {
+                text: message.text,
+                phase: message.phase,
+                start_time: self.block_start_times.get(&message.id).copied(),
+                end_time: Some(SystemTime::now()),
+            });
+        }
+        // Without a callback, closing the reasoning cannot fail.
+        let _ = self.finish();
+    }
+
     /// The refusal to report instead of the streamed content, if any.
     pub(crate) fn refusal(&self) -> Option<ProviderRefusal> {
         refusal_error(
@@ -270,6 +305,14 @@ impl<'a> ResponseStream<'a> {
                 call_id: field("call_id"),
             };
             self.active_function_calls.insert(item_id, info);
+        } else if item_type == "message" {
+            self.message = Some(StreamedMessage {
+                id: item_id,
+                text: String::new(),
+                phase: item
+                    .get("phase")
+                    .and_then(|phase| serde_json::from_value(phase.clone()).ok()),
+            });
         } else if item_type == "reasoning" {
             // Track the reasoning item ID for proper round-trip preservation
             self.reasoning.reasoning_block_id = Some(item_id);
@@ -322,6 +365,13 @@ impl<'a> ResponseStream<'a> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|message| message.id == item_id)
+        {
+            self.message = None;
+        }
         let output_item: OutputItem = serde_json::from_value(item)?;
         if let Some(refusal) = output_refusal(std::slice::from_ref(&output_item)) {
             self.refusal = Some(refusal);

@@ -906,9 +906,21 @@ impl OpenAIResponsesWsClient {
                             warn!("Response failed: {}", text);
                             return Err(failed_event_error(event.response.as_ref()));
                         }
-                        _ => match stream.handle(event)? {
-                            Progress::Streaming => {}
-                            Progress::Completed => {
+                        _ => match stream.handle(event) {
+                            Err(e) if crate::is_stop_streaming(&e) => {
+                                // The response goes on on the server; the
+                                // connection is retired before it serves the
+                                // next request (`progress.finished` stays false).
+                                debug!("Stopping the stream early ({e:#})");
+                                stream.stop();
+                                if let Some(cb) = streaming_callback {
+                                    cb(&StreamingChunk::StreamingComplete)?;
+                                }
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                            Ok(Progress::Streaming) => {}
+                            Ok(Progress::Completed) => {
                                 // Terminal: the socket is clean for the next
                                 // request, whatever the callback does with the
                                 // completion notice.
@@ -926,7 +938,7 @@ impl OpenAIResponsesWsClient {
 
                                 break; // Done with this response
                             }
-                            Progress::Incomplete => {
+                            Ok(Progress::Incomplete) => {
                                 progress.finished = true;
                                 if let Some(refusal) = stream.refusal() {
                                     return Err(refusal.into());
