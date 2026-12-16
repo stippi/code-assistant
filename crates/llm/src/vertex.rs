@@ -1,6 +1,9 @@
 use crate::{
-    ApiError, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
-    recording::APIRecorder, types::*, utils,
+    ApiError, CallbackRef, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
+    recording::APIRecorder,
+    streaming::{Recorded, SseReader},
+    types::*,
+    utils,
 };
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -194,6 +197,9 @@ struct VertexResponse {
     #[serde(rename = "responseId")]
     #[allow(dead_code)]
     response_id: Option<String>,
+    /// Sent in place of a chunk when the answer fails after it started.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -646,7 +652,7 @@ pub fn sanitize_google_schema(schema: &serde_json::Value) -> serde_json::Value {
 }
 
 fn emit_vertex_input_json_snapshot(
-    callback: &StreamingCallback,
+    callback: CallbackRef<'_>,
     tool: &ActiveVertexToolCall,
     input: &serde_json::Value,
 ) -> Result<()> {
@@ -657,7 +663,7 @@ fn emit_vertex_input_json_snapshot(
     })
 }
 
-fn emit_vertex_tool_start(callback: &StreamingCallback, tool: &ActiveVertexToolCall) -> Result<()> {
+fn emit_vertex_tool_start(callback: CallbackRef<'_>, tool: &ActiveVertexToolCall) -> Result<()> {
     callback(&StreamingChunk::InputJson {
         content: String::new(),
         tool_name: Some(tool.name.clone()),
@@ -690,7 +696,7 @@ fn start_vertex_tool_call(
     request_id: u64,
     name: String,
     thought_signature: Option<String>,
-    callback: &StreamingCallback,
+    callback: CallbackRef<'_>,
 ) -> Result<usize> {
     finish_last_block(&mut state.content_blocks);
 
@@ -750,7 +756,7 @@ fn handle_vertex_function_call(
     thought_signature: Option<String>,
     state: &mut VertexStreamingState,
     request_id: u64,
-    callback: &StreamingCallback,
+    callback: CallbackRef<'_>,
 ) -> Result<()> {
     let has_name = function_call
         .name
@@ -825,7 +831,7 @@ fn handle_vertex_function_call(
 
 fn finish_open_vertex_tool_calls(
     state: &mut VertexStreamingState,
-    callback: &StreamingCallback,
+    callback: CallbackRef<'_>,
 ) -> Result<()> {
     for tool in &mut state.active_tool_calls {
         if tool.completed {
@@ -1205,9 +1211,12 @@ impl VertexClient {
     ) -> Result<LLMResponse> {
         let policy = self.retry_policy;
         let mut attempts = 0;
+        let output = utils::OutputTracker::default();
+        let tracking_callback = streaming_callback.map(|cb| output.track(cb.as_ref()));
 
         loop {
-            match if let Some(callback) = streaming_callback {
+            output.reset();
+            match if let Some(callback) = &tracking_callback {
                 self.try_send_request_streaming(request, request_id, callback)
                     .await
             } else {
@@ -1218,8 +1227,9 @@ impl VertexClient {
                     return Ok(response);
                 }
                 Err(e) => {
-                    utils::handle_retryable_error::<VertexRateLimitInfo>(
+                    utils::retry_unless_streamed::<VertexRateLimitInfo>(
                         e,
+                        output.streamed_output(),
                         attempts,
                         &policy,
                         streaming_callback,
@@ -1307,7 +1317,7 @@ impl VertexClient {
         &self,
         request: &VertexRequest,
         request_id: u64,
-        streaming_callback: &StreamingCallback,
+        streaming_callback: CallbackRef<'_>,
     ) -> Result<(LLMResponse, VertexRateLimitInfo)> {
         let mut request_json = serde_json::to_value(request)?;
 
@@ -1381,163 +1391,125 @@ impl VertexClient {
         &self,
         chunk_stream: &mut dyn crate::streaming::ChunkStream,
         request_id: u64,
-        callback: &StreamingCallback,
+        callback: CallbackRef<'_>,
     ) -> Result<LLMResponse> {
         let mut state = VertexStreamingState::new();
-        let mut line_buffer = String::new();
 
-        // Helper function to process SSE lines
-        let process_sse_line = |line: &str,
-                                state: &mut VertexStreamingState,
-                                callback: &StreamingCallback,
-                                request_id: u64,
-                                recorder: &Option<APIRecorder>|
+        // Take the payload of one SSE event into the response.
+        let process_event = |data: &str,
+                             state: &mut VertexStreamingState,
+                             callback: CallbackRef<'_>,
+                             request_id: u64|
          -> Result<()> {
-            if let Some(data) = line.strip_prefix("data: ") {
-                debug!("Received data line: {}", data);
-                // Record the chunk if recorder is available
-                if let Some(recorder) = recorder {
-                    recorder.record_chunk(data)?;
+            debug!("Received data line: {}", data);
+            if let Ok(response) = serde_json::from_str::<VertexResponse>(data) {
+                if let Some(error) = &response.error {
+                    warn!("Stream error: {data}");
+                    return Err(utils::stream_error(error).into());
                 }
-                if let Ok(response) = serde_json::from_str::<VertexResponse>(data) {
-                    // Remember a blocked prompt or a filtered candidate; the
-                    // end of the stream decides whether it replaces the answer.
-                    if let Some(block) = response.block() {
-                        state.block = Some(block);
-                    }
-                    // Always update usage metadata if present (including final responses)
-                    if let Some(usage_metadata) = response.usage_metadata {
-                        state.last_usage = Some(usage_metadata);
-                    }
-                    // Process candidates and their content parts if present
-                    if let Some(candidate) = response.candidates.first() {
-                        for part in &candidate.content.parts {
-                            if let Some(text) = &part.text {
-                                // Check if this is a thinking part
-                                if part.thought == Some(true) {
-                                    // Check if we can extend the last thinking block or need to create a new one
-                                    match state.content_blocks.last_mut() {
-                                        Some(ContentBlock::Thinking {
-                                            thinking,
-                                            signature,
-                                            ..
-                                        }) => {
-                                            // Extend existing thinking block
-                                            thinking.push_str(text);
-                                            // Update signature if provided
-                                            if let Some(new_signature) = &part.thought_signature {
-                                                *signature = new_signature.clone();
-                                            }
-                                        }
-                                        _ => {
-                                            // Complete the previous block if it exists
-                                            finish_last_block(&mut state.content_blocks);
-
-                                            // Create new thinking block
-                                            state.content_blocks.push(ContentBlock::Thinking {
-                                                thinking: text.clone(),
-                                                signature: part
-                                                    .thought_signature
-                                                    .clone()
-                                                    .unwrap_or_default(),
-                                                start_time: Some(SystemTime::now()),
-                                                end_time: None,
-                                            });
+                // Remember a blocked prompt or a filtered candidate; the
+                // end of the stream decides whether it replaces the answer.
+                if let Some(block) = response.block() {
+                    state.block = Some(block);
+                }
+                // Always update usage metadata if present (including final responses)
+                if let Some(usage_metadata) = response.usage_metadata {
+                    state.last_usage = Some(usage_metadata);
+                }
+                // Process candidates and their content parts if present
+                if let Some(candidate) = response.candidates.first() {
+                    for part in &candidate.content.parts {
+                        if let Some(text) = &part.text {
+                            // Check if this is a thinking part
+                            if part.thought == Some(true) {
+                                // Check if we can extend the last thinking block or need to create a new one
+                                match state.content_blocks.last_mut() {
+                                    Some(ContentBlock::Thinking {
+                                        thinking,
+                                        signature,
+                                        ..
+                                    }) => {
+                                        // Extend existing thinking block
+                                        thinking.push_str(text);
+                                        // Update signature if provided
+                                        if let Some(new_signature) = &part.thought_signature {
+                                            *signature = new_signature.clone();
                                         }
                                     }
-                                    // Stream thinking content
-                                    callback(&StreamingChunk::Thinking(text.clone()))?;
-                                } else {
-                                    // Check if we can extend the last text block or need to create a new one
-                                    match state.content_blocks.last_mut() {
-                                        Some(ContentBlock::Text {
-                                            text: last_text, ..
-                                        }) => {
-                                            // Extend existing text block
-                                            last_text.push_str(text);
-                                        }
-                                        _ => {
-                                            finish_last_block(&mut state.content_blocks);
+                                    _ => {
+                                        // Complete the previous block if it exists
+                                        finish_last_block(&mut state.content_blocks);
 
-                                            // Create new text block
-                                            state.content_blocks.push(ContentBlock::Text {
-                                                text: text.clone(),
-                                                phase: None,
-                                                start_time: Some(SystemTime::now()),
-                                                end_time: None,
-                                            });
-                                        }
+                                        // Create new thinking block
+                                        state.content_blocks.push(ContentBlock::Thinking {
+                                            thinking: text.clone(),
+                                            signature: part
+                                                .thought_signature
+                                                .clone()
+                                                .unwrap_or_default(),
+                                            start_time: Some(SystemTime::now()),
+                                            end_time: None,
+                                        });
                                     }
-                                    // Regular text content
-                                    callback(&StreamingChunk::Text(text.clone()))?;
                                 }
-                            } else if let Some(function_call) = &part.function_call {
-                                handle_vertex_function_call(
-                                    function_call,
-                                    part.thought_signature.clone(),
-                                    state,
-                                    request_id,
-                                    callback,
-                                )?;
+                                // Stream thinking content
+                                callback(&StreamingChunk::Thinking(text.clone()))?;
+                            } else {
+                                // Check if we can extend the last text block or need to create a new one
+                                match state.content_blocks.last_mut() {
+                                    Some(ContentBlock::Text {
+                                        text: last_text, ..
+                                    }) => {
+                                        // Extend existing text block
+                                        last_text.push_str(text);
+                                    }
+                                    _ => {
+                                        finish_last_block(&mut state.content_blocks);
+
+                                        // Create new text block
+                                        state.content_blocks.push(ContentBlock::Text {
+                                            text: text.clone(),
+                                            phase: None,
+                                            start_time: Some(SystemTime::now()),
+                                            end_time: None,
+                                        });
+                                    }
+                                }
+                                // Regular text content
+                                callback(&StreamingChunk::Text(text.clone()))?;
                             }
+                        } else if let Some(function_call) = &part.function_call {
+                            handle_vertex_function_call(
+                                function_call,
+                                part.thought_signature.clone(),
+                                state,
+                                request_id,
+                                callback,
+                            )?;
                         }
                     }
-                } else {
-                    warn!("Failed to parse Vertex response from data: {}", data);
                 }
-            } else if line.len() > 1 {
-                warn!("Received line without 'data' prefix: {}", line);
+            } else {
+                warn!("Failed to parse Vertex response from data: {}", data);
             }
             Ok(())
         };
 
-        let mut utf8 = crate::streaming::Utf8Decoder::default();
-        while let Some(chunk) = chunk_stream.next_chunk().await? {
-            let chunk_str = utf8.decode(&chunk)?;
-
-            for c in chunk_str.chars() {
-                if c == '\n' {
-                    if !line_buffer.is_empty() {
-                        match process_sse_line(
-                            &line_buffer,
-                            &mut state,
-                            callback,
-                            request_id,
-                            &self.recorder,
-                        ) {
-                            Ok(()) => {
-                                line_buffer.clear();
-                                continue;
-                            }
-                            Err(e) if e.to_string().contains("Tool limit reached") => {
-                                debug!(
-                                    "Tool limit reached, stopping streaming early. Collected {} blocks so far",
-                                    state.content_blocks.len()
-                                );
-
-                                finish_last_block(&mut state.content_blocks);
-
-                                line_buffer.clear(); // Make sure we stop processing
-                                break; // Exit chunk processing loop early
-                            }
-                            Err(e) => return Err(e), // Propagate other errors
-                        }
-                    }
-                } else {
-                    line_buffer.push(c);
+        let mut reader =
+            SseReader::new(chunk_stream).record(self.recorder.as_ref(), Recorded::Payloads);
+        while let Some(data) = reader.next_data().await? {
+            match process_event(&data, &mut state, callback, request_id) {
+                Ok(()) => {}
+                Err(e) if crate::is_stop_streaming(&e) => {
+                    debug!(
+                        "Stopping the stream early ({e:#}). Collected {} blocks so far",
+                        state.content_blocks.len()
+                    );
+                    finish_last_block(&mut state.content_blocks);
+                    break;
                 }
+                Err(e) => return Err(e),
             }
-        }
-
-        // Process any remaining data in the buffer
-        if !line_buffer.is_empty() {
-            process_sse_line(
-                &line_buffer,
-                &mut state,
-                callback,
-                request_id,
-                &self.recorder,
-            )?;
         }
 
         finish_open_vertex_tool_calls(&mut state, callback)?;

@@ -20,6 +20,9 @@ pub enum ToolStatus {
 pub enum UIError {
     #[error("IO error: {0}")]
     IOError(#[from] std::io::Error),
+    /// End the stream and keep the answer so far (see [`llm::StopStreaming`]).
+    #[error(transparent)]
+    StopStreaming(#[from] llm::StopStreaming),
 }
 
 /// Fragments for display in UI components

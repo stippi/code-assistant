@@ -1,6 +1,7 @@
 use crate::{
     ApiError, ApiErrorContext, CallbackRef, ProviderRefusal, RateLimitHandler, RetryPolicy,
     StreamingCallback, StreamingChunk,
+    responses::error::response_error,
     retry::{FailedAfterOutput, RetriesExhausted},
 };
 use anyhow::Result;
@@ -256,19 +257,57 @@ pub async fn check_response_error<T: RateLimitHandler + std::fmt::Debug + Send +
         return Err(refusal.into());
     }
 
-    let error = match status {
-        StatusCode::TOO_MANY_REQUESTS => ApiError::RateLimit(response_text),
-        StatusCode::UNAUTHORIZED => ApiError::Authentication(response_text),
-        StatusCode::BAD_REQUEST => ApiError::InvalidRequest(response_text),
-        status if status.is_server_error() => ApiError::ServiceError(response_text),
-        _ => ApiError::Unknown(format!("Status {status}: {response_text}")),
-    };
-
     Err(ApiErrorContext {
-        error,
+        error: status_error(status, response_text),
         rate_limits: Some(rate_limits),
     }
     .into())
+}
+
+/// The provider error an HTTP status stands for; `message` says what failed.
+fn status_error(status: StatusCode, message: String) -> ApiError {
+    match status {
+        StatusCode::TOO_MANY_REQUESTS => ApiError::RateLimit(message),
+        StatusCode::UNAUTHORIZED => ApiError::Authentication(message),
+        StatusCode::BAD_REQUEST => ApiError::InvalidRequest(message),
+        status if status.is_server_error() => ApiError::ServiceError(message),
+        _ => ApiError::Unknown(format!("Status {status}: {message}")),
+    }
+}
+
+/// The provider error in the `error` of an object a provider streams in
+/// place of an event, after the response started with status 200:
+/// - a numeric `code` or `status` is an HTTP status (Vertex
+///   `{"code": 429, "status": "RESOURCE_EXHAUSTED", ...}`, OpenRouter
+///   `{"code": 502, ...}`) and is classified like one;
+/// - else a `type` / `code` name (Chat Completions
+///   `{"type": "server_error", ...}`) goes through the Responses table,
+///   [`response_error`];
+/// - a bare message (Ollama `{"error": "..."}`) names nothing that blames
+///   the request, so it counts as a failure on the server's side.
+///
+/// The error is returned without rate limit context: a stream carries no
+/// `retry-after`.
+pub(crate) fn stream_error(error: &serde_json::Value) -> ApiError {
+    let text = |name: &str| {
+        error
+            .get(name)
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+    };
+    let message = match error {
+        serde_json::Value::String(message) => return ApiError::ServiceError(message.clone()),
+        _ if !text("message").is_empty() => text("message").to_string(),
+        _ => error.to_string(),
+    };
+    let status = ["code", "status"]
+        .into_iter()
+        .filter_map(|name| error.get(name)?.as_u64())
+        .find_map(|code| StatusCode::from_u16(u16::try_from(code).ok()?).ok());
+    match status {
+        Some(status) => status_error(status, message),
+        None => response_error(text("type"), text("code"), &message),
+    }
 }
 
 /// The refusal in the body of a rejected request, when the provider's content
@@ -573,6 +612,75 @@ mod tests {
         ] {
             assert!(content_filter_refusal(body).is_none(), "{body}");
         }
+    }
+
+    /// Error objects in a stream are classified like the HTTP error of the
+    /// same kind.
+    #[test]
+    fn stream_errors_are_classified_like_http_errors() {
+        use serde_json::json;
+        let kind = |error: serde_json::Value| match stream_error(&error) {
+            ApiError::RateLimit(m) => ("rate limit", m),
+            ApiError::ServiceError(m) => ("service", m),
+            ApiError::Overloaded(m) => ("overloaded", m),
+            ApiError::InvalidRequest(m) => ("invalid", m),
+            ApiError::Authentication(m) => ("auth", m),
+            other => ("other", other.to_string()),
+        };
+        // Vertex
+        assert_eq!(
+            kind(json!({"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"})),
+            ("rate limit", "Quota exceeded".to_string())
+        );
+        assert_eq!(
+            kind(json!({"code": 503, "message": "The model is overloaded."})).0,
+            "service"
+        );
+        assert_eq!(
+            kind(json!({"code": 400, "message": "Request contains an invalid argument."})).0,
+            "invalid"
+        );
+        // OpenRouter
+        assert_eq!(
+            kind(json!({"code": 502, "message": "Provider down"})).0,
+            "service"
+        );
+        // Chat Completions
+        assert_eq!(
+            kind(
+                json!({"message": "The server had an error", "type": "server_error",
+                "param": null, "code": null})
+            ),
+            (
+                "service",
+                "server_error: The server had an error".to_string()
+            )
+        );
+        assert_eq!(
+            kind(json!({"message": "Slow down", "type": "rate_limit_error", "code": "slow_down"}))
+                .0,
+            "rate limit"
+        );
+        assert_eq!(
+            kind(
+                json!({"message": "Too long", "type": "invalid_request_error",
+                "code": "context_length_exceeded"})
+            ),
+            (
+                "invalid",
+                "invalid_request_error (context_length_exceeded): Too long".to_string()
+            )
+        );
+        // Ollama
+        assert_eq!(
+            kind(json!("model runner has unexpectedly stopped")),
+            (
+                "service",
+                "model runner has unexpectedly stopped".to_string()
+            )
+        );
+        // Nothing to go by
+        assert_eq!(kind(json!({})), ("service", "{}".to_string()));
     }
 
     #[derive(Debug)]

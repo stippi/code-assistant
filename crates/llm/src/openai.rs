@@ -1,6 +1,6 @@
 use crate::{
-    ApiError, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
-    openai_responses::refusal_error, types::*, utils,
+    ApiError, CallbackRef, LLMProvider, RateLimitHandler, StreamingCallback, StreamingChunk,
+    responses::output::refusal_error, types::*, utils,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -154,9 +154,14 @@ struct OpenAIResponseMessage {
 
 #[derive(Debug, Deserialize)]
 struct OpenAIStreamResponse {
+    #[serde(default)]
     choices: Vec<OpenAIStreamChoice>,
     #[serde(default)]
     usage: Option<OpenAIUsage>,
+    /// Sent in place of (OpenAI) or along with (OpenRouter) a chunk when the
+    /// answer fails after it started.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -687,9 +692,12 @@ impl OpenAIClient {
     ) -> Result<LLMResponse> {
         let policy = self.retry_policy;
         let mut attempts = 0;
+        let output = utils::OutputTracker::default();
+        let tracking_callback = streaming_callback.map(|cb| output.track(cb.as_ref()));
 
         loop {
-            let result = if let Some(callback) = streaming_callback {
+            output.reset();
+            let result = if let Some(callback) = &tracking_callback {
                 self.try_send_request_streaming(request, callback).await
             } else {
                 self.try_send_request(request).await
@@ -701,8 +709,9 @@ impl OpenAIClient {
                     return Ok(response);
                 }
                 Err(e) => {
-                    utils::handle_retryable_error::<OpenAIRateLimitInfo>(
+                    utils::retry_unless_streamed::<OpenAIRateLimitInfo>(
                         e,
+                        output.streamed_output(),
                         attempts,
                         &policy,
                         streaming_callback,
@@ -765,7 +774,7 @@ impl OpenAIClient {
     async fn try_send_request_streaming(
         &self,
         request: &OpenAIRequest,
-        streaming_callback: &StreamingCallback,
+        streaming_callback: CallbackRef<'_>,
     ) -> Result<(LLMResponse, OpenAIRateLimitInfo)> {
         let mut request_json = serde_json::to_value(request.clone().into_streaming())?;
 
@@ -812,84 +821,59 @@ impl OpenAIClient {
     /// usable came back.
     async fn process_chunk_stream(
         chunk_stream: &mut dyn crate::streaming::ChunkStream,
-        streaming_callback: &StreamingCallback,
+        streaming_callback: CallbackRef<'_>,
     ) -> Result<LLMResponse> {
         let mut content_blocks: Vec<ContentBlock> = Vec::new();
         let mut current_tool: Option<OpenAIToolCallDelta> = None;
         let mut stop = StreamStop::default();
 
-        let mut line_buffer = String::new();
         let mut usage = None;
 
-        fn process_chunk(
-            chunk: &[u8],
-            line_buffer: &mut String,
+        fn process_event(
+            data: &str,
             content_blocks: &mut Vec<ContentBlock>,
             current_tool: &mut Option<OpenAIToolCallDelta>,
-            callback: &StreamingCallback,
+            callback: CallbackRef<'_>,
             usage: &mut Option<OpenAIUsage>,
             stop: &mut StreamStop,
         ) -> Result<()> {
-            let chunk_str = std::str::from_utf8(chunk)?;
+            if let Ok(chunk_response) = serde_json::from_str::<OpenAIStreamResponse>(data) {
+                debug!("Received stream event: '{}'", data);
+                if let Some(error) = &chunk_response.error {
+                    warn!("Stream error: {data}");
+                    return Err(utils::stream_error(error).into());
+                }
 
-            for c in chunk_str.chars() {
-                if c == '\n' {
-                    if !line_buffer.is_empty() {
-                        match process_sse_line(
-                            line_buffer,
-                            content_blocks,
-                            current_tool,
-                            callback,
-                            usage,
-                            stop,
-                        ) {
-                            Ok(()) => {
-                                line_buffer.clear();
-                                continue;
-                            }
-                            Err(e) if e.to_string().contains("Tool limit reached") => {
-                                debug!("Tool limit reached, stopping streaming early");
-
-                                line_buffer.clear(); // Make sure we stop processing
-                                break; // Exit chunk processing loop early
-                            }
-                            Err(e) => return Err(e), // Propagate other errors
-                        }
+                if let Some(delta) = chunk_response.choices.first() {
+                    // Shown only when nothing else was answered; see
+                    // `StreamStop::refusal`.
+                    if let Some(refusal) = &delta.delta.refusal {
+                        stop.refusal.push_str(refusal);
                     }
-                } else {
-                    line_buffer.push(c);
-                }
-            }
-            Ok(())
-        }
-
-        fn process_sse_line(
-            line: &str,
-            content_blocks: &mut Vec<ContentBlock>,
-            current_tool: &mut Option<OpenAIToolCallDelta>,
-            callback: &StreamingCallback,
-            usage: &mut Option<OpenAIUsage>,
-            stop: &mut StreamStop,
-        ) -> Result<()> {
-            if let Some(data) = line.strip_prefix("data: ") {
-                // Skip "[DONE]" message
-                if data == "[DONE]" {
-                    return Ok(());
-                }
-
-                if let Ok(chunk_response) = serde_json::from_str::<OpenAIStreamResponse>(data) {
-                    debug!("Received stream event: '{}'", data);
-
-                    if let Some(delta) = chunk_response.choices.first() {
-                        // Shown only when nothing else was answered; see
-                        // `StreamStop::refusal`.
-                        if let Some(refusal) = &delta.delta.refusal {
-                            stop.refusal.push_str(refusal);
-                        }
-                        // Handle reasoning_content streaming (Z.ai/DeepSeek-style)
-                        if let Some(reasoning) = &delta.delta.reasoning_content
-                            && !reasoning.is_empty()
+                    // Handle reasoning_content streaming (Z.ai/DeepSeek-style)
+                    if let Some(reasoning) = &delta.delta.reasoning_content
+                        && !reasoning.is_empty()
+                    {
+                        // Add or extend thinking block
+                        if let Some(ContentBlock::Thinking { thinking, .. }) =
+                            content_blocks.last_mut()
                         {
+                            thinking.push_str(reasoning);
+                        } else {
+                            content_blocks.push(ContentBlock::Thinking {
+                                thinking: reasoning.clone(),
+                                signature: String::new(),
+                                start_time: Some(std::time::SystemTime::now()),
+                                end_time: None,
+                            });
+                        }
+                        callback(&StreamingChunk::Thinking(reasoning.clone()))?;
+                    }
+
+                    // Handle reasoning/thinking streaming (Groq-specific with channel)
+                    if let Some(reasoning) = &delta.delta.reasoning {
+                        // Check if this is analysis channel (thinking content)
+                        if delta.delta.channel.as_deref() == Some("analysis") {
                             // Add or extend thinking block
                             if let Some(ContentBlock::Thinking { thinking, .. }) =
                                 content_blocks.last_mut()
@@ -904,219 +888,188 @@ impl OpenAIClient {
                                 });
                             }
                             callback(&StreamingChunk::Thinking(reasoning.clone()))?;
-                        }
-
-                        // Handle reasoning/thinking streaming (Groq-specific with channel)
-                        if let Some(reasoning) = &delta.delta.reasoning {
-                            // Check if this is analysis channel (thinking content)
-                            if delta.delta.channel.as_deref() == Some("analysis") {
-                                // Add or extend thinking block
-                                if let Some(ContentBlock::Thinking { thinking, .. }) =
-                                    content_blocks.last_mut()
-                                {
-                                    thinking.push_str(reasoning);
-                                } else {
-                                    content_blocks.push(ContentBlock::Thinking {
-                                        thinking: reasoning.clone(),
-                                        signature: String::new(),
-                                        start_time: Some(std::time::SystemTime::now()),
-                                        end_time: None,
-                                    });
-                                }
-                                callback(&StreamingChunk::Thinking(reasoning.clone()))?;
+                        } else {
+                            // Treat as regular content if not analysis channel
+                            if let Some(ContentBlock::Text { text, .. }) = content_blocks.last_mut()
+                            {
+                                text.push_str(reasoning);
                             } else {
-                                // Treat as regular content if not analysis channel
-                                if let Some(ContentBlock::Text { text, .. }) =
-                                    content_blocks.last_mut()
-                                {
-                                    text.push_str(reasoning);
-                                } else {
-                                    content_blocks.push(ContentBlock::Text {
-                                        text: reasoning.clone(),
-                                        phase: None,
+                                content_blocks.push(ContentBlock::Text {
+                                    text: reasoning.clone(),
+                                    phase: None,
+                                    start_time: Some(std::time::SystemTime::now()),
+                                    end_time: None,
+                                });
+                            }
+                            callback(&StreamingChunk::Text(reasoning.clone()))?;
+                        }
+                    }
+
+                    // Handle content streaming
+                    if let Some(content) = &delta.delta.content {
+                        // Skip empty content (some providers send empty content with finish_reason)
+                        if !content.is_empty() {
+                            // Add or extend text block
+                            if let Some(ContentBlock::Text { text, .. }) = content_blocks.last_mut()
+                            {
+                                text.push_str(content);
+                            } else {
+                                content_blocks.push(ContentBlock::Text {
+                                    text: content.clone(),
+                                    phase: None,
+                                    start_time: Some(std::time::SystemTime::now()),
+                                    end_time: None,
+                                });
+                            }
+                            callback(&StreamingChunk::Text(content.clone()))?;
+                        }
+                    }
+
+                    // Handle tool calls
+                    if let Some(tool_calls) = &delta.delta.tool_calls {
+                        for tool_call in tool_calls {
+                            if let Some(function) = &tool_call.function {
+                                if tool_call.id.is_some() {
+                                    // New tool call - complete previous one if exists
+                                    if let Some(_prev_tool) = current_tool.take() {
+                                        // Complete the previous tool block
+                                        if let Some(ContentBlock::ToolUse { end_time, .. }) =
+                                            content_blocks.last_mut()
+                                        {
+                                            *end_time = Some(std::time::SystemTime::now());
+                                        }
+                                    }
+
+                                    // Create new tool block immediately
+                                    let tool_id = tool_call.id.clone().unwrap_or_default();
+                                    let tool_name = function.name.clone().unwrap_or_default();
+
+                                    content_blocks.push(ContentBlock::ToolUse {
+                                        id: tool_id.clone(),
+                                        name: tool_name.clone(),
+                                        input: serde_json::Value::Object(serde_json::Map::new()),
+                                        thought_signature: None,
                                         start_time: Some(std::time::SystemTime::now()),
                                         end_time: None,
                                     });
-                                }
-                                callback(&StreamingChunk::Text(reasoning.clone()))?;
-                            }
-                        }
 
-                        // Handle content streaming
-                        if let Some(content) = &delta.delta.content {
-                            // Skip empty content (some providers send empty content with finish_reason)
-                            if !content.is_empty() {
-                                // Add or extend text block
-                                if let Some(ContentBlock::Text { text, .. }) =
-                                    content_blocks.last_mut()
-                                {
-                                    text.push_str(content);
-                                } else {
-                                    content_blocks.push(ContentBlock::Text {
-                                        text: content.clone(),
-                                        phase: None,
-                                        start_time: Some(std::time::SystemTime::now()),
-                                        end_time: None,
-                                    });
-                                }
-                                callback(&StreamingChunk::Text(content.clone()))?;
-                            }
-                        }
+                                    // Store the new tool call for argument updates
+                                    *current_tool = Some(tool_call.clone());
 
-                        // Handle tool calls
-                        if let Some(tool_calls) = &delta.delta.tool_calls {
-                            for tool_call in tool_calls {
-                                if let Some(function) = &tool_call.function {
-                                    if tool_call.id.is_some() {
-                                        // New tool call - complete previous one if exists
-                                        if let Some(_prev_tool) = current_tool.take() {
-                                            // Complete the previous tool block
-                                            if let Some(ContentBlock::ToolUse {
-                                                end_time, ..
-                                            }) = content_blocks.last_mut()
-                                            {
-                                                *end_time = Some(std::time::SystemTime::now());
-                                            }
+                                    // If this tool call has complete arguments (Groq style), stream them immediately
+                                    if let Some(args) = &function.arguments
+                                        && !args.is_empty()
+                                    {
+                                        // Update the tool block with complete arguments
+                                        if let Some(ContentBlock::ToolUse { input, .. }) =
+                                            content_blocks.last_mut()
+                                        {
+                                            *input =
+                                                serde_json::from_str(args).unwrap_or_else(|_| {
+                                                    serde_json::Value::String(args.clone())
+                                                });
                                         }
 
-                                        // Create new tool block immediately
-                                        let tool_id = tool_call.id.clone().unwrap_or_default();
-                                        let tool_name = function.name.clone().unwrap_or_default();
+                                        callback(&StreamingChunk::InputJson {
+                                            content: args.clone(),
+                                            tool_name: Some(tool_name),
+                                            tool_id: Some(tool_id),
+                                        })?;
+                                    }
+                                } else if let Some(curr_tool) = current_tool {
+                                    // Update existing tool (incremental OpenAI style)
+                                    if let Some(args) = &function.arguments
+                                        && let Some(ref mut curr_func) = curr_tool.function
+                                    {
+                                        // Store previous arguments for diffing
+                                        let prev_args = curr_func
+                                            .arguments
+                                            .as_ref()
+                                            .unwrap_or(&String::new())
+                                            .clone();
 
-                                        content_blocks.push(ContentBlock::ToolUse {
-                                            id: tool_id.clone(),
-                                            name: tool_name.clone(),
-                                            input: serde_json::Value::Object(serde_json::Map::new()),
-                                            thought_signature: None,
-                                            start_time: Some(std::time::SystemTime::now()),
-                                            end_time: None,
-                                        });
+                                        // Update arguments
+                                        curr_func.arguments = Some(prev_args.clone() + args);
 
-                                        // Store the new tool call for argument updates
-                                        *current_tool = Some(tool_call.clone());
-
-                                        // If this tool call has complete arguments (Groq style), stream them immediately
-                                        if let Some(args) = &function.arguments
-                                            && !args.is_empty()
+                                        // Try to parse the accumulated arguments as JSON
+                                        // Only update the tool block if it's valid JSON
+                                        if let Some(ContentBlock::ToolUse { input, .. }) =
+                                            content_blocks.last_mut()
                                         {
-                                            // Update the tool block with complete arguments
-                                            if let Some(ContentBlock::ToolUse { input, .. }) =
-                                                content_blocks.last_mut()
+                                            let full_args = &curr_func.arguments.as_ref().unwrap();
+                                            if let Ok(parsed_json) = serde_json::from_str(full_args)
                                             {
-                                                *input = serde_json::from_str(args).unwrap_or_else(
-                                                    |_| serde_json::Value::String(args.clone()),
-                                                );
+                                                *input = parsed_json;
                                             }
-
-                                            callback(&StreamingChunk::InputJson {
-                                                content: args.clone(),
-                                                tool_name: Some(tool_name),
-                                                tool_id: Some(tool_id),
-                                            })?;
+                                            // If JSON is invalid, keep the previous valid state
+                                            // Don't update input with partial/invalid JSON
                                         }
-                                    } else if let Some(curr_tool) = current_tool {
-                                        // Update existing tool (incremental OpenAI style)
-                                        if let Some(args) = &function.arguments
-                                            && let Some(ref mut curr_func) = curr_tool.function
-                                        {
-                                            // Store previous arguments for diffing
-                                            let prev_args = curr_func
-                                                .arguments
+
+                                        // Stream the JSON input to the callback
+                                        callback(&StreamingChunk::InputJson {
+                                            content: args.clone(),
+                                            tool_name: curr_tool
+                                                .function
                                                 .as_ref()
-                                                .unwrap_or(&String::new())
-                                                .clone();
-
-                                            // Update arguments
-                                            curr_func.arguments = Some(prev_args.clone() + args);
-
-                                            // Try to parse the accumulated arguments as JSON
-                                            // Only update the tool block if it's valid JSON
-                                            if let Some(ContentBlock::ToolUse { input, .. }) =
-                                                content_blocks.last_mut()
-                                            {
-                                                let full_args =
-                                                    &curr_func.arguments.as_ref().unwrap();
-                                                if let Ok(parsed_json) =
-                                                    serde_json::from_str(full_args)
-                                                {
-                                                    *input = parsed_json;
-                                                }
-                                                // If JSON is invalid, keep the previous valid state
-                                                // Don't update input with partial/invalid JSON
-                                            }
-
-                                            // Stream the JSON input to the callback
-                                            callback(&StreamingChunk::InputJson {
-                                                content: args.clone(),
-                                                tool_name: curr_tool
-                                                    .function
-                                                    .as_ref()
-                                                    .and_then(|f| f.name.clone()),
-                                                tool_id: curr_tool.id.clone(),
-                                            })?;
-                                        }
+                                                .and_then(|f| f.name.clone()),
+                                            tool_id: curr_tool.id.clone(),
+                                        })?;
                                     }
                                 }
                             }
                         }
+                    }
 
-                        // Handle completion
-                        if let Some(reason) = &delta.finish_reason {
-                            stop.finish_reason = Some(reason.clone());
-                            let now = std::time::SystemTime::now();
+                    // Handle completion
+                    if let Some(reason) = &delta.finish_reason {
+                        stop.finish_reason = Some(reason.clone());
+                        let now = std::time::SystemTime::now();
 
-                            // Complete any active tool
-                            if current_tool.take().is_some()
-                                && let Some(ContentBlock::ToolUse { end_time, .. }) =
-                                    content_blocks.last_mut()
-                            {
+                        // Complete any active tool
+                        if current_tool.take().is_some()
+                            && let Some(ContentBlock::ToolUse { end_time, .. }) =
+                                content_blocks.last_mut()
+                        {
+                            *end_time = Some(now);
+                        }
+
+                        // Complete any active text/thinking block
+                        match content_blocks.last_mut() {
+                            Some(ContentBlock::Text { end_time, .. })
+                            | Some(ContentBlock::Thinking { end_time, .. }) => {
                                 *end_time = Some(now);
                             }
-
-                            // Complete any active text/thinking block
-                            match content_blocks.last_mut() {
-                                Some(ContentBlock::Text { end_time, .. })
-                                | Some(ContentBlock::Thinking { end_time, .. }) => {
-                                    *end_time = Some(now);
-                                }
-                                _ => {}
-                            }
+                            _ => {}
                         }
                     }
-                    // Capture usage data from final chunk
-                    if let Some(chunk_usage) = chunk_response.usage {
-                        *usage = Some(chunk_usage);
-                    }
-                } else {
-                    warn!("Failed to parse stream event: '{}'", data);
                 }
+                // Capture usage data from final chunk
+                if let Some(chunk_usage) = chunk_response.usage {
+                    *usage = Some(chunk_usage);
+                }
+            } else {
+                warn!("Failed to parse stream event: '{}'", data);
             }
             Ok(())
         }
 
-        let mut utf8 = crate::streaming::Utf8Decoder::default();
-        while let Some(chunk) = chunk_stream.next_chunk().await? {
-            process_chunk(
-                utf8.decode(&chunk)?.as_bytes(),
-                &mut line_buffer,
+        let mut reader = crate::streaming::SseReader::new(chunk_stream);
+        while let Some(data) = reader.next_data().await? {
+            match process_event(
+                &data,
                 &mut content_blocks,
                 &mut current_tool,
                 streaming_callback,
                 &mut usage,
                 &mut stop,
-            )?;
-        }
-
-        // Process any remaining data in the buffer
-        if !line_buffer.is_empty() {
-            process_sse_line(
-                &line_buffer,
-                &mut content_blocks,
-                &mut current_tool,
-                streaming_callback,
-                &mut usage,
-                &mut stop,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(e) if crate::is_stop_streaming(&e) => {
+                    debug!("Stopping the stream early ({e:#})");
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         // A refused or filtered answer can end without content; report why

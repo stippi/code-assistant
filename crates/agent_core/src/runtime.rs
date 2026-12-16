@@ -962,9 +962,12 @@ impl AgentRuntime {
             let mut processor_guard = processor
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Stream processor mutex poisoned: {e}"))?;
-            processor_guard
-                .process(chunk)
-                .map_err(|e| anyhow::anyhow!("Failed to process streaming chunk: {e}"))
+            processor_guard.process(chunk).map_err(|e| match e {
+                // Passed on typed: the client stops reading and keeps the
+                // answer so far.
+                UIError::StopStreaming(stop) => anyhow::Error::from(stop),
+                e => anyhow::anyhow!("Failed to process streaming chunk: {e}"),
+            })
         });
 
         // Send message to LLM provider
@@ -1248,16 +1251,7 @@ impl AgentRuntime {
                 continue;
             }
             if let Some(usage) = &message.usage {
-                // All token categories of the last request occupy the context
-                // window: input and cache-write tokens are both part of the
-                // prompt, cache-read tokens were replayed from the cache into
-                // the prompt, and the output tokens become part of the prompt
-                // on the next request.
-                let used_tokens = usage
-                    .input_tokens
-                    .saturating_add(usage.cache_creation_input_tokens)
-                    .saturating_add(usage.cache_read_input_tokens)
-                    .saturating_add(usage.output_tokens);
+                let used_tokens = usage.context_tokens();
                 if used_tokens > 0 {
                     return Ok(Some(used_tokens as f32 / limit as f32));
                 }
