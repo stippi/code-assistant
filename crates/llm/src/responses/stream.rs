@@ -9,7 +9,7 @@ use crate::types::*;
 use crate::{CallbackRef, StreamingChunk};
 use anyhow::Result;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 /// One event of a streamed response, as an SSE `data:` payload or a
@@ -58,6 +58,8 @@ pub(crate) enum Progress {
 struct FunctionCallInfo {
     name: String,
     call_id: String,
+    /// The arguments streamed so far.
+    arguments: String,
 }
 
 /// State tracking for reasoning during streaming
@@ -97,7 +99,10 @@ pub(crate) struct ResponseStream<'a> {
     content: Vec<ContentBlock>,
     usage: Usage,
     response_id: Option<String>,
+    /// Function calls whose item has not arrived in final form yet.
     active_function_calls: HashMap<String, FunctionCallInfo>,
+    /// The ids of the items that arrived in final form.
+    done_items: HashSet<String>,
     block_start_times: HashMap<String, SystemTime>,
     reasoning: ReasoningState,
     /// The model's refusal text, when it declined to answer.
@@ -119,6 +124,7 @@ impl<'a> ResponseStream<'a> {
             usage: Usage::zero(),
             response_id: None,
             active_function_calls: HashMap::new(),
+            done_items: HashSet::new(),
             block_start_times: HashMap::new(),
             reasoning: ReasoningState::default(),
             refusal: None,
@@ -190,6 +196,7 @@ impl<'a> ResponseStream<'a> {
                 {
                     self.usage = usage;
                 }
+                self.keep_cut_items(event.response.as_ref())?;
                 return Ok(Progress::Incomplete);
             }
             "response.completed" => {
@@ -224,8 +231,8 @@ impl<'a> ResponseStream<'a> {
 
     /// Close the streamed reasoning: announce its end and keep a summary
     /// whose reasoning item never arrived in final form. Runs at
-    /// `response.completed`; call it also when the stream ends, which may
-    /// end without that event. Closes the reasoning once.
+    /// `response.completed` and `response.incomplete`; call it also when the
+    /// stream ends, which may end without either. Closes the reasoning once.
     pub(crate) fn finish(&mut self) -> Result<()> {
         if self.reasoning.finished {
             return Ok(());
@@ -268,6 +275,13 @@ impl<'a> ResponseStream<'a> {
     pub(crate) fn stop(&mut self) {
         self.callback = None;
         self.stopped = true;
+        self.keep_open_message();
+        // Without a callback, closing the reasoning cannot fail.
+        let _ = self.finish();
+    }
+
+    /// Keep the text of the message being streamed, if it has any.
+    fn keep_open_message(&mut self) {
         if let Some(message) = self.message.take()
             && !message.text.is_empty()
         {
@@ -278,8 +292,47 @@ impl<'a> ResponseStream<'a> {
                 end_time: Some(SystemTime::now()),
             });
         }
-        // Without a callback, closing the reasoning cannot fail.
-        let _ = self.finish();
+    }
+
+    /// Keep the items `response.incomplete` cut off: those its output lists
+    /// in their partial form, the others as far as they were streamed.
+    /// Items that already arrived in final form are not kept again. A
+    /// function call keeps its arguments as text when they do not parse.
+    fn keep_cut_items(&mut self, response: Option<&serde_json::Value>) -> Result<()> {
+        let listed = response
+            .and_then(|response| response.get("output"))
+            .and_then(|output| output.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for item in listed {
+            let done = item
+                .get("id")
+                .and_then(|id| id.as_str())
+                .is_some_and(|id| self.done_items.contains(id));
+            // Only the kinds of item a stream makes content of.
+            if !done && serde_json::from_value::<OutputItem>(item.clone()).is_ok() {
+                self.on_output_item_done(item)?;
+            }
+        }
+        self.finish()?;
+        self.keep_open_message();
+
+        let now = SystemTime::now();
+        let mut calls: Vec<_> = self.active_function_calls.drain().collect();
+        calls.sort_by_key(|(id, _)| self.block_start_times.get(id).copied());
+        for (id, call) in calls {
+            let input = serde_json::from_str(&call.arguments)
+                .unwrap_or(serde_json::Value::String(call.arguments));
+            self.content.push(ContentBlock::ToolUse {
+                id: call.call_id,
+                name: call.name,
+                input,
+                thought_signature: None,
+                start_time: self.block_start_times.get(&id).copied(),
+                end_time: Some(now),
+            });
+        }
+        Ok(())
     }
 
     /// Take an event that arrives after [`Self::stop`]: only the usage the
@@ -352,6 +405,7 @@ impl<'a> ResponseStream<'a> {
             let info = FunctionCallInfo {
                 name: field("name"),
                 call_id: field("call_id"),
+                arguments: String::new(),
             };
             self.active_function_calls.insert(item_id, info);
         } else if item_type == "message" {
@@ -398,11 +452,18 @@ impl<'a> ResponseStream<'a> {
         item_id: Option<&str>,
         delta: String,
     ) -> Result<()> {
-        let info = item_id.and_then(|id| self.active_function_calls.get(id));
+        let info = item_id.and_then(|id| self.active_function_calls.get_mut(id));
+        let (tool_name, tool_id) = match info {
+            Some(info) => {
+                info.arguments.push_str(&delta);
+                (Some(info.name.clone()), Some(info.call_id.clone()))
+            }
+            None => (None, None),
+        };
         let chunk = StreamingChunk::InputJson {
             content: delta,
-            tool_name: info.map(|info| info.name.clone()),
-            tool_id: info.map(|info| info.call_id.clone()),
+            tool_name,
+            tool_id,
         };
         self.emit(chunk)
     }
@@ -414,6 +475,8 @@ impl<'a> ResponseStream<'a> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        self.done_items.insert(item_id.clone());
+        self.active_function_calls.remove(&item_id);
         if self
             .message
             .as_ref()
