@@ -39,19 +39,52 @@ impl SessionService {
 
     /// Hand a browser to the user (`true`) or back to the agent. While the
     /// user has it, the agent's browser tools refuse to act on it.
+    ///
+    /// The session's agent is told when control changes hands, as a
+    /// notification (see [`crate::session::monitor`]): taking control
+    /// reaches a running agent at its next step (an idle one learns of it
+    /// when a browser tool refuses); handing back also starts a turn when
+    /// the session is idle, so an agent waiting for the user goes on. A
+    /// sub-agent's browser sends nothing; its next browser call says that
+    /// the user had it.
     pub async fn set_browser_control(
         &self,
         session_id: String,
         key: BrowserKey,
         user: bool,
     ) -> Result<()> {
-        self.call_control(move |ctx| async move {
-            session_browsers(&ctx, &session_id)
-                .await
-                .ok_or_else(|| anyhow!("Session {session_id} not loaded"))?
-                .set_user_control(&key, user)
-        })
-        .await
+        let notice = self
+            .call_control({
+                let session_id = session_id.clone();
+                let key = key.clone();
+                move |ctx| async move {
+                    session_browsers(&ctx, &session_id)
+                        .await
+                        .ok_or_else(|| anyhow!("Session {session_id} not loaded"))?
+                        .set_user_control(&key, user)
+                }
+            })
+            .await?;
+        let Some(notice) = notice else {
+            return Ok(());
+        };
+        let own_agent = key.sub_agent.is_none()
+            && crate::persistence::layout::sub_agent_parent(&session_id).is_none();
+        if !own_agent {
+            return Ok(());
+        }
+        if user {
+            self.call_session(session_id.clone(), move |ctx| async move {
+                let manager = ctx.manager.lock().await;
+                if manager.get_session(&session_id).is_some() {
+                    manager.queue_notification_while_running(&session_id, &notice)?;
+                }
+                Ok(())
+            })
+            .await
+        } else {
+            self.inject_notification(session_id, notice).await
+        }
     }
 }
 

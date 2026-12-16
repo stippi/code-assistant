@@ -43,6 +43,11 @@ Decisions taken while building:
   when the last viewer lets go, unless the agent used it again meanwhile.
 - **Input** is forwarded only after "Take control"; the address bar and
   back/forward/reload work in that mode too.
+- **Telling the agent**: "Take control" and "Hand back" reach the session's
+  agent as notifications (`[browser taken over] <profile>`,
+  `[browser handed back] <profile>`, see `session::monitor`). Taking control
+  is queued for a running agent only; handing back also starts a turn in an
+  idle session, so an agent that waited for the user goes on.
 - **Auto-switch**: when the agent opens its first browser in a session, an
   open panel switches to the browser view; a closed panel stays closed.
 
