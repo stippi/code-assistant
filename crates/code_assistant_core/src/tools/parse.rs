@@ -5,7 +5,7 @@
 use crate::types::ToolError;
 use anyhow::Result;
 use fs_explorer::FileReplacement;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Represents a parsed path with optional line ranges
 #[derive(Debug, Clone)]
@@ -16,73 +16,60 @@ pub struct PathWithLineRange {
 }
 
 impl PathWithLineRange {
-    /// Parse a path string that may contain line ranges like "file.txt:10-20"
+    /// Parse a path that may end in a line range: `file.txt:10-20`,
+    /// `file.txt:15`, `file.txt:-20` or `file.txt:10-`.
+    ///
+    /// Only a suffix of that form after the last colon is a range; any other
+    /// colon belongs to the path (`notes/12:30 meeting.md`, a drive letter
+    /// like `C:\src`).
     pub fn parse(path_str: &str) -> Result<Self, ToolError> {
-        // Check if the path contains a colon (not part of Windows drive letter)
-        if let Some(colon_pos) = path_str.rfind(':') {
-            // Skip Windows drive letter (e.g., C:)
-            if colon_pos > 1
-                || (colon_pos == 1 && !path_str.chars().next().unwrap().is_alphabetic())
-            {
-                let (file_path, line_range) = path_str.split_at(colon_pos);
-                let line_range = &line_range[1..]; // Skip the colon
+        Self::parse_preferring(path_str, |_| false)
+    }
 
-                // Parse the line range
-                if line_range.is_empty() {
-                    // Just a colon with nothing after it, treat as normal path
-                    return Ok(Self {
-                        path: PathBuf::from(path_str),
-                        start_line: None,
-                        end_line: None,
-                    });
-                }
-
-                if let Some(dash_pos) = line_range.find('-') {
-                    // Range with dash: file.txt:10-20
-                    let (start, end) = line_range.split_at(dash_pos);
-                    let end = &end[1..]; // Skip the dash
-
-                    let start_line = if start.is_empty() {
-                        None // file.txt:-20
-                    } else {
-                        Some(start.parse::<usize>().map_err(|_| {
-                            ToolError::ParseError(format!("Invalid start line number: {start}"))
-                        })?)
-                    };
-
-                    let end_line = if end.is_empty() {
-                        None // file.txt:10-
-                    } else {
-                        Some(end.parse::<usize>().map_err(|_| {
-                            ToolError::ParseError(format!("Invalid end line number: {end}"))
-                        })?)
-                    };
-
-                    return Ok(Self {
-                        path: PathBuf::from(file_path),
-                        start_line,
-                        end_line,
-                    });
-                } else {
-                    // Single line: file.txt:15
-                    let line_num = line_range.parse::<usize>().map_err(|_| {
-                        ToolError::ParseError(format!("Invalid line number: {line_range}"))
-                    })?;
-
-                    return Ok(Self {
-                        path: PathBuf::from(file_path),
-                        start_line: Some(line_num),
-                        end_line: Some(line_num),
-                    });
-                }
-            }
-        }
-
-        // No line range specified
-        Ok(Self {
+    /// Like [`Self::parse`], but when `literal_exists` says a file named by
+    /// the whole string exists (`backup:12`), that file wins over the range.
+    pub fn parse_preferring(
+        path_str: &str,
+        literal_exists: impl FnOnce(&Path) -> bool,
+    ) -> Result<Self, ToolError> {
+        let whole = || Self {
             path: PathBuf::from(path_str),
             start_line: None,
             end_line: None,
+        };
+        let Some((file_path, range)) = path_str.rsplit_once(':') else {
+            return Ok(whole());
+        };
+        let is_drive = file_path.len() == 1 && file_path.chars().all(|c| c.is_ascii_alphabetic());
+        let has_range_form = range.chars().any(|c| c.is_ascii_digit())
+            && range.chars().all(|c| c.is_ascii_digit() || c == '-')
+            && range.matches('-').count() <= 1;
+        if file_path.is_empty() || is_drive || !has_range_form {
+            return Ok(whole());
+        }
+        if literal_exists(Path::new(path_str)) {
+            return Ok(whole());
+        }
+
+        let number = |part: &str| -> Result<Option<usize>, ToolError> {
+            if part.is_empty() {
+                return Ok(None);
+            }
+            part.parse::<usize>()
+                .map(Some)
+                .map_err(|_| ToolError::ParseError(format!("Invalid line number: {part}")))
+        };
+        let (start_line, end_line) = match range.split_once('-') {
+            Some((start, end)) => (number(start)?, number(end)?),
+            None => {
+                let line = number(range)?;
+                (line, line)
+            }
+        };
+        Ok(Self {
+            path: PathBuf::from(file_path),
+            start_line,
+            end_line,
         })
     }
 }
@@ -271,6 +258,75 @@ pub fn parse_search_replace_blocks(content: &str) -> Result<Vec<FileReplacement>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed(path: &str) -> (PathBuf, Option<usize>, Option<usize>) {
+        let p = PathWithLineRange::parse(path).unwrap();
+        (p.path, p.start_line, p.end_line)
+    }
+
+    fn whole(path: &str) -> (PathBuf, Option<usize>, Option<usize>) {
+        (PathBuf::from(path), None, None)
+    }
+
+    #[test]
+    fn line_ranges_after_the_last_colon() {
+        assert_eq!(
+            parsed("src/main.rs:10-20"),
+            (PathBuf::from("src/main.rs"), Some(10), Some(20))
+        );
+        assert_eq!(
+            parsed("src/main.rs:15"),
+            (PathBuf::from("src/main.rs"), Some(15), Some(15))
+        );
+        assert_eq!(
+            parsed("src/main.rs:-20"),
+            (PathBuf::from("src/main.rs"), None, Some(20))
+        );
+        assert_eq!(
+            parsed("src/main.rs:10-"),
+            (PathBuf::from("src/main.rs"), Some(10), None)
+        );
+        assert_eq!(parsed("src/main.rs"), whole("src/main.rs"));
+    }
+
+    #[test]
+    fn a_colon_in_a_file_name_is_part_of_the_path() {
+        assert_eq!(
+            parsed("notes/12:30 meeting.md"),
+            whole("notes/12:30 meeting.md")
+        );
+        assert_eq!(parsed("logs/a:b.txt"), whole("logs/a:b.txt"));
+        assert_eq!(parsed("file:"), whole("file:"));
+        assert_eq!(parsed("file:-"), whole("file:-"));
+        assert_eq!(parsed("file:1-2-3"), whole("file:1-2-3"));
+        // A range still applies after a colon in the name.
+        assert_eq!(
+            parsed("logs/a:b.txt:3-4"),
+            (PathBuf::from("logs/a:b.txt"), Some(3), Some(4))
+        );
+    }
+
+    #[test]
+    fn windows_paths_keep_their_drive() {
+        assert_eq!(parsed(r"C:\src\main.rs"), whole(r"C:\src\main.rs"));
+        assert_eq!(parsed("C:/src/main.rs"), whole("C:/src/main.rs"));
+        assert_eq!(
+            parsed(r"C:\src\main.rs:5-6"),
+            (PathBuf::from(r"C:\src\main.rs"), Some(5), Some(6))
+        );
+    }
+
+    #[test]
+    fn an_existing_file_with_the_literal_name_wins_over_a_range() {
+        let exists = |path: &std::path::Path| path == std::path::Path::new("backup:12");
+        let p = PathWithLineRange::parse_preferring("backup:12", exists).unwrap();
+        assert_eq!((p.path, p.start_line, p.end_line), whole("backup:12"));
+        let p = PathWithLineRange::parse_preferring("other:12", exists).unwrap();
+        assert_eq!(
+            (p.path, p.start_line, p.end_line),
+            (PathBuf::from("other"), Some(12), Some(12))
+        );
+    }
 
     #[test]
     fn test_parse_search_replace_blocks_normal() {
