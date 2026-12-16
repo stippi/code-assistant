@@ -16,6 +16,7 @@ tls-native-roots = ["tokio-tungstenite/rustls-tls-native-roots", "dep:rustls-nat
 tls-webpki-roots = ["tokio-tungstenite/rustls-tls-webpki-roots", "dep:webpki-root-certs"]
 
 [dependencies]
+atomic_file = { path = "../atomic_file" }
 anyhow = "1.0"
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
