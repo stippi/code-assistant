@@ -28,12 +28,28 @@ run.
   headers, else a minute, doubled per retry), transient authentication
   errors, overloaded, unreachable or failing servers (one second, doubled per
   retry). The factory hands each client the policy
-  (`LLMProvider::set_retry_policy`); Ollama and the WebSocket client keep
-  their own behaviour. When a client gives up on an error it could have
-  retried, it marks it `llm::retry::RetriesExhausted`.
+  (`LLMProvider::set_retry_policy`); only Ollama, which runs locally, does not
+  retry. When a client gives up on an error it could have retried, it marks
+  it `llm::retry::RetriesExhausted`.
+- **The WebSocket Responses client** follows the same policy. An error frame
+  counts like the HTTP status it carries (a 429 waits as long as the frame
+  names, from its `retry-after` header or "try again in …"), the error code
+  is classified like in the HTTP client (`openai_responses::response_error`),
+  and a closed, failed or silent connection counts as a network error. Every
+  retry opens a new connection. Three reasons to start over are not the
+  provider failing and a new connection resolves them: the server no longer
+  knows the previous response the input chains to
+  (`previous_response_not_found`), events of an abandoned response are still
+  arriving, or the connection limit is reached. The first of these in a
+  request reconnects at once and sends the full input without counting as a
+  retry; a second one counts like a broken connection.
 - **The agent loop** (`code_assistant_core::plugins::DefaultRecovery`) retries
   what the clients do not: a broken or stalled stream and an empty answer
-  (`agent_core::types::EmptyResponse`). It starts at two seconds, doubling.
+  (`agent_core::types::EmptyResponse`). When the connection breaks or goes
+  silent after part of an answer was streamed, the clients do not send the
+  request again themselves, since the answer would stream a second time into
+  the same view (the WebSocket client hands over any failure after output);
+  the agent loop discards the partial output and retries. It starts at two seconds, doubling.
   An error marked `RetriesExhausted` is not retried again here, so the retries
   of the two places never multiply.
 

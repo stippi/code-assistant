@@ -119,8 +119,8 @@ pub trait LLMProvider: Send + Sync {
     ) -> Result<LLMResponse>;
 
     /// How often and how patiently failed requests are sent again. Clients
-    /// that never retry (Ollama runs locally; the WebSocket client only
-    /// reconnects) ignore it, the agent loop still retries under it.
+    /// that never retry (Ollama runs locally) ignore it, the agent loop still
+    /// retries under it.
     fn set_retry_policy(&mut self, _policy: RetryPolicy) {}
 
     /// Whether the provider loads tools marked
