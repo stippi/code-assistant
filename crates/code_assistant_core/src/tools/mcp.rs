@@ -270,10 +270,12 @@ pub fn load_mcp_servers_config_from(path: &Path) -> Result<McpServersConfig> {
     load_mcp_servers_config_reporting(path).map(|(config, _)| config)
 }
 
+/// A server left out of a loaded configuration: its name, its configuration
+/// as written, and why.
+type Skipped = (String, McpServerConfig, anyhow::Error);
+
 /// [`load_mcp_servers_config_from`], also returning the skipped servers.
-fn load_mcp_servers_config_reporting(
-    path: &Path,
-) -> Result<(McpServersConfig, Vec<McpServerStatus>)> {
+fn load_mcp_servers_config_reporting(path: &Path) -> Result<(McpServersConfig, Vec<Skipped>)> {
     if !path.exists() {
         return Ok((McpServersConfig::default(), Vec::new()));
     }
@@ -287,24 +289,19 @@ fn load_mcp_servers_config_reporting(
 
 /// Resolve `${ENV_VAR}` patterns in `config` (loaded from `path`), dropping
 /// the servers whose variables cannot be resolved. They are logged and
-/// returned as failed statuses, so they show up as failing instead of
-/// silently missing.
-fn substitute_env_values_reporting(
-    config: &mut McpServersConfig,
-    path: &Path,
-) -> Vec<McpServerStatus> {
+/// returned, so they show up as failing instead of silently missing.
+fn substitute_env_values_reporting(config: &mut McpServersConfig, path: &Path) -> Vec<Skipped> {
+    let written = config.servers.clone();
     config
         .substitute_env_values(|name| std::env::var(name).ok())
         .into_iter()
-        .map(|(name, error)| {
+        .filter_map(|(name, error)| {
             tracing::warn!(
                 "Skipping MCP server '{name}' from {}: {error:#}",
                 path.display()
             );
-            McpServerStatus {
-                server: name,
-                result: Err(format!("Not started: {error:#}")),
-            }
+            let server = written.get(&name)?.clone();
+            Some((name, server, error.context("Not started")))
         })
         .collect()
 }
@@ -374,7 +371,7 @@ pub fn load_local_mcp_json(dir: &Path) -> Option<McpServersConfig> {
 }
 
 /// [`load_local_mcp_json`], also returning the skipped servers.
-fn load_local_mcp_json_reporting(dir: &Path) -> Option<(McpServersConfig, Vec<McpServerStatus>)> {
+fn load_local_mcp_json_reporting(dir: &Path) -> Option<(McpServersConfig, Vec<Skipped>)> {
     let path = dir.join(".mcp.json");
     if !path.exists() {
         return None;
@@ -431,7 +428,7 @@ pub async fn register_configured_mcp_tools_in(
     }
     // A skipped server whose name another source still provides (a skipped
     // local override of a global server) is not failing: that one connects.
-    skipped.retain(|status| !config.servers.contains_key(&status.server));
+    skipped.retain(|(name, _, _)| !config.servers.contains_key(name));
     let mut statuses =
         mcp_client::register_mcp_tools_pooled(registry, &config, MCP_TOOL_CAPABILITIES, pool).await;
     for status in &statuses {
@@ -446,7 +443,13 @@ pub async fn register_configured_mcp_tools_in(
             }
         }
     }
-    statuses.extend(skipped);
+    statuses.extend(skipped.into_iter().map(|(name, server, error)| {
+        pool.registered(&name, &server, Err(&error));
+        McpServerStatus {
+            server: name,
+            result: Err(format!("{error:#}")),
+        }
+    }));
     statuses
 }
 
