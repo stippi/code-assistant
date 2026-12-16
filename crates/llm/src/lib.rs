@@ -108,6 +108,10 @@ pub enum StreamingChunk {
 
 pub type StreamingCallback = Box<dyn Fn(&StreamingChunk) -> Result<()> + Send + Sync>;
 
+/// A borrowed streaming callback, so a wrapper closure (see
+/// `utils::OutputTracker`) can stand in for the caller's boxed one.
+pub(crate) type CallbackRef<'a> = &'a (dyn Fn(&StreamingChunk) -> Result<()> + Send + Sync);
+
 /// Trait for different LLM provider implementations
 #[async_trait]
 pub trait LLMProvider: Send + Sync {

@@ -58,7 +58,7 @@ use crate::utils::{
     self, CONNECT_TIMEOUT, RESPONSE_START_TIMEOUT, STREAM_IDLE_TIMEOUT, connect_websocket_within,
 };
 use crate::{
-    LLMProvider, RetryPolicy, StreamingCallback, StreamingChunk,
+    CallbackRef, LLMProvider, RetryPolicy, StreamingCallback, StreamingChunk,
     openai_responses::{
         ApiKeyAuth, AuthProvider, RequestCustomizer, ResponsesRateLimitInfo, failed_response_error,
         response_error,
@@ -71,7 +71,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio_tungstenite::tungstenite::{
@@ -415,22 +414,6 @@ type WsSink = futures_util::stream::SplitSink<
 type WsStream = futures_util::stream::SplitStream<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 >;
-
-/// Borrowed streaming callback, so a wrapper closure can stand in for the
-/// caller's boxed callback without needing a `'static` box of its own.
-type CallbackRef<'a> = &'a (dyn Fn(&StreamingChunk) -> Result<()> + Send + Sync);
-
-/// Chunks that carry model output the caller may already have acted on
-/// (as opposed to rate-limit notices and lifecycle markers).
-fn is_model_output(chunk: &StreamingChunk) -> bool {
-    matches!(
-        chunk,
-        StreamingChunk::Text(_)
-            | StreamingChunk::Thinking(_)
-            | StreamingChunk::InputJson { .. }
-            | StreamingChunk::ReasoningSummaryDelta(_)
-    )
-}
 
 /// Frame forwarded from the background reader to the foreground consumer.
 /// Ping/Pong are handled internally by the reader task and never forwarded.
@@ -1833,21 +1816,13 @@ impl LLMProvider for OpenAIResponsesWsClient {
         // Whether the current attempt already forwarded model output to the
         // callback; decides with `retry_after_partial_output` whether a
         // failure may be retried.
-        let streamed_output = Arc::new(AtomicBool::new(false));
-        let tracking_callback = streaming_callback.map(|cb| {
-            let streamed_output = Arc::clone(&streamed_output);
-            move |chunk: &StreamingChunk| {
-                if is_model_output(chunk) {
-                    streamed_output.store(true, Ordering::Relaxed);
-                }
-                cb(chunk)
-            }
-        });
+        let output = utils::OutputTracker::default();
+        let tracking_callback = streaming_callback.map(|cb| output.track(cb.as_ref()));
         let callback_ref: Option<CallbackRef<'_>> =
             tracking_callback.as_ref().map(|cb| cb as CallbackRef<'_>);
 
         loop {
-            streamed_output.store(false, Ordering::Relaxed);
+            output.reset();
             // A request that failed on the socket or in the response has
             // dropped its connection, so the next attempt connects anew and
             // sends the full input.
@@ -1861,7 +1836,7 @@ impl LLMProvider for OpenAIResponsesWsClient {
                 // request reconnects at once and does not count against the
                 // policy. Should it come back on the fresh connection, it
                 // is treated like a broken connection.
-                if !reconnected && !streamed_output.load(Ordering::Relaxed) {
+                if !reconnected && !output.streamed_output() {
                     reconnected = true;
                     info!("Reconnecting the WebSocket: {reconnect}");
                     continue;
@@ -1869,13 +1844,10 @@ impl LLMProvider for OpenAIResponsesWsClient {
                 error = connection_error(format!("WebSocket connection closed: {reconnect}"));
             }
 
-            if streamed_output.load(Ordering::Relaxed) && !self.retry_after_partial_output {
-                warn!("WebSocket request failed after streaming output: {error:#}");
-                return Err(error);
-            }
-
-            utils::handle_retryable_error::<ResponsesRateLimitInfo>(
+            let streamed_output = output.streamed_output() && !self.retry_after_partial_output;
+            utils::retry_unless_streamed::<ResponsesRateLimitInfo>(
                 error,
+                streamed_output,
                 attempts,
                 &policy,
                 streaming_callback,
@@ -1975,6 +1947,7 @@ fn log_excerpt(text: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn the_request_log_excerpt_never_splits_a_character() {
@@ -2497,18 +2470,6 @@ mod tests {
         let items = client.convert_messages_with_cache(extended, true);
         assert_eq!(ws_items_with_breakpoint(&items), vec![9, 14]);
         assert!(client.compute_delta(&items).is_none());
-    }
-
-    #[test]
-    fn test_model_output_chunks_are_the_ones_a_consumer_acts_on() {
-        assert!(is_model_output(&StreamingChunk::Text("a".into())));
-        assert!(is_model_output(&StreamingChunk::InputJson {
-            content: "{".into(),
-            tool_name: None,
-            tool_id: None,
-        }));
-        assert!(!is_model_output(&StreamingChunk::RateLimitClear));
-        assert!(!is_model_output(&StreamingChunk::StreamingComplete));
     }
 
     // -----------------------------------------------------------------------
@@ -3092,10 +3053,7 @@ mod tests {
         // discards the partial output and sends the request again itself.
         assert_eq!(server.requests.lock().unwrap().len(), 1);
         assert!(!error.is::<crate::retry::RetriesExhausted>(), "{error:#}");
-        assert!(
-            error.to_string().contains("connection closed"),
-            "recognised by the agent loop as a broken stream: {error}"
-        );
+        assert!(error.is::<crate::retry::FailedAfterOutput>(), "{error:#}");
 
         // A client that may stream again retries it under the policy.
         let server = ws_server(vec![
@@ -3145,5 +3103,29 @@ mod tests {
         );
         assert!(error.is::<crate::retry::RetriesExhausted>(), "{error:#}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_a_server_error_after_output_is_handed_over_for_the_agent_loop() {
+        let mut failing = answer("resp_1", "Hel");
+        failing.truncate(2); // created, first delta
+        failing.push(serde_json::json!({"type": "response.failed",
+            "response": {"id": "resp_1", "error": {"code": "server_error", "message": "boom"}}}));
+        let server = ws_server(vec![failing, answer("resp_2", "Hello")]).await;
+        let mut client = client_for(&server, 2);
+        let (callback, _) = recording_callback();
+
+        let error = client
+            .send_message(user_request(vec![Message::new_user("Hi")]), Some(&callback))
+            .await
+            .unwrap_err();
+
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert!(error.is::<crate::retry::FailedAfterOutput>(), "{error:#}");
+        assert!(!error.is::<crate::retry::RetriesExhausted>(), "{error:#}");
+        assert!(
+            matches!(api_error(&error), ApiError::ServiceError(_)),
+            "{error:#}"
+        );
     }
 }

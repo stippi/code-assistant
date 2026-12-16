@@ -48,8 +48,10 @@ run.
   (`agent_core::types::EmptyResponse`). When the connection breaks or goes
   silent after part of an answer was streamed, the clients do not send the
   request again themselves, since the answer would stream a second time into
-  the same view (the WebSocket client hands over any failure after output);
-  the agent loop discards the partial output and retries. It starts at two seconds, doubling.
+  the same view. The HTTP clients' chunk stream turns such a break into a
+  plain error; a client that sees a transient provider error after output
+  (`utils::retry_unless_streamed`) marks it `llm::retry::FailedAfterOutput`.
+  Either way the agent loop discards the partial output and retries. It starts at two seconds, doubling.
   An error marked `RetriesExhausted` is not retried again here, so the retries
   of the two places never multiply.
 
