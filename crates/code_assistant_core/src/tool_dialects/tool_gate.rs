@@ -5,11 +5,13 @@
 //! last one. While streaming, the gate shows the same: text after a block
 //! waits until the next block turns out to be allowed (or the answer
 //! ends), and the stream ends ([`llm::StopStreaming`]) where the stored
-//! answer will end.
+//! answer will end. Blocks of hidden tools count like any other: the gate
+//! sees them before they are hidden.
 
 use crate::tools::core::ToolRegistry;
 use crate::tools::tool_use_filter::{SmartToolFilter, ToolUseFilter};
-use agent_core::ui::{AgentUi, DisplayFragment, UIError};
+use agent_core::fragments::HiddenToolFilter;
+use agent_core::ui::{AgentUi, DisplayFragment, HiddenTools, UIError};
 use std::sync::Arc;
 
 enum State {
@@ -23,6 +25,7 @@ enum State {
 
 pub(crate) struct ToolGate {
     registry: Arc<ToolRegistry>,
+    hidden: HiddenToolFilter,
     state: State,
     /// The tool whose block is being shown
     tool_name: String,
@@ -31,23 +34,25 @@ pub(crate) struct ToolGate {
 }
 
 impl ToolGate {
-    pub(crate) fn new(registry: Arc<ToolRegistry>) -> Self {
+    pub(crate) fn new(registry: Arc<ToolRegistry>, hidden_tools: HiddenTools) -> Self {
         Self {
             registry,
+            hidden: HiddenToolFilter::new(hidden_tools),
             state: State::BeforeFirstTool,
             tool_name: String::new(),
             tools_shown: 0,
         }
     }
 
-    /// Show `fragment` on `ui`, hold it back until the next tool block is
-    /// allowed, or end the stream.
+    /// Show `fragment` on `ui` unless it belongs to a hidden tool, hold it
+    /// back until the next tool block is allowed, or end the stream.
     pub(crate) fn emit(
         &mut self,
         ui: &dyn AgentUi,
         fragment: DisplayFragment,
     ) -> Result<(), UIError> {
-        let filter = SmartToolFilter::new(self.registry.as_ref());
+        let registry = self.registry.clone();
+        let filter = SmartToolFilter::new(registry.as_ref());
         match (&mut self.state, &fragment) {
             (State::Blocked, DisplayFragment::PlainText(text)) if text.trim().is_empty() => Ok(()),
             (State::Blocked, _) => Err(tool_limit_reached()),
@@ -56,17 +61,13 @@ impl ToolGate {
                     self.state = State::Blocked;
                     return Err(tool_limit_reached());
                 }
-                if let State::AfterTool { held } = &mut self.state {
-                    for held in std::mem::take(held) {
-                        ui.display_fragment(&held)?;
-                    }
-                }
                 self.tool_name = name.clone();
                 self.tools_shown += 1;
-                ui.display_fragment(&fragment)
+                self.show_held(ui)?;
+                self.show(ui, fragment)
             }
             (_, DisplayFragment::ToolEnd { .. }) => {
-                ui.display_fragment(&fragment)?;
+                self.show(ui, fragment)?;
                 self.state = if filter.allow_content_after_tool(&self.tool_name, self.tools_shown) {
                     State::AfterTool { held: Vec::new() }
                 } else {
@@ -88,19 +89,31 @@ impl ToolGate {
                 held.push(fragment);
                 Ok(())
             }
-            // Parts of an allowed block, tool output, hidden tools
-            _ => ui.display_fragment(&fragment),
+            // Parts of an allowed block, tool output
+            _ => self.show(ui, fragment),
+        }
+    }
+
+    fn show(&mut self, ui: &dyn AgentUi, fragment: DisplayFragment) -> Result<(), UIError> {
+        match self.hidden.apply(fragment) {
+            Some(fragment) => ui.display_fragment(&fragment),
+            None => Ok(()),
         }
     }
 
     /// The answer ended: show what waited for a next tool block.
     pub(crate) fn finish(&mut self, ui: &dyn AgentUi) -> Result<(), UIError> {
-        if let State::AfterTool { held } = &mut self.state {
-            for held in std::mem::take(held) {
-                ui.display_fragment(&held)?;
-            }
-        }
-        Ok(())
+        self.show_held(ui)
+    }
+
+    /// Show what waited for a next tool block.
+    fn show_held(&mut self, ui: &dyn AgentUi) -> Result<(), UIError> {
+        let held = match &mut self.state {
+            State::AfterTool { held } => std::mem::take(held),
+            _ => Vec::new(),
+        };
+        held.into_iter()
+            .try_for_each(|fragment| self.show(ui, fragment))
     }
 }
 

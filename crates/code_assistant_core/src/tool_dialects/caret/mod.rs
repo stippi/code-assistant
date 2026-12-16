@@ -11,6 +11,7 @@ mod stream_tests;
 mod tests;
 
 pub use parser::parse_caret_tool_invocations;
+use parser::parse_invocations;
 pub use stream::CaretStreamProcessor;
 
 use crate::tool_dialects::{example_placeholder, is_multiline_param};
@@ -33,17 +34,16 @@ fn parse_and_truncate_caret_response(
     let mut tool_requests = Vec::new();
     let mut truncated_content = Vec::new();
     let filter = SmartToolFilter::new(registry);
+    let cut_off = response
+        .stop_reason
+        .as_ref()
+        .is_some_and(llm::StopReason::is_cut_off);
 
     for block in &response.content {
         if let ContentBlock::Text { text, .. } = block {
             // Parse Caret tool invocations and get truncation position
-            let (block_tool_requests, truncated_text) = parse_caret_tool_invocations(
-                text,
-                request_id,
-                tool_requests.len(),
-                Some(&filter),
-                registry,
-            )?;
+            let (block_tool_requests, truncated_text) =
+                parse_invocations(text, request_id, Some(&filter), registry, cut_off)?;
 
             tool_requests.extend(block_tool_requests.clone());
 

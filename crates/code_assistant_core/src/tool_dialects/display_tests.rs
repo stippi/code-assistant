@@ -491,3 +491,106 @@ fn a_stored_answer_shows_what_it_showed_while_streaming() {
         }
     }
 }
+
+/// A tool call as a text syntax shows it: its name and the values of its
+/// parameters.
+type ShownCall = (String, Vec<(String, String)>);
+
+/// The tool calls the answer `text` in a text syntax shows while it
+/// streams, up to where the stream is ended.
+fn shown_tool_calls(syntax: ToolSyntax, text: &str) -> Vec<ShownCall> {
+    let (mut processor, ui) = processor(syntax);
+    let stopped = processor
+        .process(&StreamingChunk::Text(text.to_string()))
+        .is_err();
+    if !stopped {
+        processor
+            .process(&StreamingChunk::StreamingComplete)
+            .unwrap();
+    }
+    let mut calls: Vec<ShownCall> = Vec::new();
+    for fragment in ui.get_fragments() {
+        match fragment {
+            DisplayFragment::ToolName { name, .. } => calls.push((name, Vec::new())),
+            DisplayFragment::ToolParameter { name, value, .. } => {
+                calls.last_mut().unwrap().1.push((name, value));
+            }
+            _ => {}
+        }
+    }
+    calls
+}
+
+/// The tool calls the agent runs of the answer `text` in a text syntax.
+fn run_tool_calls(syntax: ToolSyntax, text: &str) -> Vec<(String, serde_json::Value)> {
+    let response = llm::LLMResponse {
+        content: vec![ContentBlock::new_text(text)],
+        usage: llm::Usage::zero(),
+        rate_limit_info: None,
+        stop_reason: None,
+    };
+    let (requests, _) = crate::tool_dialects::dialect_for(syntax)
+        .extract_requests(&response, 42, 0, &crate::tools::test_registry())
+        .unwrap();
+    requests
+        .into_iter()
+        .map(|request| (request.name, request.input))
+        .collect()
+}
+
+/// Answers whose tool blocks the display and the execution parser once
+/// read differently.
+fn tool_block_samples(syntax: ToolSyntax) -> Vec<String> {
+    match syntax {
+        ToolSyntax::Xml => vec![
+            format!(
+                "<tool:update_plan>\n<param:entries>[]</param:entries>\n</tool:update_plan>\n{}",
+                tool_block(syntax, true)
+            ),
+            format!("{}{}", tool_block(syntax, false), tool_block(syntax, true)),
+        ],
+        _ => vec![
+            format!(
+                "^^^update_plan\nentries: []\n^^^\n{}",
+                tool_block(syntax, true)
+            ),
+            format!("{}{}", tool_block(syntax, false), tool_block(syntax, true)),
+            "^^^write_file\nproject: p\npath: a.md\ncontent ---\nUse:\n^^^\nend\n--- content\n^^^\n"
+                .to_string(),
+            "^^^read_files  \nproject: p\npaths: [\na\n]\n^^^ \n".to_string(),
+            "^^^write_file\nproject: p\npath: a\ncontent ---\n\n\nx\n--- content\n^^^\n".to_string(),
+            "^^^write_file\nproject: p\npath: a\n  content ---\nx\n^^^\n--- content\n^^^\n"
+                .to_string(),
+        ],
+    }
+}
+
+#[test]
+fn the_tool_blocks_shown_are_the_tool_calls_that_run() {
+    let hidden = hidden_tools();
+    for syntax in [ToolSyntax::Xml, ToolSyntax::Caret] {
+        for text in tool_block_samples(syntax) {
+            let shown = shown_tool_calls(syntax, &text);
+            let run = run_tool_calls(syntax, &text);
+            let run_shown: Vec<_> = run.iter().filter(|(name, _)| !hidden(name)).collect();
+            assert_eq!(
+                shown.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                run_shown.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                "{syntax:?} {text:?}"
+            );
+            for ((_, params), (_, input)) in shown.iter().zip(&run_shown) {
+                for (name, value) in input.as_object().unwrap() {
+                    let Some(value) = value.as_str() else {
+                        continue;
+                    };
+                    let shown_value = params.iter().find(|(shown, _)| shown == name);
+                    assert_eq!(
+                        shown_value.map(|(_, value)| value.as_str()),
+                        Some(value),
+                        "{syntax:?} {text:?}"
+                    );
+                }
+            }
+        }
+    }
+}

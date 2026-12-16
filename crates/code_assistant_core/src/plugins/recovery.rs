@@ -33,8 +33,12 @@ impl RecoveryPolicy for DefaultRecovery {
         if error.is::<ProviderRefusal>() {
             return RecoveryAction::Refused;
         }
-        if let Some(limit) = image_limit_error(error) {
-            return RecoveryAction::TooManyImages { limit };
+        match image_limit_error(error) {
+            Some(ImageRejection::NoImageInput) => return RecoveryAction::NoImageInput,
+            Some(ImageRejection::TooMany { limit }) => {
+                return RecoveryAction::TooManyImages { limit };
+            }
+            None => {}
         }
         if is_prompt_too_long_error(error) {
             return RecoveryAction::ReduceContext;
@@ -59,23 +63,58 @@ impl RecoveryPolicy for DefaultRecovery {
     }
 }
 
-/// Whether the provider rejected the request for its number of images, and
-/// the limit when the error names it:
-/// - OpenAI: "Exceeded maximum number of images (50) allowed in the
-///   request."
-/// - Azure OpenAI: "Too many images in request: 20, maximum allowed: 10"
-fn image_limit_error(error: &anyhow::Error) -> Option<Option<usize>> {
+/// Rejections of models that take no image input at all, matched as they
+/// are worded.
+const NO_IMAGE_INPUT: [&str; 5] = [
+    // OpenAI
+    "image_url is only supported by certain models",
+    // OpenRouter
+    "no endpoints found that support image input",
+    // vLLM, a text-only model (else "at most 0 image(s) ...", below)
+    "is not a multimodal model",
+    // Ollama
+    "does not support image input",
+    "missing data required for image input",
+];
+
+/// Why the provider rejected a request for its images.
+enum ImageRejection {
+    /// The model takes no images, see [`NO_IMAGE_INPUT`]; vLLM: "At most 0
+    /// image(s) may be provided in one prompt."
+    NoImageInput,
+    /// More images than the provider accepts, and the limit when the error
+    /// names it:
+    /// - OpenAI: "Exceeded maximum number of images (50) allowed in the
+    ///   request."
+    /// - Azure OpenAI: "Too many images in request: 20, maximum allowed: 10"
+    /// - vLLM: "At most 2 image(s) may be provided in one prompt."
+    TooMany { limit: Option<usize> },
+}
+
+fn image_limit_error(error: &anyhow::Error) -> Option<ImageRejection> {
     let msg = error.to_string().to_lowercase();
-    if !(msg.contains("number of images") || msg.contains("too many images")) {
-        return None;
+    if NO_IMAGE_INPUT.iter().any(|marker| msg.contains(marker)) {
+        return Some(ImageRejection::NoImageInput);
     }
     let number_after = |marker: &str| {
         let rest = &msg[msg.find(marker)? + marker.len()..];
         let rest = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse::<usize>().ok().filter(|limit| *limit > 0)
+        digits.parse::<usize>().ok()
     };
-    Some(number_after("maximum allowed").or_else(|| number_after("maximum number of images")))
+    if msg.contains("image(s) may be provided in one prompt") {
+        return Some(match number_after("at most") {
+            Some(0) => ImageRejection::NoImageInput,
+            limit => ImageRejection::TooMany { limit },
+        });
+    }
+    if !(msg.contains("number of images") || msg.contains("too many images")) {
+        return None;
+    }
+    let limit = number_after("maximum allowed")
+        .or_else(|| number_after("maximum number of images"))
+        .filter(|limit| *limit > 0);
+    Some(ImageRejection::TooMany { limit })
 }
 
 /// Check if an error from the LLM provider indicates the prompt exceeded the
@@ -223,6 +262,55 @@ mod tests {
             classify("request too large: too many images"),
             RecoveryAction::TooManyImages { limit: None }
         ));
+    }
+
+    /// A model that takes no images: the request goes again without them.
+    #[test]
+    fn errors_of_models_without_image_input_are_told_apart() {
+        let classify = |message: &str| two_retries().classify(&anyhow::anyhow!("{message}"), 0);
+        for message in [
+            // OpenAI
+            r#"Invalid request: {"error":{"message":"Invalid content type. image_url is only supported by certain models.","type":"invalid_request_error","param":"messages.[2].content.[1].type","code":null}}"#,
+            // OpenRouter
+            r#"Invalid request: {"error":{"message":"No endpoints found that support image input","code":404}}"#,
+            // vLLM, a text-only model
+            r#"Invalid request: {"object":"error","message":"At most 0 image(s) may be provided in one prompt.","type":"BadRequestError","code":400}"#,
+            r#"Invalid request: {"object":"error","message":"qwen3-coder is not a multimodal model","type":"BadRequestError","code":400}"#,
+            // Ollama
+            r#"Ollama API error: {"error":"this model does not support image input"}"#,
+            r#"Ollama API error: {"error":"this model is missing data required for image input"}"#,
+        ] {
+            assert!(
+                matches!(classify(message), RecoveryAction::NoImageInput),
+                "{message}"
+            );
+        }
+        // vLLM names a limit above zero like the other limits
+        assert!(matches!(
+            classify("At most 2 image(s) may be provided in one prompt."),
+            RecoveryAction::TooManyImages { limit: Some(2) }
+        ));
+    }
+
+    /// Other rejections that mention images are not about image input.
+    #[test]
+    fn other_image_errors_are_not_image_limits() {
+        let classify = |message: &str| two_retries().classify(&anyhow::anyhow!("{message}"), 0);
+        for message in [
+            "Invalid request: image exceeds 5 MB maximum",
+            "Invalid request: Could not process image",
+            r#"Invalid request: {"error":{"message":"Invalid 'messages[1].content[1].image_url.url'. Expected a base64-encoded data URL with an image MIME type"}}"#,
+            "Invalid request: You uploaded an unsupported image. Please make sure your image is valid.",
+            "Invalid request: messages: text content blocks must be non-empty",
+        ] {
+            assert!(
+                !matches!(
+                    classify(message),
+                    RecoveryAction::TooManyImages { .. } | RecoveryAction::NoImageInput
+                ),
+                "{message}"
+            );
+        }
     }
 
     #[test]
