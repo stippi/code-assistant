@@ -250,8 +250,10 @@ impl OllamaClient {
 
         debug!("Sending request to Ollama: '{}'", request_json);
 
+        // Not bounded like hosted APIs: a local server may first load the
+        // model, and then generate slowly on modest hardware.
         let response =
-            utils::send_request(self.client.post(self.get_url()).json(&request_json), false)
+            utils::send_request_unbounded(self.client.post(self.get_url()).json(&request_json))
                 .await?;
 
         // Store status code before consuming response
@@ -326,7 +328,7 @@ impl OllamaClient {
 
         // Not bounded like hosted APIs: a local server may first load the model.
         let response =
-            utils::send_request(self.client.post(self.get_url()).json(&request_json), false)
+            utils::send_request_unbounded(self.client.post(self.get_url()).json(&request_json))
                 .await?;
 
         // Store status code before consuming response
