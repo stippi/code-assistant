@@ -528,7 +528,7 @@ async fn dispatch_abandons_a_tool_that_outlives_a_stop() {
     let mut agent = f.agent;
     let cancellation = agent.cancellation.clone();
     let task = tokio::spawn(async move {
-        agent.manage_tool_execution(&requests).await.unwrap();
+        agent.manage_tool_execution(&requests, None).await.unwrap();
         agent
     });
     f.entered.notified().await;
@@ -559,7 +559,7 @@ async fn dispatch_lets_a_tool_finish_within_the_stop_grace() {
     let mut agent = f.agent;
     let cancellation = agent.cancellation.clone();
     let task = tokio::spawn(async move {
-        agent.manage_tool_execution(&requests).await.unwrap();
+        agent.manage_tool_execution(&requests, None).await.unwrap();
         agent
     });
     f.entered.notified().await;
