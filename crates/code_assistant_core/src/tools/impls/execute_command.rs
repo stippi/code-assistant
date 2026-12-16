@@ -63,7 +63,8 @@ pub struct ExecuteCommandOutput {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_on_exit: bool,
     /// The user stopped the command (the run's Stop or the terminal card's
-    /// stop button); `output` is what it printed until then.
+    /// stop button); `output` is what it printed until then. With
+    /// `running`, the Stop ended only the wait: the process keeps running.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
     /// The command ran into its timeout (in seconds) and was ended;
@@ -101,6 +102,11 @@ impl Render for ExecuteCommandOutput {
                 "Status: Still running (session_id: {})\n",
                 self.pty_session_id.unwrap_or(0)
             ));
+            if self.stopped {
+                formatted.push_str(
+                    "The wait for output was stopped by the user; the output below is what arrived until then\n",
+                );
+            }
         } else if self.stopped {
             formatted.push_str(
                 "Status: Stopped by the user before it finished; the output below is what it printed until then\n",
@@ -561,8 +567,13 @@ impl ExecuteCommandTool {
 
         // The sink already streams raw colored output live; here we just
         // wait for the window and emit the sanitized text as one plain
-        // ToolOutput chunk (model result + text frontends).
-        let collected = session.collect_output(BACKGROUND_AFTER).await;
+        // ToolOutput chunk (model result + text frontends). The user's Stop
+        // ends the wait, not the process: it goes to the background at
+        // once, and the model learns its session id.
+        let collected = session
+            .collect_output_until(BACKGROUND_AFTER, context.cancelled())
+            .await;
+        let stopped = context.is_cancelled();
 
         if !collected.output.is_empty()
             && let (Some(ui), Some(tool_id)) = (context.ui(), &context.tool_id)
@@ -604,7 +615,7 @@ impl ExecuteCommandTool {
                     exit_code: None,
                     running: true,
                     notify_on_exit,
-                    stopped: false,
+                    stopped,
                     timed_out_after_secs: None,
                 }
             }
@@ -1308,6 +1319,45 @@ mod tests {
             .collect_output(std::time::Duration::from_secs(1))
             .await;
         assert!(rest.output.contains("built"), "{}", rest.output);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_the_first_wait_and_the_process_keeps_running() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut fixture = session_mode_fixture(dir.path());
+        let cancellation = tools_core::RunCancellation::default();
+        let mut context = fixture.context();
+        context.cancellation = Some(cancellation.clone());
+
+        let mut input = background_input("echo started; sleep 30");
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            cancellation.cancel();
+            std::time::Instant::now()
+        });
+        let result = ExecuteCommandTool.execute(&mut context, &mut input).await?;
+        let took = stopper.await?.elapsed();
+
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        assert!(result.running, "a background process outlives the stop");
+        assert!(result.stopped);
+        assert!(result.output.contains("started"), "{}", result.output);
+        let session_id = result
+            .pty_session_id
+            .expect("the model gets the session id");
+        let rendered = result.render(&mut ResourcesTracker::new());
+        assert!(rendered.contains("stopped by the user"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("session_id: {session_id}")),
+            "{rendered}"
+        );
+
+        drop(context);
+        let manager = fixture.pty_sessions().unwrap();
+        let session = manager.get(session_id).expect("the session is tracked");
+        assert_eq!(session.status(), pty_session::PtySessionStatus::Running);
+        manager.terminate_all();
         Ok(())
     }
 
