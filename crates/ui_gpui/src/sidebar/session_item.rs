@@ -8,6 +8,7 @@
 
 use crate::shared::spinner::spinner;
 use crate::shared::theme::merged_violet;
+use crate::shared::tooltip::wrapping_tooltip;
 use code_assistant_core::persistence::ChatMetadata;
 use code_assistant_core::session::instance::SessionActivityState;
 use code_assistant_core::session::lifecycle::{AwaitingUser, SessionLifecycle, SessionStatus};
@@ -499,7 +500,7 @@ impl Render for SessionListItem {
                                     ))
                                 })
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(tooltip.clone()).build(window, cx)
+                                    wrapping_tooltip(tooltip.clone(), window, cx)
                                 })
                                 .child(
                                     gpui_kit::svg()

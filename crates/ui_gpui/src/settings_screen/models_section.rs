@@ -3,10 +3,10 @@
 //! models can be renamed and given overrides. Backed by
 //! `model-selection.json`; the listings are cached in `model-discovery.json`.
 
+use crate::shared::tooltip::wrapping_tooltip;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, Size};
 use gpui_kit::{
     App, Context, Entity, FocusHandle, Focusable, SharedString, Subscription, div, prelude::*, px,
@@ -725,9 +725,7 @@ impl ModelsSection {
                     .text_color(danger),
             )
             .child("Listing failed")
-            .tooltip(move |window, cx| {
-                Tooltip::new(SharedString::from(error.clone())).build(window, cx)
-            })
+            .tooltip(move |window, cx| wrapping_tooltip(error.clone(), window, cx))
     }
 
     fn render_row(
