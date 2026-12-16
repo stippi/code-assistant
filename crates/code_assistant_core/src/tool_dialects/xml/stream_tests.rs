@@ -1031,9 +1031,12 @@ mod tests {
         let mut processor =
             XmlStreamProcessor::new(ui_arc, 42, hidden_tools(), crate::tools::test_registry());
 
-        // Process the input
+        // Process the input; text after a tool block waits for the end
         processor
             .process(&StreamingChunk::Text(input.to_string()))
+            .unwrap();
+        processor
+            .process(&StreamingChunk::StreamingComplete)
             .unwrap();
 
         let fragments = test_ui.get_fragments();

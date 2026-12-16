@@ -4,7 +4,10 @@
 > `llm::StopStreaming` from the streaming callback; every client checks
 > `llm::is_stop_streaming`, keeps the answer so far and ends the request at
 > once. The usage some providers send at the end is then missing; the context
-> size is taken from the previous answer. The substring match below is the original plan.
+> size is taken from the previous answer. Which blocks may follow one another
+> is decided by `SmartToolFilter`, the same way for the stream
+> (`tool_dialects/tool_gate.rs`) and for execution; blocks of hidden tools
+> (`update_plan`) count like any other. The substring match below is the original plan.
 
 ## Problem Analysis
 

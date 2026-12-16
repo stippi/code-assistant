@@ -1,7 +1,7 @@
 //! Caret-style tool invocation processor for streaming responses
 use crate::tool_dialects::tool_gate::ToolGate;
 use crate::tools::core::ToolRegistry;
-use agent_core::fragments::{self, HiddenToolFilter, LeadingWhitespace, TextSegment};
+use agent_core::fragments::{self, LeadingWhitespace, TextSegment};
 use agent_core::ui::{AgentUi, DisplayFragment, HiddenTools, StreamProcessorTrait, UIError};
 use llm::{Message, StreamingChunk};
 use regex::Regex;
@@ -36,7 +36,6 @@ pub struct CaretStreamProcessor {
     text: CaretText,
     ui: Arc<dyn AgentUi>,
     hidden_tools: HiddenTools,
-    hidden: HiddenToolFilter,
     gate: ToolGate,
 }
 
@@ -50,9 +49,8 @@ impl CaretStreamProcessor {
         Self {
             text: CaretText::new(request_id),
             ui,
-            hidden: HiddenToolFilter::new(hidden_tools.clone()),
+            gate: ToolGate::new(registry, hidden_tools.clone()),
             hidden_tools,
-            gate: ToolGate::new(registry),
         }
     }
 }
@@ -107,10 +105,7 @@ impl CaretStreamProcessor {
     /// Show `fragment` unless it belongs to a hidden tool, as far as the
     /// tool blocks before it allow
     fn emit_fragment(&mut self, fragment: DisplayFragment) -> Result<(), UIError> {
-        match self.hidden.apply(fragment) {
-            Some(fragment) => self.gate.emit(self.ui.as_ref(), fragment),
-            None => Ok(()),
-        }
+        self.gate.emit(self.ui.as_ref(), fragment)
     }
 
     fn emit_all(&mut self, fragments: Vec<DisplayFragment>) -> Result<(), UIError> {
