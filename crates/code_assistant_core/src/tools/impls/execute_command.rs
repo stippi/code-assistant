@@ -63,9 +63,14 @@ pub struct ExecuteCommandOutput {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_on_exit: bool,
     /// The user stopped the command (the run's Stop or the terminal card's
-    /// stop button); `output` is what it printed until then.
+    /// stop button); `output` is what it printed until then. With
+    /// `running`, the Stop ended only the wait: the process keeps running.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// The command ran into its timeout (in seconds) and was ended;
+    /// `output` is what it printed until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out_after_secs: Option<u64>,
 }
 
 // Render implementation for output formatting
@@ -79,6 +84,8 @@ impl Render for ExecuteCommandOutput {
             )
         } else if self.stopped {
             format!("Command stopped by the user: {}", self.command_line)
+        } else if self.timed_out_after_secs.is_some() {
+            format!("Command timed out: {}", self.command_line)
         } else if self.success {
             format!("Command executed successfully: {}", self.command_line)
         } else {
@@ -95,10 +102,19 @@ impl Render for ExecuteCommandOutput {
                 "Status: Still running (session_id: {})\n",
                 self.pty_session_id.unwrap_or(0)
             ));
+            if self.stopped {
+                formatted.push_str(
+                    "The wait for output was stopped by the user; the output below is what arrived until then\n",
+                );
+            }
         } else if self.stopped {
             formatted.push_str(
                 "Status: Stopped by the user before it finished; the output below is what it printed until then\n",
             );
+        } else if let Some(secs) = self.timed_out_after_secs {
+            formatted.push_str(&format!(
+                "Status: Timed out after {secs} s and was ended; the output below is what it printed until then\n"
+            ));
         } else if self.success {
             formatted.push_str("Status: Success\n");
         } else {
@@ -351,9 +367,12 @@ impl Tool for ExecuteCommandTool {
                 Some(&sandbox_request),
             )
             .await;
-        // An executor that interrupts on request returns a failed result;
-        // one that finished first returns its own outcome.
-        let stopped = callback.stop_requested() && result.as_ref().is_ok_and(|r| !r.success);
+        let interruption = result.as_ref().ok().and_then(|r| r.interruption);
+        let stopped = interruption == Some(command_executor::Interruption::Stop);
+        let timed_out_after_secs = match interruption {
+            Some(command_executor::Interruption::Timeout(timeout)) => Some(timeout.as_secs()),
+            _ => None,
+        };
 
         // Always stop tracking the cancel flag, whether the command
         // succeeded, failed, or was interrupted.
@@ -373,6 +392,7 @@ impl Tool for ExecuteCommandTool {
             running: false,
             notify_on_exit: false,
             stopped,
+            timed_out_after_secs,
         })
     }
 }
@@ -547,8 +567,13 @@ impl ExecuteCommandTool {
 
         // The sink already streams raw colored output live; here we just
         // wait for the window and emit the sanitized text as one plain
-        // ToolOutput chunk (model result + text frontends).
-        let collected = session.collect_output(BACKGROUND_AFTER).await;
+        // ToolOutput chunk (model result + text frontends). The user's Stop
+        // ends the wait, not the process: it goes to the background at
+        // once, and the model learns its session id.
+        let collected = session
+            .collect_output_until(BACKGROUND_AFTER, context.cancelled())
+            .await;
+        let stopped = context.is_cancelled();
 
         if !collected.output.is_empty()
             && let (Some(ui), Some(tool_id)) = (context.ui(), &context.tool_id)
@@ -590,7 +615,8 @@ impl ExecuteCommandTool {
                     exit_code: None,
                     running: true,
                     notify_on_exit,
-                    stopped: false,
+                    stopped,
+                    timed_out_after_secs: None,
                 }
             }
             pty_session::PtySessionStatus::Exited(code) => ExecuteCommandOutput {
@@ -604,6 +630,7 @@ impl ExecuteCommandTool {
                 running: false,
                 notify_on_exit: false,
                 stopped: false,
+                timed_out_after_secs: None,
             },
         };
 
@@ -665,6 +692,7 @@ mod tests {
             running: false,
             notify_on_exit: false,
             stopped: false,
+            timed_out_after_secs: None,
         };
 
         let mut tracker = ResourcesTracker::new();
@@ -689,6 +717,7 @@ mod tests {
             running: false,
             notify_on_exit: false,
             stopped: false,
+            timed_out_after_secs: None,
         };
 
         let mut tracker = ResourcesTracker::new();
@@ -802,6 +831,51 @@ mod tests {
         let rendered = result.render(&mut ResourcesTracker::new());
         assert!(rendered.contains("Status: Failed\nExit code: 3\n"));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_executor_decides_whether_a_command_was_stopped() -> Result<()> {
+        let mut fixture = ToolTestFixture::with_command_responses(vec![Ok(
+            CommandOutput::interrupted(command_executor::Interruption::Stop, Some(130), "partial"),
+        )]);
+        let mut context = fixture.context();
+        let mut input = blocking_input("make");
+        input.project = "test".to_string();
+
+        let result = ExecuteCommandTool.execute(&mut context, &mut input).await?;
+
+        assert!(result.stopped);
+        assert!(!result.success);
+        assert_eq!(result.output, "partial");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_command_says_so_and_keeps_its_output() -> Result<()> {
+        let mut fixture =
+            ToolTestFixture::with_command_responses(vec![Ok(CommandOutput::interrupted(
+                command_executor::Interruption::Timeout(std::time::Duration::from_secs(300)),
+                None,
+                "compiling...",
+            ))]);
+        let mut context = fixture.context();
+        let mut input = blocking_input("make");
+        input.project = "test".to_string();
+
+        let result = ExecuteCommandTool.execute(&mut context, &mut input).await?;
+
+        assert!(!result.stopped);
+        assert_eq!(result.timed_out_after_secs, Some(300));
+        assert_eq!(result.status(), "Command timed out: make");
+        let rendered = result.render(&mut ResourcesTracker::new());
+        assert!(
+            rendered.starts_with(
+                "Status: Timed out after 300 s and was ended; the output below is what it printed until then\n"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("compiling..."), "{rendered}");
         Ok(())
     }
 
@@ -1249,6 +1323,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_the_first_wait_and_the_process_keeps_running() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut fixture = session_mode_fixture(dir.path());
+        let cancellation = tools_core::RunCancellation::default();
+        let mut context = fixture.context();
+        context.cancellation = Some(cancellation.clone());
+
+        let mut input = background_input("echo started; sleep 30");
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            cancellation.cancel();
+            std::time::Instant::now()
+        });
+        let result = ExecuteCommandTool.execute(&mut context, &mut input).await?;
+        let took = stopper.await?.elapsed();
+
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        assert!(result.running, "a background process outlives the stop");
+        assert!(result.stopped);
+        assert!(result.output.contains("started"), "{}", result.output);
+        let session_id = result
+            .pty_session_id
+            .expect("the model gets the session id");
+        let rendered = result.render(&mut ResourcesTracker::new());
+        assert!(rendered.contains("stopped by the user"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("session_id: {session_id}")),
+            "{rendered}"
+        );
+
+        drop(context);
+        let manager = fixture.pty_sessions().unwrap();
+        let session = manager.get(session_id).expect("the session is tracked");
+        assert_eq!(session.status(), pty_session::PtySessionStatus::Running);
+        manager.terminate_all();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn session_mode_render_advertises_write_stdin() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut fixture = session_mode_fixture(dir.path());
@@ -1284,9 +1397,16 @@ mod tests {
     async fn stop_blocking_sleep(
         fixture: &mut ToolTestFixture,
     ) -> Result<(ExecuteCommandOutput, std::time::Duration)> {
+        stop_blocking_sleep_on(fixture, &command_executor::PtyCommandExecutor).await
+    }
+
+    async fn stop_blocking_sleep_on(
+        fixture: &mut ToolTestFixture,
+        executor: &dyn command_executor::CommandExecutor,
+    ) -> Result<(ExecuteCommandOutput, std::time::Duration)> {
         let cancellation = tools_core::RunCancellation::default();
         let mut context = fixture.context();
-        context.command_executor = &command_executor::PtyCommandExecutor;
+        context.command_executor = executor;
         context.cancellation = Some(cancellation.clone());
         let mut input = blocking_input("echo started; sleep 30");
         let stopper = tokio::spawn(async move {
@@ -1331,6 +1451,24 @@ mod tests {
         let mut fixture = session_mode_fixture(dir.path());
 
         let (result, elapsed) = stop_blocking_sleep(&mut fixture).await?;
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "{elapsed:?}"
+        );
+        assert!(result.stopped);
+        assert!(result.output.contains("started"), "{}", result.output);
+        Ok(())
+    }
+
+    /// Sub-agents run commands through the plain executor, without a card.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_ends_a_blocking_command_on_the_plain_executor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut fixture = session_mode_fixture(dir.path());
+
+        let (result, elapsed) =
+            stop_blocking_sleep_on(&mut fixture, &command_executor::DefaultCommandExecutor).await?;
 
         assert!(
             elapsed < std::time::Duration::from_millis(1500),
