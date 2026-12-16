@@ -14,6 +14,13 @@ use std::time::{Duration, Instant};
 pub(crate) const SHELL_AND_CHILD: &str = "sleep 30 & echo pids=$$,$!; wait";
 
 fn executors() -> Vec<(&'static str, Box<dyn CommandExecutor>)> {
+    executors_writing_to(None)
+}
+
+/// The executors; a sandboxed one may write to `writable`.
+fn executors_writing_to(
+    #[allow(unused)] writable: Option<&std::path::Path>,
+) -> Vec<(&'static str, Box<dyn CommandExecutor>)> {
     #[allow(unused_mut)]
     let mut executors: Vec<(&'static str, Box<dyn CommandExecutor>)> = vec![
         ("default", Box::new(DefaultCommandExecutor)),
@@ -24,7 +31,15 @@ fn executors() -> Vec<(&'static str, Box<dyn CommandExecutor>)> {
         "sandboxed",
         Box::new(crate::SandboxedCommandExecutor::new(
             Box::new(DefaultCommandExecutor),
-            sandbox::SandboxPolicy::ReadOnly,
+            match writable {
+                Some(root) => sandbox::SandboxPolicy::WorkspaceWrite {
+                    writable_roots: vec![root.to_path_buf()],
+                    network_access: false,
+                    exclude_tmpdir_env_var: true,
+                    exclude_slash_tmp: true,
+                },
+                None => sandbox::SandboxPolicy::ReadOnly,
+            },
             None,
             None,
         )),
@@ -132,6 +147,41 @@ async fn a_dropped_call_leaves_no_process_behind() {
             tokio::select! {
                 result = run => panic!("{name}: ended early: {:?}", result.map(|r| r.output)),
                 pids = Pids::wait_reported(&recorder) => pids,
+            }
+        };
+        assert!(pids.gone().await, "{name}: {:?} survived the drop", pids.0);
+    }
+}
+
+#[cfg(target_family = "unix")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_call_without_a_callback_leaves_no_process_behind() {
+    // Format-on-save runs `execute`, without a callback: the pids go to a
+    // file instead of the stream.
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    for (name, executor) in executors_writing_to(Some(&dir)) {
+        let file = dir.join(format!("{name}.pids"));
+        let command = format!("sleep 30 & echo $$,$! > {}; wait", file.display());
+        let pids = {
+            let run = executor.execute(&command, Some(&dir), None);
+            let reported = async {
+                loop {
+                    let text = std::fs::read_to_string(&file).unwrap_or_default();
+                    let pids: Vec<i32> = text
+                        .trim()
+                        .split(',')
+                        .filter_map(|pid| pid.parse().ok())
+                        .collect();
+                    if text.ends_with('\n') && pids.len() == 2 {
+                        return Pids(pids);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = run => panic!("{name}: ended early: {result:?}"),
+                pids = reported => pids,
             }
         };
         assert!(pids.gone().await, "{name}: {:?} survived the drop", pids.0);

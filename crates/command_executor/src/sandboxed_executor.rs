@@ -11,9 +11,6 @@ use tracing::warn;
 
 use crate::{CommandExecutor, CommandOutput, SandboxCommandRequest, StreamingCallback};
 
-#[cfg(target_os = "macos")]
-use sandbox::SeatbeltInvocation;
-
 /// Wraps a command executor with a sandbox policy. On macOS restricted
 /// policies are enforced with seatbelt (`sandbox-exec`); on other platforms
 /// commands run unrestricted with a warning.
@@ -65,17 +62,24 @@ impl CommandExecutor for SandboxedCommandExecutor {
                 .await;
         }
 
-        let policy = self.effective_policy(sandbox_request);
-
+        // Without a callback there is no terminal card: plain pipes, through
+        // the same driver as everything else.
         #[cfg(target_os = "macos")]
         {
-            return self
-                .execute_with_seatbelt(&policy, command_line, working_dir)
-                .await;
+            let cwd = canonical_working_dir(working_dir)?;
+            let spec = self.prepare_pty_spawn(command_line, &cwd, sandbox_request)?;
+            return crate::driver::run_to_end(
+                spec,
+                working_dir,
+                None,
+                crate::driver::RunOptions::pipes(),
+            )
+            .await;
         }
 
         #[cfg(not(target_os = "macos"))]
         {
+            let policy = self.effective_policy(sandbox_request);
             warn!(
                 "Sandbox policy {:?} requested but sandboxing is not supported on this platform; running unrestricted",
                 policy
@@ -107,11 +111,10 @@ impl CommandExecutor for SandboxedCommandExecutor {
                 .await;
         }
 
-        // Restricted streaming runs on the shared backend-PTY path with a
-        // seatbelt-wrapped spawn spec — sandboxed commands are no special
+        // Restricted streaming runs on a backend PTY through the driver with
+        // a seatbelt-wrapped spawn spec; sandboxed commands are no special
         // case: they get the same live raw-output streaming, terminal
-        // lifecycle callbacks, and `should_continue` cancellation as
-        // unsandboxed blocking commands.
+        // lifecycle callbacks, timeout and stop as unsandboxed ones.
         #[cfg(target_os = "macos")]
         {
             let cwd = canonical_working_dir(working_dir)?;
@@ -225,75 +228,6 @@ fn push_unique_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
     {
         roots.push(candidate);
     }
-}
-
-#[cfg(target_os = "macos")]
-impl SandboxedCommandExecutor {
-    /// Non-streaming (blocking) seatbelt execution, used by `execute` only
-    /// (e.g. format-on-save). Streaming executions go through
-    /// [`crate::driver::run_to_end`] with a spec from
-    /// [`CommandExecutor::prepare_pty_spawn`] instead.
-    async fn execute_with_seatbelt(
-        &self,
-        policy: &SandboxPolicy,
-        command_line: &str,
-        working_dir: Option<&PathBuf>,
-    ) -> Result<CommandOutput> {
-        let cwd = canonical_working_dir(working_dir)?;
-        let (shell, shell_args) = shell_command(command_line, true);
-        let mut command_vec = Vec::with_capacity(shell_args.len() + 1);
-        command_vec.push(shell);
-        command_vec.extend(shell_args);
-
-        let invocation = sandbox::build_seatbelt_invocation(command_vec, policy, &cwd)
-            .map_err(|e| anyhow::anyhow!("Failed to prepare seatbelt invocation: {e}"))?;
-
-        self.run_blocking(policy, invocation, &cwd).await
-    }
-
-    async fn run_blocking(
-        &self,
-        policy: &SandboxPolicy,
-        invocation: SeatbeltInvocation,
-        cwd: &PathBuf,
-    ) -> Result<CommandOutput> {
-        let SeatbeltInvocation {
-            executable,
-            args,
-            policy_path,
-        } = invocation;
-
-        // Use tokio's async Command to avoid blocking the runtime.
-        let mut cmd = process_env::command(executable);
-        cmd.args(&args);
-        cmd.current_dir(cwd);
-        cmd.env("CODE_ASSISTANT_SANDBOX", "seatbelt");
-        if !policy.has_full_network_access() {
-            cmd.env("CODE_ASSISTANT_SANDBOX_NETWORK_DISABLED", "1");
-        }
-
-        let output = cmd.output().await?;
-        drop(policy_path);
-
-        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-        if !output.stderr.is_empty() {
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
-        }
-
-        Ok(CommandOutput::exited(output.status.code(), combined))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn shell_command(command_line: &str, redirect_stderr: bool) -> (String, Vec<String>) {
-    let shell = crate::shell();
-    let mut args: Vec<String> = shell.args.iter().map(|arg| arg.to_string()).collect();
-    if redirect_stderr {
-        args.push(format!("{command_line} 2>&1"));
-    } else {
-        args.push(command_line.to_string());
-    }
-    (shell.program, args)
 }
 
 #[cfg(target_os = "macos")]

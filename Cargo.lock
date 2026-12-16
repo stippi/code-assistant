@@ -1834,6 +1834,7 @@ dependencies = [
  "process_env",
  "pty_session",
  "sandbox",
+ "tempfile",
  "tokio",
  "tracing",
 ]
