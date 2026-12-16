@@ -455,9 +455,11 @@ impl SessionInstance {
     /// Ask the running agent to stop at its next streaming checkpoint.
     /// Pending permission requests resolve as denied and an open target
     /// question is dropped, so the agent does not stay blocked waiting for
-    /// an answer.
+    /// an answer. Running foreground commands are interrupted; any other
+    /// tool still running after a grace period is abandoned by the run.
     pub fn request_stop(&self) {
         self.cancellation.cancel();
+        self.terminal_interrupts.request_all();
         self.stop_requested
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.pending_permission_requests.deny_all();
