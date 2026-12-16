@@ -1828,11 +1828,17 @@ impl SessionManager {
             }
 
             // Last, so the command's own run starts after this one has
-            // published its end.
+            // published its end. A message a stopped or failed run leaves
+            // queued stays shown.
             if let Some(command) = waiting {
                 events_clone.publish_ui(
                     &session_id_clone,
-                    UiEvent::UpdatePendingMessage { message: None },
+                    UiEvent::UpdatePendingMessage {
+                        message: crate::session::instance::pending_summary(
+                            &pending_message_for_task,
+                            &waiting_command,
+                        ),
+                    },
                 );
                 command.settle(result.is_ok() && !cancellation.is_cancelled());
             }

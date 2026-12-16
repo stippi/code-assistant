@@ -1328,6 +1328,49 @@ mod tests {
         assert_eq!(service.take_pending_message(id).await.unwrap(), None);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_queued_with_a_command_stays_shown_when_the_run_is_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let llm = crate::mocks::PendingLLMProvider::default();
+        let (service, _) = test_service_with_llm(tmp.path(), llm.clone().into_factory());
+        let id = service.create_session(None, None).await.unwrap();
+        let mut subscription = service.subscribe();
+        service
+            .send_user_message(id.clone(), "Build X".into(), vec![], None)
+            .await
+            .unwrap();
+        llm.entered.notified().await;
+        service
+            .queue_user_message(id.clone(), "Also this".into(), vec![])
+            .await
+            .unwrap();
+        service
+            .queue_user_message(id.clone(), "/handoff".into(), vec![])
+            .await
+            .unwrap();
+
+        service.request_stop(id.clone()).await.unwrap();
+        let mut shown = Vec::new();
+        next(&mut subscription, &id, |event| match event {
+            UiEvent::UpdatePendingMessage { message } => {
+                shown.push(message);
+                None
+            }
+            UiEvent::DraftReturned { .. } => Some(()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            shown.last(),
+            Some(&Some("Also this".to_string())),
+            "{shown:?}"
+        );
+        assert_eq!(
+            service.take_pending_message(id).await.unwrap().as_deref(),
+            Some("Also this")
+        );
+    }
+
     #[tokio::test]
     async fn one_command_waits_after_the_queued_message() {
         let tmp = tempfile::tempdir().unwrap();
