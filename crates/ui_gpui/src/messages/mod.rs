@@ -43,9 +43,15 @@ pub(crate) fn wall_clock_millis() -> u128 {
         .as_millis()
 }
 
-/// The composer and the transcript share a centered column at every zoom level.
-pub(crate) fn column_width(cx: &App) -> Pixels {
-    cx.theme().font_size * 51.
+/// Keep the existing reading width in compact layouts. In wider panes,
+/// leave 7.5% on either side until the column reaches its maximum width.
+pub(crate) fn column_width(available: Pixels, font_size: Pixels) -> Pixels {
+    let available = available.max(px(0.));
+    (available * 0.85)
+        .max(font_size * 51.)
+        .min(px(1200.))
+        .min(available)
+        .round()
 }
 
 /// How long the "previous user message" button's show condition must hold
@@ -71,7 +77,7 @@ struct SavedScroll {
 /// in long sessions with many messages — off-screen messages skip render/layout/paint
 /// entirely.
 pub struct MessagesView {
-    last_column: Option<Pixels>,
+    last_font_size: Option<Pixels>,
     message_queue: Arc<Mutex<Vec<Entity<MessageContainer>>>>,
     current_pending_message: Arc<Mutex<Option<String>>>,
     /// Current project (used to detect cross-project tool calls)
@@ -197,7 +203,7 @@ impl MessagesView {
         });
 
         Self {
-            last_column: None,
+            last_font_size: None,
             message_queue,
             current_pending_message: Arc::new(Mutex::new(None)),
             current_project: Arc::new(Mutex::new(String::new())),
@@ -1003,11 +1009,11 @@ impl Render for MessagesView {
         }
 
         // Zoom can rewrap cached rows even when the window width stays the same.
-        let column = column_width(cx);
+        let font_size = cx.theme().font_size;
         if self
-            .last_column
-            .replace(column)
-            .is_some_and(|old| old != column)
+            .last_font_size
+            .replace(font_size)
+            .is_some_and(|old| old != font_size)
         {
             self.list_state.remeasure();
         }
@@ -1100,16 +1106,17 @@ impl Render for MessagesView {
                 // The list is wider than its viewport (see the `messages`
                 // container), so a narrow column limits the rows, not the
                 // list's width.
-                let mut max_width = column;
-                let viewport_width = this.list_bounds.get().size.width;
-                if viewport_width > px(0.) && viewport_width < max_width {
-                    max_width = viewport_width;
-                }
+                let max_width = column_width(this.list_bounds.get().size.width, font_size);
                 let row = div()
                     .w_full()
                     .flex()
                     .justify_center()
-                    .child(div().max_w(max_width).w_full().child(inner))
+                    .child(
+                        div()
+                            .debug_selector(|| "transcript-column".into())
+                            .w(max_width)
+                            .child(inner),
+                    )
                     .into_any_element();
                 frame_profile::timed(frame_profile::ROW, row)
             }),

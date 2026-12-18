@@ -1904,6 +1904,12 @@ impl Render for MainScreen {
         self.tick_sidebar_animations(window, cx);
         let sidebar_scale = self.sidebar_animation_scale();
         let right_sidebar_scale = self.right_sidebar_animation_scale();
+        let left_width = animated_width(crate::sidebar::sidebar_width(cx), sidebar_scale);
+        let right_width = animated_width(self.right_sidebar_width, right_sidebar_scale);
+        let chat_width = crate::messages::column_width(
+            window.viewport_size().width - left_width - right_width,
+            cx.theme().font_size,
+        );
         let permission_prompts = self.render_permission_prompts(cx);
         self.sync_question_prompt(window, cx);
         let question_prompt = self.question_prompt.clone();
@@ -2090,10 +2096,8 @@ impl Render for MainScreen {
                     // animates; the sidebar keeps its full width inside.
                     .when(sidebar_scale > 0.0, {
                         let sidebar = self.project_sidebar.clone();
-                        let width =
-                            animated_width(crate::sidebar::sidebar_width(cx), sidebar_scale);
                         move |el| {
-                            el.child(div().flex_none().overflow_hidden().w(width).child(
+                            el.child(div().flex_none().overflow_hidden().w(left_width).child(
                                 frame_profile::timed("region.sidebar", sidebar.into_any_element()),
                             ))
                         }
@@ -2139,7 +2143,8 @@ impl Render for MainScreen {
                                 div()
                                     .flex_none()
                                     .w_full()
-                                    .max_w(crate::messages::column_width(cx))
+                                    .debug_selector(|| "composer-column".into())
+                                    .max_w(chat_width)
                                     .mx_auto()
                                     .px_3()
                                     .pt_2()
@@ -2172,7 +2177,6 @@ impl Render for MainScreen {
                         // The clip animates; the content keeps its full width and
                         // slides in, so text does not re-wrap on every frame.
                         let content_width = self.right_sidebar_width;
-                        let sidebar_width = animated_width(content_width, right_sidebar_scale);
                         let resizing = self.right_sidebar_resizing;
                         let handle_mouse_down =
                             cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _window, cx| {
@@ -2188,7 +2192,7 @@ impl Render for MainScreen {
                                     .flex_none()
                                     .h_full()
                                     .overflow_hidden()
-                                    .w(sidebar_width)
+                                    .w(right_width)
                                     .child(
                                         div()
                                             .h_full()
