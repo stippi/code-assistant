@@ -99,12 +99,6 @@ impl BlockView {
         renderer: &dyn crate::tool_cards::ToolBlockRenderer,
         theme: &gpui_kit::component::theme::Theme,
     ) -> gpui_kit::AnyElement {
-        let is_dark = theme.background.l < 0.5;
-        let header_bg = if is_dark {
-            gpui_kit::hsla(0.0, 0.0, 0.15, 1.0)
-        } else {
-            gpui_kit::hsla(0.0, 0.0, 0.93, 1.0)
-        };
         let header_text_color = theme.muted_foreground;
         let icon = file_icons::get().get_tool_icon(&block.name);
         let label = single_line(&renderer.describe(block));
@@ -119,7 +113,7 @@ impl BlockView {
                 div()
                     .px_3()
                     .py_1p5()
-                    .bg(header_bg)
+                    .bg(theme.muted)
                     .flex()
                     .flex_row()
                     .items_center()

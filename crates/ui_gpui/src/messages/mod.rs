@@ -43,9 +43,10 @@ pub(crate) fn wall_clock_millis() -> u128 {
         .as_millis()
 }
 
-/// Maximum width of the message content area. On wide viewports, messages
-/// stay centered rather than stretching edge-to-edge for comfortable reading.
-const MAX_MESSAGE_WIDTH: f32 = 720.0;
+/// The composer and the transcript share a centered column at every zoom level.
+pub(crate) fn column_width(cx: &App) -> Pixels {
+    cx.theme().font_size * 51.
+}
 
 /// How long the "previous user message" button's show condition must hold
 /// before the button appears.
@@ -70,6 +71,7 @@ struct SavedScroll {
 /// in long sessions with many messages — off-screen messages skip render/layout/paint
 /// entirely.
 pub struct MessagesView {
+    last_column: Option<Pixels>,
     message_queue: Arc<Mutex<Vec<Entity<MessageContainer>>>>,
     current_pending_message: Arc<Mutex<Option<String>>>,
     /// Current project (used to detect cross-project tool calls)
@@ -195,6 +197,7 @@ impl MessagesView {
         });
 
         Self {
+            last_column: None,
             message_queue,
             current_pending_message: Arc::new(Mutex::new(None)),
             current_project: Arc::new(Mutex::new(String::new())),
@@ -970,16 +973,44 @@ impl Render for MessagesView {
                 .size_full()
                 .bg(cx.theme().popover)
                 .child(
-                    div().flex().flex_col().items_center().gap_2().child(
-                        div()
-                            .text_size(rems(1.125))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Select a session or start a new one from the sidebar"),
-                    ),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .child(
+                            gpui_kit::svg()
+                                .path("icons/message_circle_plus.svg")
+                                .size_8()
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(1.25))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().foreground)
+                                .child("Start a session"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Choose a project or reopen a session in the sidebar."),
+                        ),
                 )
                 .into_any();
         }
 
+        // Zoom can rewrap cached rows even when the window width stays the same.
+        let column = column_width(cx);
+        if self
+            .last_column
+            .replace(column)
+            .is_some_and(|old| old != column)
+        {
+            self.list_state.remeasure();
+        }
         let total_items = self.message_queue.lock().unwrap().len();
 
         // The pending message is rendered as an extra item after all messages
@@ -1066,11 +1097,10 @@ impl Render for MessagesView {
                     // Activity indicator (last item)
                     activity_indicator::render_activity_indicator(this, cx)
                 };
-                let scale = cx.theme().font_size / px(16.0);
                 // The list is wider than its viewport (see the `messages`
                 // container), so a narrow column limits the rows, not the
                 // list's width.
-                let mut max_width = px(MAX_MESSAGE_WIDTH * scale);
+                let mut max_width = column;
                 let viewport_width = this.list_bounds.get().size.width;
                 if viewport_width > px(0.) && viewport_width < max_width {
                     max_width = viewport_width;
@@ -1182,6 +1212,7 @@ impl Render for MessagesView {
                 }
             })
             .id("messages")
+            .debug_selector(|| "transcript-viewport".into())
             .relative()
             .flex()
             .flex_col()

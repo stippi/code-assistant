@@ -72,16 +72,9 @@ impl ToolBlockRenderer for DiffCardRenderer {
 
         let path_label = extract_path_or_paths(tool);
         let has_error = tool.status == ToolStatus::Error;
-        let is_dark = theme.background.l < 0.5;
 
         let scale = card_ctx.animation_scale;
         let is_collapsed = card_ctx.is_collapsed;
-
-        let header_bg = if is_dark {
-            gpui_kit::hsla(0.0, 0.0, 0.15, 1.0)
-        } else {
-            gpui_kit::hsla(0.0, 0.0, 0.93, 1.0)
-        };
 
         // --- Card container ---
 
@@ -239,7 +232,7 @@ impl ToolBlockRenderer for DiffCardRenderer {
             .group("diff-header")
             .px_3()
             .py_1p5()
-            .bg(header_bg)
+            .bg(theme.muted)
             .cursor_pointer()
             .flex()
             .flex_row()

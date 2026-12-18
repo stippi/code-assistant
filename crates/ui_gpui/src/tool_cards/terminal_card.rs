@@ -236,13 +236,7 @@ impl ToolBlockRenderer for TerminalCardRenderer {
         let is_collapsed = card_ctx.is_collapsed;
 
         // --- Build the card ---
-        let is_dark = is_dark_theme(theme);
         let has_error = is_card_error(is_running, exit_status, is_live, &tool.status);
-        let header_bg = if is_dark {
-            gpui_kit::hsla(0.0, 0.0, 0.15, 1.0)
-        } else {
-            gpui_kit::hsla(0.0, 0.0, 0.93, 1.0)
-        };
 
         let mut card = div()
             .w_full()
@@ -467,7 +461,7 @@ impl ToolBlockRenderer for TerminalCardRenderer {
                 .group("term-header")
                 .px_3()
                 .py_1p5()
-                .bg(header_bg)
+                .bg(theme.muted)
                 .cursor_pointer()
                 .flex()
                 .flex_row()
@@ -535,12 +529,6 @@ impl TerminalCardRenderer {
         show_stop: bool,
         theme: &gpui_kit::component::theme::Theme,
     ) -> gpui_kit::Div {
-        let is_dark = is_dark_theme(theme);
-        let header_bg = if is_dark {
-            gpui_kit::hsla(0.0, 0.0, 0.15, 1.0)
-        } else {
-            gpui_kit::hsla(0.0, 0.0, 0.93, 1.0)
-        };
         let border_color = theme.border;
         let header_text_color = theme.muted_foreground;
 
@@ -564,7 +552,7 @@ impl TerminalCardRenderer {
                 div()
                     .px_3()
                     .py_1p5()
-                    .bg(header_bg)
+                    .bg(theme.muted)
                     .flex()
                     .flex_row()
                     .justify_between()

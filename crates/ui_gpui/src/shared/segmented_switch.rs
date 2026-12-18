@@ -21,6 +21,12 @@ const SEGMENT_HEIGHT: Rems = rems(1.625);
 const SEGMENT_GAP: Rems = rems(0.125);
 const TRACK_PADDING: Rems = rems(0.1875);
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Switch(Rems),
+    Toggle,
+}
+
 /// A switch over `segments` (value, label) with `selected` active.
 /// `on_select` runs when another segment is clicked. `id` keys the pill's
 /// spring and the segments' element ids.
@@ -32,7 +38,35 @@ pub fn segmented_switch<T: Copy + PartialEq + 'static>(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    switch(id, segments, Some(selected), false, on_select, window, cx)
+    switch(
+        id,
+        segments,
+        Some(selected),
+        Mode::Switch(SEGMENT_WIDTH),
+        on_select,
+        window,
+        cx,
+    )
+}
+
+/// A pair of wide segments for the session sidebar.
+pub(crate) fn wide_switch<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    segments: &[(T, &'static str); 2],
+    selected: T,
+    on_select: impl Fn(T, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    switch(
+        id,
+        segments,
+        Some(selected),
+        Mode::Switch(rems(8.)),
+        on_select,
+        window,
+        cx,
+    )
 }
 
 /// Like [`segmented_switch`], but nothing may be selected (no pill), and
@@ -46,23 +80,24 @@ pub fn segmented_toggle<T: Copy + PartialEq + 'static>(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    switch(id, segments, selected, true, on_click, window, cx)
+    switch(id, segments, selected, Mode::Toggle, on_click, window, cx)
 }
 
 fn switch<T: Copy + PartialEq + 'static>(
     id: &'static str,
     segments: &[(T, &'static str)],
     selected: Option<T>,
-    selected_clickable: bool,
+    mode: Mode,
     on_select: impl Fn(T, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let (track, active) = if cx.theme().is_dark() {
-        (hsla(0., 0., 0., 0.25), hsla(0., 0., 1., 0.12))
-    } else {
-        (hsla(0., 0., 0., 0.07), hsla(0., 0., 1., 1.))
+    let width = match mode {
+        Mode::Switch(width) => width,
+        Mode::Toggle => SEGMENT_WIDTH,
     };
+    let track = cx.theme().muted;
+    let active = cx.theme().popover;
     let ink = hsla(0., 0., 0., 0.1);
     let shadow = vec![
         BoxShadow::new(px(0.), px(1.), ink).blur_radius(px(1.5)),
@@ -72,7 +107,7 @@ fn switch<T: Copy + PartialEq + 'static>(
     ];
     let index =
         selected.and_then(|selected| segments.iter().position(|(value, _)| *value == selected));
-    let target = rems(index.unwrap_or_default() as f32 * (SEGMENT_WIDTH.0 + SEGMENT_GAP.0));
+    let target = rems(index.unwrap_or_default() as f32 * (width.0 + SEGMENT_GAP.0));
     let pill_left = spring(
         (id, "left"),
         target,
@@ -81,7 +116,7 @@ fn switch<T: Copy + PartialEq + 'static>(
         cx,
     );
     let on_select = Rc::new(on_select);
-    let foreground = cx.theme().foreground;
+    let foreground = cx.theme().primary;
     let muted = cx.theme().muted_foreground;
 
     div()
@@ -99,10 +134,10 @@ fn switch<T: Copy + PartialEq + 'static>(
                     .absolute()
                     .top(TRACK_PADDING)
                     .left(rems(TRACK_PADDING.0 + pill_left.0))
-                    .w(SEGMENT_WIDTH)
+                    .w(width)
                     .h(SEGMENT_HEIGHT)
-                    .rounded_md()
                     .bg(active)
+                    .rounded_md()
                     .shadow(shadow),
             )
         })
@@ -111,7 +146,7 @@ fn switch<T: Copy + PartialEq + 'static>(
             div()
                 .id(SharedString::from(format!("{id}-{label}")))
                 .debug_selector(move || format!("{id}-{label}"))
-                .w(SEGMENT_WIDTH)
+                .w(width)
                 .h(SEGMENT_HEIGHT)
                 .flex()
                 .items_center()
@@ -119,7 +154,7 @@ fn switch<T: Copy + PartialEq + 'static>(
                 .text_size(rems(0.8125))
                 .map(|el| {
                     let is_selected = index == Some(i);
-                    if is_selected && !selected_clickable {
+                    if is_selected && matches!(mode, Mode::Switch(_)) {
                         el.text_color(foreground)
                     } else {
                         let el = if is_selected {

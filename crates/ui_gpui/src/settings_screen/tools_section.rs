@@ -174,15 +174,9 @@ impl Render for ToolsSection {
             .flex_col()
             .gap_4()
             .w_full()
-            .max_w(px(700.))
+            .max_w(super::CONTENT_WIDTH)
             .mx_auto()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().muted_foreground)
-                    .child("BUILT-IN TOOLS"),
-            )
+            .child(super::heading("Built-in tools", cx))
             .child(
                 div()
                     .text_xs()

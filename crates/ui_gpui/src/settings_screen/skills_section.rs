@@ -212,16 +212,10 @@ impl Render for SkillsSection {
             .flex_col()
             .gap_4()
             .w_full()
-            .max_w(px(700.))
+            .max_w(super::CONTENT_WIDTH)
             .mx_auto()
             // Header
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().muted_foreground)
-                    .child("SKILLS"),
-            )
+            .child(super::heading("Skills", cx))
             // Toggles card
             .child(
                 div()

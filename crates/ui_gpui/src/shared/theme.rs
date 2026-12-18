@@ -1,89 +1,65 @@
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
-use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, hsla, rgb, rgba};
+use gpui_kit::component::theme::{Theme, ThemeColor, ThemeMode};
+use gpui_kit::{App, Hsla, hsla, rgb};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-/// Define our custom dark theme colors - matching existing colors
-pub fn custom_dark_theme() -> gpui_kit::component::theme::ThemeColor {
-    let mut colors = *gpui_kit::component::theme::ThemeColor::dark();
-
-    // Main backgrounds
-    colors.background = rgb(0x2c2c2c).into(); // Primary background
-    colors.popover = rgb(0x303030).into(); // Message area background (was card)
-    colors.title_bar = rgb(0x303030).into(); // Titlebar background
-    colors.title_bar_border = rgb(0x404040).into(); // Titlebar border
-
-    // Sidebar
-    colors.sidebar = rgb(0x252525).into(); // Sidebar background
-    colors.sidebar_border = rgb(0x404040).into(); // Sidebar border
-
-    // Hairlines and control outlines; the stock dark values sit below the
-    // background above and would not show.
-    colors.border = rgb(0x404040).into();
-    colors.input = rgb(0x404040).into();
-
-    // Text colors
-    colors.foreground = rgba(0xFAFAFAFF).into(); // Main text
-    colors.muted_foreground = rgb(0xAAAAAA).into(); // Secondary text
-
-    // Info - blue accent
-    colors.info = rgba(0x5BC1FEFF).into();
-    colors.info_foreground = rgba(0x93B8CEFF).into();
-
-    // Buttons
-    colors.primary = rgb(0x0099EE).into(); // Primary button (submit)
-    colors.primary_hover = rgb(0x4466CC).into();
-    colors.danger = rgb(0xFF2934).into(); // Danger button (stop)
-    colors.danger_hover = rgb(0xFF3D46).into();
-
-    // Tool status colors
-    colors.success = rgb(0x47D136).into();
-    colors.warning = rgb(0xFD8E3F).into();
-
-    // Accent colors (hover/selection highlights, inline code background)
-    colors.accent = rgb(0x353535).into();
-    colors.accent_foreground = rgba(0xD6D6D6FF).into();
-
-    colors
+pub fn custom_dark_theme() -> ThemeColor {
+    let mut colors = *ThemeColor::dark();
+    colors.popover = rgb(0x1b1c22).into();
+    colors.title_bar = rgb(0x18191f).into();
+    colors.sidebar = rgb(0x15161b).into();
+    colors.muted = rgb(0x262730).into();
+    colors.border = rgb(0x363741).into();
+    colors.foreground = rgb(0xf0f0f6).into();
+    colors.muted_foreground = rgb(0xaaaebb).into();
+    colors.primary = rgb(0xada5ff).into();
+    colors.primary_foreground = rgb(0x111217).into();
+    colors.success = rgb(0x68d6a0).into();
+    colors.warning = rgb(0xf7ba67).into();
+    colors.danger = rgb(0xff818e).into();
+    colors.info_foreground = rgb(0x93b8ce).into();
+    finish_palette(colors)
 }
 
-/// Define equivalent light theme colors with good contrast
-pub fn custom_light_theme() -> gpui_kit::component::theme::ThemeColor {
-    let mut colors = *gpui_kit::component::theme::ThemeColor::light();
+pub fn custom_light_theme() -> ThemeColor {
+    let mut colors = *ThemeColor::light();
+    colors.popover = rgb(0xffffff).into();
+    colors.title_bar = rgb(0xfafafe).into();
+    colors.sidebar = rgb(0xf4f5fa).into();
+    colors.muted = rgb(0xeeeef7).into();
+    colors.border = rgb(0xdedfe9).into();
+    colors.foreground = rgb(0x212232).into();
+    colors.muted_foreground = rgb(0x585c71).into();
+    colors.primary = rgb(0x5847c9).into();
+    colors.primary_foreground = rgb(0xffffff).into();
+    colors.success = rgb(0x117449).into();
+    colors.warning = rgb(0x955007).into();
+    colors.danger = rgb(0xbf3043).into();
+    colors.info_foreground = rgb(0x0060a0).into();
+    finish_palette(colors)
+}
 
-    // Main backgrounds
-    colors.background = rgb(0xF5F5F5).into(); // Light gray background
-    colors.popover = rgb(0xFFFFFF).into(); // White message area (was card)
-    colors.title_bar = rgb(0xE5E5E5).into(); // Light gray titlebar
-    colors.title_bar_border = rgb(0xD0D0D0).into(); // Light border
-
-    // Sidebar
-    colors.sidebar = rgb(0xEAEAEA).into(); // Light sidebar
-    colors.sidebar_border = rgb(0xD0D0D0).into(); // Light border
-
-    // Text colors
-    colors.foreground = rgb(0x333333).into(); // Dark text for contrast
-    colors.muted_foreground = rgb(0x777777).into(); // Medium gray text
-
-    // Info - blue accent (adjusted for light mode)
-    colors.info = rgb(0x0085D1).into();
-    colors.info_foreground = rgb(0x0060A0).into();
-
-    // Buttons
-    colors.primary = rgb(0x53AEFF).into(); // Primary button (submit)
-    colors.primary_hover = rgb(0x3355BB).into();
-    colors.danger = rgb(0xFF2934).into(); // Danger button (stop)
-    colors.danger_hover = rgb(0xFF3D46).into();
-
-    // Tool status colors
-    colors.success = rgb(0x2BB517).into();
-    colors.warning = rgb(0xDD7B30).into();
-
-    // Accent colors (hover/selection highlights, inline code background)
-    colors.accent = rgb(0xECECEC).into();
-    colors.accent_foreground = rgba(0x333333FF).into();
-
+fn finish_palette(mut colors: ThemeColor) -> ThemeColor {
+    colors.background = colors.title_bar;
+    colors.secondary = colors.muted;
+    colors.accent = colors.muted;
+    colors.input = colors.border;
+    colors.sidebar_border = colors.border;
+    colors.title_bar_border = colors.border;
+    colors.secondary_foreground = colors.foreground;
+    colors.popover_foreground = colors.foreground;
+    colors.accent_foreground = colors.foreground;
+    colors.primary_hover = colors.primary.opacity(0.88);
+    colors.primary_active = colors.primary;
+    colors.button_primary = colors.primary;
+    colors.button_primary_hover = colors.primary_hover;
+    colors.button_primary_active = colors.primary_active;
+    colors.button_primary_foreground = colors.primary_foreground;
+    colors.ring = colors.primary;
+    colors.link = colors.primary;
+    colors.link_hover = colors.primary;
+    colors.info = colors.primary;
     colors
 }
 
@@ -133,13 +109,18 @@ fn apply_custom_theme(cx: &mut App) {
         ThemeMode::Dark => custom_dark_theme(),
         ThemeMode::Light => custom_light_theme(),
     };
+    theme.tokens = (&theme.colors).into();
     theme.highlight_theme = syntax_theme(theme.mode);
+    Theme::sync_base(cx);
 }
 
 /// Initialize the themes in the app, optionally restoring a saved mode.
 pub fn init_themes(cx: &mut App, mode: Option<ThemeMode>) {
-    // Register the theme
-    gpui_kit::component::theme::init(cx);
+    // Component startup already installed the registry. Replacing it fires
+    // the old registry observer, which resets the palette on the next frame.
+    if !cx.has_global::<Theme>() {
+        gpui_kit::component::theme::init(cx);
+    }
 
     // If a saved mode was provided, apply it; otherwise use whatever default was set.
     if let Some(mode) = mode {
@@ -161,10 +142,10 @@ pub fn toggle_theme(window: Option<&mut gpui_kit::Window>, cx: &mut App) -> Them
         ThemeMode::Light => ThemeMode::Dark,
     };
     Theme::change(new_mode, window, cx);
-    apply_custom_theme(cx);
 
     // Restore font_size that was clobbered by Theme::change → apply_config.
     cx.global_mut::<Theme>().font_size = current_font_size;
+    apply_custom_theme(cx);
 
     new_mode
 }
@@ -234,6 +215,20 @@ mod tests {
         };
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn layout_text_and_controls_have_contrast_in_both_modes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = theme_for(mode);
+            for bg in [theme.popover, theme.sidebar, theme.muted, theme.title_bar] {
+                for fg in [theme.foreground, theme.muted_foreground, theme.primary] {
+                    let ratio = contrast(fg.into(), bg.into());
+                    assert!(ratio >= 4.5, "{mode:?} {fg:?} on {bg:?}: {ratio:.2}");
+                }
+            }
+            assert!(contrast(theme.primary_foreground.into(), theme.primary.into()) >= 4.5);
+        }
     }
 
     #[test]

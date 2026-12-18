@@ -137,9 +137,13 @@ fn a_long_notification_stays_within_the_window(cx: &mut TestAppContext) {
         test.shows("notification-label")
     });
 
+    let column = test.cx.update(|_, cx| crate::messages::column_width(cx));
+    let viewport = test.cx.debug_bounds("transcript-viewport").unwrap();
     let label = test.cx.debug_bounds("notification-label").unwrap();
-    // The widest a message gets.
-    assert!(label.size.width <= gpui_kit::px(720.), "{label:?}");
-    // One line, not wrapped.
+    assert!(label.size.width <= column, "{label:?}");
+    assert!(
+        label.left() >= viewport.left() && label.right() <= viewport.right(),
+        "{label:?} outside {viewport:?}"
+    );
     assert!(label.size.height < gpui_kit::px(30.), "{label:?}");
 }

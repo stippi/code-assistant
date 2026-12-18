@@ -241,14 +241,9 @@ impl Render for VoiceSection {
             .flex_col()
             .gap_5()
             .w_full()
-            .max_w(px(700.))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().muted_foreground)
-                    .child("VOICE"),
-            )
+            .max_w(super::CONTENT_WIDTH)
+            .mx_auto()
+            .child(super::heading("Voice", cx))
             .child(
                 div()
                     .p_4()

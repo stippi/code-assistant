@@ -182,7 +182,11 @@ impl SessionListItem {
         let Some(pr) = &self.lifecycle.pull_request else {
             return Some(GitGlyph {
                 icon: "icons/git_branch.svg",
-                color: merged_violet().opacity(0.8),
+                color: if self.is_selected {
+                    cx.theme().primary
+                } else {
+                    cx.theme().muted_foreground
+                },
                 tooltip: branch.to_string(),
                 url: None,
             });
@@ -354,7 +358,7 @@ impl Render for SessionListItem {
         // while the agent is busy or blocked, otherwise the branch and what
         // its pull request waits for.
         let mut parts: Vec<String> = Vec::new();
-        let mut subtitle_color = cx.theme().muted_foreground.opacity(0.7);
+        let mut subtitle_color = cx.theme().muted_foreground;
         // What the pull request waits for, kept visible when the rest is cut.
         let mut attention: Option<(&'static str, Hsla)> = None;
         if self.show_project && !self.metadata.initial_project.is_empty() {
@@ -405,23 +409,19 @@ impl Render for SessionListItem {
             )))
             .mx(px(2.))
             .pr_1()
-            .py(px(4.))
+            .flex_none()
             .flex()
             .items_center()
             .cursor_pointer()
-            .rounded_md()
-            .border_1()
-            .border_color(if self.is_selected {
-                cx.theme().primary.opacity(0.3)
-            } else {
-                cx.theme().transparent
+            .py_2()
+            .my(px(1.))
+            .rounded_lg()
+            .when(self.is_selected, |row| {
+                row.bg(cx.theme().primary.opacity(0.13))
             })
-            .bg(if self.is_selected {
-                cx.theme().primary.opacity(0.1)
-            } else {
-                cx.theme().transparent
+            .when(recede && !self.is_hovered && !self.is_selected, |el| {
+                el.opacity(0.92)
             })
-            .when(recede && !self.is_hovered, |el| el.opacity(0.55))
             .on_hover(cx.listener(Self::on_hover))
             .when(!self.is_selected, |el| {
                 el.hover(|s| s.bg(cx.theme().muted.opacity(0.4)))
@@ -522,7 +522,7 @@ impl Render for SessionListItem {
                         div()
                             .w_full()
                             .truncate()
-                            .text_xs()
+                            .text_size(gpui_kit::rems(0.84))
                             .text_color(title_color)
                             .when(unread, |el| el.font_semibold())
                             .when(!unread, |el| el.font_medium())
@@ -534,7 +534,7 @@ impl Render for SessionListItem {
                                 .w_full()
                                 .flex()
                                 .items_center()
-                                .text_size(px(11.))
+                                .text_size(gpui_kit::rems(0.72))
                                 .child(
                                     div()
                                         .min_w_0()
@@ -598,7 +598,7 @@ impl Render for SessionListItem {
                                 div()
                                     .flex_none()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground.opacity(0.7))
+                                    .text_color(cx.theme().muted_foreground)
                                     .child(SharedString::from(date)),
                             )
                         }

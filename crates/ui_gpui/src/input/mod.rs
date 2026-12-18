@@ -1221,6 +1221,15 @@ impl InputArea {
                     .items_start()
                     .p_2()
                     .gap_2()
+                    .border_1()
+                    .border_color(if is_focused {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
+                    })
+                    .rounded_xl()
+                    .shadow_sm()
+                    .bg(cx.theme().popover)
                     .when(self.externally_locked || read_only, |el| el.opacity(0.45))
                     // A transcript's selectors and buttons take no clicks.
                     .when(read_only, |el| {
@@ -1248,15 +1257,6 @@ impl InputArea {
                             .gap_1()
                             .child({
                                 div()
-                                    .bg(cx.theme().popover)
-                                    .border(if is_focused { px(2.) } else { px(1.) })
-                                    .p(if is_focused { px(0.) } else { px(1.) })
-                                    .border_color(if is_focused {
-                                        cx.theme().primary
-                                    } else {
-                                        cx.theme().sidebar_border
-                                    })
-                                    .rounded_md()
                                     .track_focus(&text_input_handle)
                                     .children(slash_menu)
                                     .child(
@@ -1280,8 +1280,14 @@ impl InputArea {
 
                                 let mut send_button = div()
                                     .id("send-btn")
-                                    .size(px(40.))
-                                    .rounded_sm()
+                                    .debug_selector(|| "send-btn".into())
+                                    .size(px(34.))
+                                    .rounded_full()
+                                    .bg(if send_enabled {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1292,9 +1298,9 @@ impl InputArea {
                                     })
                                     .child(file_icons::render_icon(
                                         &file_icons::get().get_type_icon(file_icons::SEND),
-                                        22.0,
+                                        18.0,
                                         if send_enabled {
-                                            cx.theme().primary
+                                            cx.theme().primary_foreground
                                         } else {
                                             cx.theme().muted_foreground
                                         },
@@ -1303,42 +1309,46 @@ impl InputArea {
 
                                 if send_enabled {
                                     send_button = send_button
-                                        .hover(|s| s.bg(cx.theme().muted))
+                                        .hover(|s| s.bg(cx.theme().primary_hover))
                                         .on_click(cx.listener(Self::on_submit_click));
                                 }
                                 buttons.push(send_button);
 
-                                // Cancel button
-                                let mut cancel_button = div()
-                                    .id("cancel-btn")
-                                    .size(px(40.))
-                                    .rounded_sm()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor(if cancel_enabled {
-                                        CursorStyle::PointingHand
-                                    } else {
-                                        CursorStyle::OperationNotAllowed
-                                    })
-                                    .child(file_icons::render_icon(
-                                        &file_icons::get().get_type_icon(file_icons::STOP),
-                                        22.0,
-                                        if cancel_enabled {
-                                            cx.theme().danger
+                                // Sending a queued follow-up and stopping remain independent.
+                                if self.agent_is_running {
+                                    // Cancel button
+                                    let mut cancel_button = div()
+                                        .id("cancel-btn")
+                                        .debug_selector(|| "cancel-btn".into())
+                                        .size(px(34.))
+                                        .rounded_sm()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor(if cancel_enabled {
+                                            CursorStyle::PointingHand
                                         } else {
-                                            cx.theme().muted_foreground
-                                        },
-                                        "⬜",
-                                    ));
+                                            CursorStyle::OperationNotAllowed
+                                        })
+                                        .child(file_icons::render_icon(
+                                            &file_icons::get().get_type_icon(file_icons::STOP),
+                                            22.0,
+                                            if cancel_enabled {
+                                                cx.theme().danger
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            },
+                                            "⬜",
+                                        ));
 
-                                if cancel_enabled {
-                                    cancel_button = cancel_button
-                                        .hover(|s| s.bg(cx.theme().muted))
-                                        .on_click(cx.listener(Self::on_cancel_click));
+                                    if cancel_enabled {
+                                        cancel_button = cancel_button
+                                            .hover(|s| s.bg(cx.theme().muted))
+                                            .on_click(cx.listener(Self::on_cancel_click));
+                                    }
+
+                                    buttons.push(cancel_button);
                                 }
-
-                                buttons.push(cancel_button);
 
                                 buttons
                             }),
