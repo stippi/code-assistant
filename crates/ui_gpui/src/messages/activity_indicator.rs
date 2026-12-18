@@ -176,10 +176,10 @@ pub fn render_activity_indicator(
         .into_any_element()
 }
 
-/// Render the wakeups still to fire and the monitors running in the viewed
-/// session, with a slow spinner: without it, an idle session that goes on
-/// later would look finished once its `schedule_wakeup` / `monitor` block
-/// scrolled out of view.
+/// Render the wakeups still to fire in the viewed session, with a slow
+/// spinner: without it, an idle session that goes on later would look
+/// finished once its `schedule_wakeup` block scrolled out of view. (Running
+/// monitors show in the panel above the input.)
 pub fn render_armed_wakeups(
     view: &MessagesView,
     cx: &mut Context<MessagesView>,
@@ -228,33 +228,6 @@ pub fn render_armed_wakeups(
             n => format!("{n} wakeups · next {countdown}"),
         };
         lines.push(line("armed-wakeup".into(), text).into_any_element());
-    }
-    for monitor in view.active_monitors() {
-        let monitor_id = monitor.id;
-        let stop = div()
-            .id(("stop-monitor", monitor_id as usize))
-            .flex_none()
-            .text_size(rems(0.75))
-            .text_color(color)
-            .cursor_pointer()
-            .hover(|style| style.text_color(cx.theme().foreground))
-            .child("Stop")
-            .on_click(move |_event, _window, cx| {
-                cx.stop_propagation();
-                if let Some(gpui) = cx.try_global::<crate::Gpui>().cloned()
-                    && let Some(session_id) = gpui.get_current_session_id()
-                {
-                    gpui.cmd_stop_monitor(session_id, monitor_id);
-                }
-            });
-        lines.push(
-            line(
-                ("active-monitor", monitor_id as usize).into(),
-                format!("Monitor #{monitor_id} · {}", monitor.description),
-            )
-            .child(stop)
-            .into_any_element(),
-        );
     }
 
     div()

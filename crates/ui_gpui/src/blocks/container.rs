@@ -56,6 +56,8 @@ pub struct WakeupMessage {
 pub struct NotificationMessage {
     pub label: String,
     pub body: String,
+    /// The monitor it comes from; `None` for a background job.
+    pub monitor_id: Option<u64>,
 }
 
 /// Outcome of looking for the `schedule_wakeup` block a wakeup answers.
@@ -291,14 +293,21 @@ impl MessageContainer {
             parsed
                 .into_iter()
                 .map(|notification| {
-                    let label = match notification.kind {
-                        NotificationKind::MonitorEvent { id } => format!("Monitor #{id}"),
-                        NotificationKind::MonitorEnded { id } => format!("Monitor #{id} ended"),
-                        NotificationKind::JobExited { .. } => "Background job finished".into(),
+                    let (label, monitor_id) = match notification.kind {
+                        NotificationKind::MonitorEvent { id } => {
+                            (format!("Monitor #{id}"), Some(id))
+                        }
+                        NotificationKind::MonitorEnded { id } => {
+                            (format!("Monitor #{id} ended"), Some(id))
+                        }
+                        NotificationKind::JobExited { .. } => {
+                            ("Background job finished".into(), None)
+                        }
                     };
                     NotificationMessage {
                         label: format!("{label} · {}", notification.title),
                         body: notification.body.trim().to_string(),
+                        monitor_id,
                     }
                 })
                 .collect(),
