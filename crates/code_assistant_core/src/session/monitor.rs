@@ -1085,6 +1085,7 @@ mod tests {
     async fn a_chatty_monitor_is_published_at_most_once_a_second() {
         let (handle, sink) = recording();
         // 2 s of a line every 20 ms, delivered in 500 ms batches.
+        let started = std::time::Instant::now();
         handle.start(
             "s1".into(),
             0,
@@ -1102,9 +1103,14 @@ mod tests {
         })
         .await;
         let publishes = sink.published.lock().unwrap().len();
-        // The start, then at most one per second over about two (slow
-        // machines stretch the loop; allow for that, not for every line).
-        assert!(publishes <= 8, "{publishes} publishes");
+        // The start, then at most one per second (a loaded machine
+        // stretches the loop, so the bound follows the time it took) —
+        // never one per line.
+        let seconds = started.elapsed().as_secs_f64().ceil() as usize;
+        assert!(
+            publishes <= 2 + seconds && publishes < 100,
+            "{publishes} publishes in {seconds}s"
+        );
         handle.stop_session("s1");
         assert_eq!(
             sink.published.lock().unwrap().last(),
