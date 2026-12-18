@@ -51,15 +51,19 @@ impl Tool for SuggestCommandTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "suggest_command".into(),
-            description: "Suggest a shell command for the user to run in their own terminal \
-                (the Terminal panel next to this conversation). The user sees it with a button \
-                that puts it into the terminal's prompt; they press Enter, or edit it first. \
-                When it finishes, you receive a message starting with `[terminal]` with the \
-                command as run, its exit code and output — then continue from there.\n\
-                Use it for commands the user should run themselves rather than you: ones that \
-                need their credentials, a password or sudo, an interactive login, their \
-                confirmation for something consequential, or that need to run outside your \
-                sandbox. For commands you can run yourself, use execute_command instead.\n\
+            description: "Hand the user a shell command to run in their own terminal (the \
+                Terminal panel next to this conversation). Use this tool whenever you want the \
+                user to run a command that you will not or cannot run yourself, for example \
+                because it needs their credentials, a password or sudo, an interactive login or \
+                prompt, their decision on something consequential, or access outside your \
+                sandbox, or simply because they asked you for a command to run. Do not write \
+                such a command into your reply as a code block or inline code: call this tool \
+                instead, once per command (chain steps with `&&` when they belong together).\n\
+                The user sees the command with a button that puts it into the terminal's prompt; \
+                they press Enter, or edit it first. When it finishes, you receive a message \
+                starting with `[terminal]` with the command as run, its exit code and output: \
+                continue from there. Commands you can and should run yourself go through \
+                execute_command instead.\n\
                 Commands the user runs in that terminal on their own reach you with their next \
                 message, in a `<user-terminal>` block."
                 .into(),
