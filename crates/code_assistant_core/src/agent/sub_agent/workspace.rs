@@ -346,6 +346,24 @@ fn delete_in_background(path: PathBuf) {
     });
 }
 
+/// Remove the worktrees sub-agents of processes that are gone left in the
+/// repository of `project`, keeping what they changed on their branches.
+/// Nothing happens outside git.
+pub(crate) async fn remove_orphaned_workspaces(project: &Path) {
+    if !GitRepository::is_repo(project) {
+        return;
+    }
+    let Ok(repo_root) = GitRepository::open(project)
+        .and_then(|repo| repo.workdir().canonicalize().map_err(anyhow::Error::from))
+    else {
+        return;
+    };
+    let Ok(git) = GitBinary::new() else {
+        return;
+    };
+    remove_orphans(&git, &repo_root).await;
+}
+
 /// Remove the sub-agent worktrees of processes that are gone, keeping what
 /// they changed on their branches, and delete the trash they left.
 async fn remove_orphans(git: &GitBinary, repo_root: &Path) {

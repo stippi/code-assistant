@@ -2167,6 +2167,9 @@ async fn append_and_run(
         let cancellation = options.cancellation();
         // Claim the cross-process writer before touching the conversation.
         manager.reserve_agent_run(session_id, cancellation.clone())?;
+        if matches!(options.task, RunTask::Answer) {
+            manager.note_turn_started(session_id);
+        }
         let prepared: Result<_> = (|| {
             let node_id = manager
                 .add_user_message(session_id, content_blocks, edited_node_id)
@@ -2558,6 +2561,9 @@ async fn start_agent_impl(ctx: &ServiceCtx, session_id: &str, options: RunOption
     let mut manager = ctx.manager.lock().await;
     let cancellation = options.cancellation();
     manager.reserve_agent_run(session_id, cancellation.clone())?;
+    if matches!(options.task, RunTask::Answer) {
+        manager.note_turn_started(session_id);
+    }
     let result = schedule_agent_impl(ctx, &mut manager, session_id, options, cancellation.clone());
     if let Err(error) = &result {
         manager.finish_failed_setup(session_id, &cancellation, format!("{error:#}"));
@@ -2791,6 +2797,7 @@ pub use files::{
 mod lifecycle;
 mod new_context;
 mod pull_requests;
+mod restore;
 
 #[cfg(test)]
 mod recovery_tests;
@@ -3534,6 +3541,7 @@ mod tests {
                 timeout: std::time::Duration::from_secs(60),
                 process: std::sync::Arc::new(pty_session::PtySession::spawn(config).unwrap()),
                 output,
+                launch: None,
             },
         );
 

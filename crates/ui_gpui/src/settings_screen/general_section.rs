@@ -33,6 +33,9 @@ pub struct GeneralSection {
     settle_days_input: Entity<InputState>,
     _settle_days_subscription: Subscription,
     settle_on_merge: bool,
+    /// Continue sessions after a restart of the app; stored in
+    /// `lifecycle.json` too.
+    resume_after_restart: bool,
     /// The model reviewing tool calls in auto mode; stored in
     /// `auto-mode.json` together with the extra rules.
     auto_mode_model_select: Entity<SelectState<Vec<ModelItem>>>,
@@ -129,6 +132,7 @@ impl GeneralSection {
             settle_days_input,
             _settle_days_subscription: settle_days_subscription,
             settle_on_merge: lifecycle.auto_settle_on_merge,
+            resume_after_restart: lifecycle.resume_after_restart,
             auto_mode_model_select,
             _auto_mode_model_subscription: auto_mode_model_subscription,
             auto_mode_rules_input,
@@ -250,6 +254,12 @@ impl GeneralSection {
     fn set_settle_on_merge(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settle_on_merge = enabled;
         self.save_lifecycle_config(|config| config.auto_settle_on_merge = enabled, cx);
+        cx.notify();
+    }
+
+    fn set_resume_after_restart(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.resume_after_restart = enabled;
+        self.save_lifecycle_config(|config| config.resume_after_restart = enabled, cx);
         cx.notify();
     }
 
@@ -710,6 +720,59 @@ impl Render for GeneralSection {
                                  a branch of their own and also recognises squash merges. \
                                  Un-settling a session keeps it in the inbox until it is \
                                  active again.",
+                            ),
+                    ),
+            )
+            // After a restart
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("After a restart"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Switch::new("resume-after-restart")
+                                    .checked(self.resume_after_restart)
+                                    .with_size(Size::Small)
+                                    .on_click({
+                                        let view = cx.entity();
+                                        move |enabled, _window, app| {
+                                            let enabled = *enabled;
+                                            view.update(app, |this, cx| {
+                                                this.set_resume_after_restart(enabled, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Continue sessions after the app restarts"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "When the app quits or crashes, sessions keep what ran in \
+                                 their background: turns in progress continue, wakeups are \
+                                 armed again and monitors are started again when it starts, \
+                                 and agents are told about background commands and \
+                                 sub-agents the restart stopped. Turned off, all of it ends \
+                                 with the app.",
                             ),
                     ),
             )

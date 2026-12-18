@@ -21,8 +21,11 @@ sessions are deliberately short-lived).
 ## Scope and lifetime model
 
 - **Session-scoped**: a wakeup belongs to one session. It is cancelled when
-  the session is deleted. It is *not* persisted — process restart drops all
-  armed wakeups. Durable scheduling is an application concern (see pal).
+  the session is deleted. The scheduler lives in memory, but armed wakeups
+  are recorded for the next start of the app, which arms them again — one
+  whose time passed while the app was closed fires right away
+  (`docs/session-restore.md`). Durable cross-session scheduling is an
+  application concern (see pal).
 - **Time-based first**: v1 is `schedule_wakeup(delay_seconds, prompt)`.
   Condition-based monitors (file changes, command exit, log markers) are a
   later producer feeding the same fire path; the seam is designed so they
@@ -108,8 +111,10 @@ wake the parent — if that turns out useful it needs its own semantics.
   internally a wakeup is identified by session and id.
 - The result records the process that armed it (`armed_by`,
   `process_instance()`). A frontend shows a wakeup armed by another process
-  that never fired as lost with a restart. The text the model sees leaves
-  out `fired_at`, so the conversation never changes after the fact.
+  that never fired as lost with a restart; a restart that restores it
+  rewrites `armed_by` (`SessionManager::adopt_restored_wakeups`). The text
+  the model sees leaves out `fired_at`, so the conversation never changes
+  after the fact.
 
 `cancel_wakeup` — input: wakeup id. Cancels if still armed.
 

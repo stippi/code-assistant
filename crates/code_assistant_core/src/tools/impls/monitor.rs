@@ -4,18 +4,20 @@
 //! `docs/background-monitors.md`.
 
 use super::execute_command::{PreparedCommand, prepare_command};
-use crate::session::monitor::{MonitorStart, monitor_output};
+use crate::session::monitor::{MonitorOutput as MonitorEvents, MonitorStart, monitor_output};
+use crate::session::restore::MonitorLaunch;
 use crate::tools::ToolServicesAccess;
 use crate::tools::core::{
     Render, ResourcesTracker, Tool, ToolContext, ToolResult, ToolSpec, capabilities,
 };
 use anyhow::{Result, anyhow};
+use command_executor::{CommandExecutor, SandboxCommandRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Monitors die with the process; a week is plenty.
+/// A week is plenty.
 const MAX_TIMEOUT_SECONDS: u64 = 7 * 24 * 60 * 60;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 60 * 60;
 /// The monitor reads output as it arrives; the process' own buffer only
@@ -52,8 +54,9 @@ impl Render for MonitorOutput {
         format!(
             "Monitor #{id} started. Every line the command prints reaches you as a message \
              starting with '[monitor #{id}]' (lines printed close together arrive together); \
-             when the command ends, '[monitor #{id} ended]' follows. It is stopped after {}s, \
-             with stop_monitor, or when the application exits. There is no need to wait for it: \
+             when the command ends, '[monitor #{id} ended]' follows. It is stopped after {}s or \
+             with stop_monitor. If the app restarts, the command is started again and \
+             '[monitor #{id} restarted]' tells you so. There is no need to wait for it: \
              continue with other work, or end your turn if there is nothing else to do.",
             self.timeout_seconds
         )
@@ -175,21 +178,13 @@ impl Tool for MonitorTool {
         )
         .await?;
 
-        let spec = context.command_executor.prepare_pty_spawn(
-            &input.command_line,
-            &effective_working_dir,
-            Some(&sandbox_request),
-        )?;
-        let (sink, output) = monitor_output();
-        let mut config = pty_session::PtySpawnConfig::from_argv(spec.argv);
-        config.env = spec.env;
-        config.keep_alive = spec.keep_alive;
-        // Events are lines: no terminal, no prompts, stdin closed.
-        config.tty = false;
-        config.working_dir = Some(effective_working_dir);
-        config.max_buffer_bytes = MONITOR_BUFFER_BYTES;
-        config.output_sink = Some(sink);
-        let process = Arc::new(pty_session::PtySession::spawn(config)?);
+        let launch = MonitorLaunch {
+            working_dir: effective_working_dir,
+            writable_roots: sandbox_request.writable_roots,
+            outside_sandbox: sandbox_request.bypass_sandbox,
+        };
+        let (process, output) =
+            spawn_monitor_process(context.command_executor, &input.command_line, &launch)?;
 
         let monitor_id = monitors.start(MonitorStart {
             description: description.to_string(),
@@ -197,6 +192,7 @@ impl Tool for MonitorTool {
             timeout: Duration::from_secs(timeout_seconds),
             process,
             output,
+            launch: Some(launch),
         });
 
         Ok(MonitorOutput {
@@ -205,6 +201,32 @@ impl Tool for MonitorTool {
             timeout_seconds,
         })
     }
+}
+
+/// Spawn a monitor's command as `launch` describes: sandboxed like
+/// `execute_command`, plain pipes, stdin closed. Also starts a monitor's
+/// command again after the app restarted.
+pub(crate) fn spawn_monitor_process(
+    executor: &dyn CommandExecutor,
+    command_line: &str,
+    launch: &MonitorLaunch,
+) -> Result<(Arc<pty_session::PtySession>, MonitorEvents)> {
+    let request = SandboxCommandRequest {
+        writable_roots: launch.writable_roots.clone(),
+        read_only: false,
+        bypass_sandbox: launch.outside_sandbox,
+    };
+    let spec = executor.prepare_pty_spawn(command_line, &launch.working_dir, Some(&request))?;
+    let (sink, output) = monitor_output();
+    let mut config = pty_session::PtySpawnConfig::from_argv(spec.argv);
+    config.env = spec.env;
+    config.keep_alive = spec.keep_alive;
+    // Events are lines: no terminal, no prompts, stdin closed.
+    config.tty = false;
+    config.working_dir = Some(launch.working_dir.clone());
+    config.max_buffer_bytes = MONITOR_BUFFER_BYTES;
+    config.output_sink = Some(sink);
+    Ok((Arc::new(pty_session::PtySession::spawn(config)?), output))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

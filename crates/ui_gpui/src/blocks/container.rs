@@ -294,7 +294,11 @@ impl MessageContainer {
                     let label = match notification.kind {
                         NotificationKind::MonitorEvent { id } => format!("Monitor #{id}"),
                         NotificationKind::MonitorEnded { id } => format!("Monitor #{id} ended"),
+                        NotificationKind::MonitorRestarted { id } => {
+                            format!("Monitor #{id} restarted")
+                        }
                         NotificationKind::JobExited { .. } => "Background job finished".into(),
+                        NotificationKind::AppRestarted => "App restarted".into(),
                     };
                     NotificationMessage {
                         label: format!("{label} · {}", notification.title),

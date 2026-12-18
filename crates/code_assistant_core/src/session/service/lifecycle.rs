@@ -283,6 +283,7 @@ mod tests {
         let config = LifecycleConfig {
             auto_settle_after_days: 14,
             auto_settle_on_merge: false,
+            resume_after_restart: true,
         };
 
         let settled = service.sweep_lifecycle(&config).await.unwrap();
@@ -310,6 +311,7 @@ mod tests {
         let config = LifecycleConfig {
             auto_settle_after_days: 14,
             auto_settle_on_merge: false,
+            resume_after_restart: true,
         };
 
         let settled = manager
@@ -356,6 +358,7 @@ mod tests {
         let config = LifecycleConfig {
             auto_settle_after_days: 14,
             auto_settle_on_merge: false,
+            resume_after_restart: true,
         };
 
         assert!(service.sweep_lifecycle(&config).await.unwrap().is_empty());
@@ -518,6 +521,7 @@ mod tests {
         let config = LifecycleConfig {
             auto_settle_after_days: 0,
             auto_settle_on_merge: true,
+            resume_after_restart: true,
         };
 
         let settled = service.sweep_lifecycle(&config).await.unwrap();
@@ -549,6 +553,7 @@ mod tests {
         let config = LifecycleConfig {
             auto_settle_after_days: 0,
             auto_settle_on_merge: false,
+            resume_after_restart: true,
         };
 
         assert!(service.sweep_lifecycle(&config).await.unwrap().is_empty());
