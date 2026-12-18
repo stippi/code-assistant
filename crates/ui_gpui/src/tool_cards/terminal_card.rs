@@ -867,7 +867,9 @@ fn format_elapsed(secs: u64) -> String {
 // Theme mapping
 // ---------------------------------------------------------------------------
 
-fn theme_to_terminal_colors(theme: &gpui_kit::component::theme::Theme) -> TerminalThemeColors {
+pub(crate) fn theme_to_terminal_colors(
+    theme: &gpui_kit::component::theme::Theme,
+) -> TerminalThemeColors {
     let is_dark = is_dark_theme(theme);
 
     if is_dark {

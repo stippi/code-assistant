@@ -117,10 +117,12 @@ pub fn test_registry() -> Arc<ToolRegistry> {
 }
 
 /// Register the tools that need a frontend able to render them for a human
-/// at the screen (`ask_question`). Only the GPUI wiring offers them; other
-/// frontends would leave the agent waiting on a prompt nobody sees.
+/// at the screen (`ask_question`, `suggest_command`, which needs the user's
+/// terminal panel). Only the GPUI wiring offers them; other frontends would
+/// leave the agent waiting on a prompt nobody sees.
 pub fn register_interactive_tools(registry: &mut ToolRegistry) {
     registry.register(Box::new(impls::AskQuestionTool));
+    registry.register(Box::new(impls::SuggestCommandTool));
 }
 
 /// Register all of code-assistant's tools in the given registry, by topic.

@@ -5,6 +5,7 @@ use code_assistant_core::session::auto_mode::AutoModeConfig;
 use code_assistant_core::session::default_model::DefaultModelConfig;
 use code_assistant_core::session::idle_handoff::HandoffConfig;
 use code_assistant_core::session::lifecycle::LifecycleConfig;
+use code_assistant_core::session::user_terminal::{self, UserTerminalConfig};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
@@ -39,6 +40,9 @@ pub struct GeneralSection {
     _auto_mode_model_subscription: Subscription,
     auto_mode_rules_input: Entity<TextareaState>,
     _auto_mode_rules_subscription: Subscription,
+    /// The shell of the user's terminal; stored in `terminal.json`.
+    terminal_shell_input: Entity<InputState>,
+    _terminal_shell_subscription: Subscription,
     /// How failed LLM requests are sent again; stored in `retry.json`.
     max_retries_input: Entity<InputState>,
     _max_retries_subscription: Subscription,
@@ -100,6 +104,14 @@ impl GeneralSection {
             window,
             Self::on_auto_mode_rules_input,
         );
+        let terminal_config = UserTerminalConfig::load();
+        let terminal_shell_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(user_terminal::shell::user_shell())
+                .default_value(terminal_config.shell.unwrap_or_default())
+        });
+        let terminal_shell_subscription =
+            cx.subscribe_in(&terminal_shell_input, window, Self::on_terminal_shell_input);
         let retry = RetryPolicy::load();
         let max_retries_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -133,6 +145,8 @@ impl GeneralSection {
             _auto_mode_model_subscription: auto_mode_model_subscription,
             auto_mode_rules_input,
             _auto_mode_rules_subscription: auto_mode_rules_subscription,
+            terminal_shell_input,
+            _terminal_shell_subscription: terminal_shell_subscription,
             max_retries_input,
             _max_retries_subscription: max_retries_subscription,
             max_retry_delay_input,
@@ -245,6 +259,25 @@ impl GeneralSection {
             return;
         };
         self.save_lifecycle_config(|config| config.auto_settle_after_days = days, cx);
+    }
+
+    fn on_terminal_shell_input(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event, InputEvent::Change) {
+            return;
+        }
+        let shell = input.read(cx).value().trim().to_string();
+        let config = UserTerminalConfig {
+            shell: (!shell.is_empty()).then_some(shell),
+        };
+        if let Err(e) = config.save() {
+            warn!("Failed to save the terminal settings: {e:#}");
+        }
     }
 
     fn set_settle_on_merge(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -644,6 +677,37 @@ impl Render for GeneralSection {
                                  50 depending on the model). The \
                                  conversation is compacted before it gets there. 0 sets no \
                                  limit.",
+                            ),
+                    ),
+            )
+            // The user's terminal
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Terminal shell"),
+                    )
+                    .child(
+                        div()
+                            .w(px(320.))
+                            .child(Input::new(&self.terminal_shell_input)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "The shell the Terminal panel starts: a path, or a name found \
+                                 on your PATH. Empty uses your login shell. Commands are \
+                                 reported to the agent for zsh and bash; other shells work \
+                                 without that. Applies to terminals started from now on (use \
+                                 the panel's restart button).",
                             ),
                     ),
             )

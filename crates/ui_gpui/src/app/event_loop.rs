@@ -714,6 +714,12 @@ impl Gpui {
                     });
                 }
             }
+            UiEvent::SuggestedCommandFinished { tool_id, exit_code } => {
+                crate::tool_cards::suggest_command_card::record_result(&tool_id, exit_code);
+                self.update_all_messages(cx, |message_container, cx| {
+                    message_container.refresh_tool_block(&tool_id, cx);
+                });
+            }
             UiEvent::UpdateRunningSubAgents { session_id, agents } => {
                 if self.is_current_session(&session_id) {
                     self.update_messages_view(cx, |view, cx| {

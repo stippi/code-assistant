@@ -534,6 +534,9 @@ impl Gpui {
             tbr_registry.register(Arc::new(tool_cards::browser_renderer::BrowserToolRenderer));
             tbr_registry.register(Arc::new(tool_cards::wakeup_renderer::WakeupToolRenderer));
             tbr_registry.register(Arc::new(
+                tool_cards::suggest_command_card::SuggestCommandRenderer,
+            ));
+            tbr_registry.register(Arc::new(
                 tool_cards::ask_question_renderer::AskQuestionRenderer,
             ));
             // MCP tools have dynamic `mcp__<server>__<tool>` names; one inline
