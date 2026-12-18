@@ -25,6 +25,7 @@ pub mod new_context;
 pub mod permissions;
 pub mod pull_request;
 pub mod questions;
+pub mod restore;
 pub mod service;
 pub mod sleep_inhibitor;
 pub mod sub_agent_transcripts;
@@ -37,6 +38,7 @@ pub mod watcher;
 pub use event_stream::{EventPayload, EventStream, SessionEvent, StreamError, Subscription};
 pub use manager::SessionManager;
 pub use monitor::{MonitorHandle, SessionMonitors};
+pub use restore::SessionRestore;
 pub use service::SessionService;
 pub use service::{
     DirEntry, DirListing, EntryKind, FileContent, ProjectDir, ProjectFile, ProjectFiles,
@@ -46,7 +48,9 @@ pub use turn::{
     ResourceRef, ToolRecord, TurnDispatch, TurnHandle, TurnOutcome, TurnRequest, TurnStatus,
     TurnUsage,
 };
-pub use wakeup::{SessionWakeups, WakeupHandle, spawn_wakeup_scheduler};
+pub use wakeup::{
+    SessionWakeups, WakeupHandle, spawn_restoring_wakeup_scheduler, spawn_wakeup_scheduler,
+};
 
 /// Owned snapshot of everything a frontend needs to render a session.
 ///

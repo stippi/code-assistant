@@ -18,11 +18,14 @@
 //!   the rest of its output with `write_stdin`. A job the agent saw exit
 //!   itself (a `write_stdin` call stops tracking it) is not reported.
 //!
-//! Like wakeups, monitors are not persisted: they die with the process (and
-//! with their session). Monitor ids are numbered per session, continuing the
-//! session's history. See `docs/background-monitors.md`.
+//! The processes die with the app (and with their session). What it takes to
+//! start a monitor again is recorded for the next start of the app (see
+//! [`crate::session::restore`]), which runs its command again and says so
+//! with `[monitor #3 restarted] …`. Monitor ids are numbered per session,
+//! continuing the session's history. See `docs/background-monitors.md`.
 
 use crate::session::SessionService;
+use crate::session::restore::{APP_RESTART_FRAME, MonitorLaunch, RecordedMonitor, SessionRestore};
 use crate::session::sleep_inhibitor::SleepInhibitor;
 use agent_core::SerializedToolExecution;
 use pty_session::{PtySession, PtySessionManager, TerminalOutputSink};
@@ -86,6 +89,38 @@ pub fn monitor_ended_message(
     message
 }
 
+/// The message telling the agent that monitor `id` was started again after
+/// the app restarted.
+pub fn monitor_restarted_message(id: u64, description: &str) -> String {
+    format!(
+        "{MONITOR_FRAME}{id} restarted] {}\nThe app restarted, so the monitor's command was \
+         started again; it keeps its id and its timeout. Lines it printed while the app was \
+         closed were missed, and lines it prints again may repeat events you already handled.",
+        single_line(description)
+    )
+}
+
+/// The message telling the agent that monitor `id` ended with the app and
+/// was not started again, and why.
+pub fn monitor_not_restarted_message(id: u64, description: &str, reason: &str) -> String {
+    format!(
+        "{MONITOR_FRAME}{id} ended] {}\nThe app restarted, which stopped the monitor, and it \
+         was not started again: {reason}. Start it again with the monitor tool if you still \
+         need it.",
+        single_line(description)
+    )
+}
+
+/// The message telling the agent that the app's restart killed background
+/// job `job_id`.
+pub fn job_killed_message(job_id: u32, command_line: &str) -> String {
+    format!(
+        "{JOB_FRAME}{job_id} exited] {}\nThe app restarted, which killed it; its remaining \
+         output is lost and write_stdin no longer reaches it. Run it again if you still need it.",
+        title(command_line)
+    )
+}
+
 /// The message delivered when background job `job_id` exited.
 pub fn job_exited_message(job_id: u32, command_line: &str, exit_code: Option<i32>) -> String {
     let status = match exit_code {
@@ -131,6 +166,10 @@ pub enum NotificationKind {
     MonitorEvent { id: u64 },
     /// Monitor `id` ended.
     MonitorEnded { id: u64 },
+    /// Monitor `id` was started again after the app restarted.
+    MonitorRestarted { id: u64 },
+    /// The app restarted while a turn ran (see [`crate::session::restore`]).
+    AppRestarted,
     /// Background job `id` (its `write_stdin` session id) exited.
     JobExited { id: u32 },
 }
@@ -151,15 +190,22 @@ pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_
     let (header, body) = message.split_once('\n').unwrap_or((message, ""));
     let (kind, title) = if let Some(rest) = header.strip_prefix(MONITOR_FRAME) {
         let (tag, title) = rest.split_once("] ")?;
-        let kind = match tag.strip_suffix(" ended") {
-            Some(id) => NotificationKind::MonitorEnded {
+        let kind = if let Some(id) = tag.strip_suffix(" ended") {
+            NotificationKind::MonitorEnded {
                 id: id.parse().ok()?,
-            },
-            None => NotificationKind::MonitorEvent {
+            }
+        } else if let Some(id) = tag.strip_suffix(" restarted") {
+            NotificationKind::MonitorRestarted {
+                id: id.parse().ok()?,
+            }
+        } else {
+            NotificationKind::MonitorEvent {
                 id: tag.parse().ok()?,
-            },
+            }
         };
         (kind, title)
+    } else if let Some(title) = header.strip_prefix(APP_RESTART_FRAME) {
+        (NotificationKind::AppRestarted, title)
     } else {
         let (tag, title) = header.strip_prefix(JOB_FRAME)?.split_once("] ")?;
         let id = tag.strip_suffix(" exited")?.parse().ok()?;
@@ -176,7 +222,11 @@ pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_
 /// arrive in one message when they were queued while a turn ran. `None` when
 /// any of it is something else.
 pub fn parse_notification_messages(message: &str) -> Option<Vec<ParsedNotification<'_>>> {
-    let is_header = |line: &str| line.starts_with(MONITOR_FRAME) || line.starts_with(JOB_FRAME);
+    let is_header = |line: &str| {
+        line.starts_with(MONITOR_FRAME)
+            || line.starts_with(JOB_FRAME)
+            || line.starts_with(APP_RESTART_FRAME)
+    };
     let mut starts = Vec::new();
     let mut offset = 0;
     for line in message.split_inclusive('\n') {
@@ -302,10 +352,14 @@ pub struct MonitorStart {
     /// The spawned command, its output bound to `output`.
     pub process: Arc<PtySession>,
     pub output: MonitorOutput,
+    /// Where and how the command runs, so it can be started again after
+    /// the app restarted; `None` leaves the monitor out of the record.
+    pub launch: Option<MonitorLaunch>,
 }
 
 struct ActiveMonitor {
     info: ActiveMonitorInfo,
+    launch: Option<MonitorLaunch>,
     /// Only held: dropping it stops the monitor without a notification.
     _stop: oneshot::Sender<()>,
 }
@@ -329,6 +383,24 @@ impl State {
     fn count(&self) -> usize {
         self.active.values().map(Vec::len).sum()
     }
+
+    /// What it takes to start the monitors of `session_id` again.
+    fn records(&self, session_id: &str) -> Vec<RecordedMonitor> {
+        self.active
+            .get(session_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|monitor| {
+                Some(RecordedMonitor {
+                    id: monitor.info.id,
+                    description: monitor.info.description.clone(),
+                    command_line: monitor.info.command_line.clone(),
+                    ends_at: monitor.info.ends_at,
+                    launch: monitor.launch.clone()?,
+                })
+            })
+            .collect()
+    }
 }
 
 /// Cloneable handle to the process' monitors and background notifications.
@@ -337,6 +409,9 @@ pub struct MonitorHandle {
     sink: Arc<dyn MonitorSink>,
     state: Arc<Mutex<State>>,
     sleep_inhibitor: Option<Arc<SleepInhibitor>>,
+    /// Where running monitors and background jobs are recorded for the
+    /// next start of the app.
+    restore: Option<Arc<SessionRestore>>,
 }
 
 impl MonitorHandle {
@@ -347,20 +422,41 @@ impl MonitorHandle {
             sink: Arc::new(sink),
             state: Arc::default(),
             sleep_inhibitor,
+            restore: None,
         }
+    }
+
+    /// Record running monitors and background jobs in `restore`, so the
+    /// next start of the app can pick them up.
+    pub fn with_restore(mut self, restore: Option<Arc<SessionRestore>>) -> Self {
+        self.restore = restore;
+        self
     }
 
     /// Start watching `start.process` for `session_id`. Returns the monitor's
     /// id: the next one of the session, above `used`, the highest id its
     /// history already uses. Must be called within a tokio runtime.
     pub fn start(&self, session_id: String, used: u64, start: MonitorStart) -> u64 {
+        self.start_as(session_id, MonitorId::Next { used }, start)
+    }
+
+    /// Watch `start.process` as monitor `id` of `session_id` again, after
+    /// the app restarted. Must be called within a tokio runtime.
+    pub fn restart(&self, session_id: String, id: u64, start: MonitorStart) {
+        self.start_as(session_id, MonitorId::Given(id), start);
+    }
+
+    fn start_as(&self, session_id: String, which: MonitorId, start: MonitorStart) -> u64 {
         let (stop_tx, stop_rx) = oneshot::channel();
         let now = chrono::Utc::now();
-        let (id, active) = {
+        let (id, active, records) = {
             let mut state = self.state.lock().unwrap();
             let last = state.issued.entry(session_id.clone()).or_default();
-            *last = (*last).max(used) + 1;
-            let id = *last;
+            let id = match which {
+                MonitorId::Next { used } => (*last).max(used) + 1,
+                MonitorId::Given(id) => id,
+            };
+            *last = (*last).max(id);
             let was_idle = state.count() == 0;
             state
                 .active
@@ -376,14 +472,18 @@ impl MonitorHandle {
                             + chrono::TimeDelta::from_std(start.timeout)
                                 .unwrap_or(chrono::TimeDelta::MAX),
                     },
+                    launch: start.launch.clone(),
                     _stop: stop_tx,
                 });
             if was_idle && let Some(inhibitor) = &self.sleep_inhibitor {
                 inhibitor.monitors_started();
             }
-            (id, state.infos(&session_id))
+            (id, state.infos(&session_id), state.records(&session_id))
         };
         debug!("Monitor {id} started for session {session_id}");
+        if let Some(restore) = &self.restore {
+            restore.set_monitors(&session_id, records);
+        }
         self.sink.active_changed(&session_id, active);
         tokio::spawn(run_monitor(self.clone(), session_id, id, start, stop_rx));
         id
@@ -408,7 +508,7 @@ impl MonitorHandle {
     /// Forget the monitors of `session_id` matching `which` (dropping their
     /// stop senders stops their tasks); `true` if any was found.
     fn remove(&self, session_id: &str, which: impl Fn(&ActiveMonitor) -> bool) -> bool {
-        let (removed, active) = {
+        let (removed, active, records) = {
             let mut state = self.state.lock().unwrap();
             let Some(monitors) = state.active.get_mut(session_id) else {
                 return false;
@@ -425,13 +525,24 @@ impl MonitorHandle {
             {
                 inhibitor.monitors_stopped();
             }
-            (removed, state.infos(session_id))
+            (removed, state.infos(session_id), state.records(session_id))
         };
         if removed {
+            if let Some(restore) = &self.restore {
+                restore.set_monitors(session_id, records);
+            }
             self.sink.active_changed(session_id, active);
         }
         removed
     }
+}
+
+/// Which id a monitor gets.
+enum MonitorId {
+    /// The next one of the session, above `used`.
+    Next { used: u64 },
+    /// Its id from before the app restarted.
+    Given(u64),
 }
 
 /// A [`MonitorHandle`] bound to one session, handed to tools through
@@ -471,8 +582,16 @@ impl SessionMonitors {
         let handle = self.handle.clone();
         let session_id = self.session_id.clone();
         let command_line = command_line.to_string();
+        // Recorded while it runs: the app's restart kills it, and the agent
+        // is told so afterwards.
+        if let Some(restore) = &handle.restore {
+            restore.job_started(&session_id, job_id, &command_line);
+        }
         tokio::spawn(async move {
             let exit_code = exited.await;
+            if let Some(restore) = &handle.restore {
+                restore.job_ended(&session_id, job_id);
+            }
             tokio::time::sleep(JOB_EXIT_GRACE).await;
             if jobs.upgrade().is_some_and(|jobs| jobs.is_tracked(job_id)) {
                 debug!("Background job {job_id} of session {session_id} exited");
@@ -703,6 +822,10 @@ mod tests {
             timeout,
             process: Arc::new(PtySession::spawn(config).unwrap()),
             output,
+            launch: Some(MonitorLaunch {
+                working_dir: std::env::temp_dir(),
+                ..MonitorLaunch::default()
+            }),
         }
     }
 
@@ -752,6 +875,39 @@ mod tests {
 
         assert_eq!(parse_notification_message("[monitor #x] nope"), None);
         assert_eq!(parse_notification_message("hello"), None);
+    }
+
+    #[test]
+    fn restart_notifications_parse() {
+        let restarted = monitor_restarted_message(3, "CI of PR 42");
+        let parsed = parse_notification_message(&restarted).unwrap();
+        assert_eq!(parsed.kind, NotificationKind::MonitorRestarted { id: 3 });
+        assert_eq!(parsed.title, "CI of PR 42");
+        assert!(parsed.body.contains("started again"));
+
+        let not_restarted = monitor_not_restarted_message(4, "logs", "its timeout passed");
+        let parsed = parse_notification_message(&not_restarted).unwrap();
+        assert_eq!(parsed.kind, NotificationKind::MonitorEnded { id: 4 });
+        assert!(parsed.body.contains("its timeout passed"));
+
+        let killed = job_killed_message(77, "npm run dev");
+        let parsed = parse_notification_message(&killed).unwrap();
+        assert_eq!(parsed.kind, NotificationKind::JobExited { id: 77 });
+        assert!(parsed.body.contains("killed"));
+
+        // All of a restart's notes arrive as one message.
+        let note = crate::session::restore::turn_interrupted_message();
+        let joined = format!("{note}\n\n{restarted}\n\n{killed}");
+        let parsed = parse_notification_messages(&joined).unwrap();
+        let kinds: Vec<NotificationKind> = parsed.iter().map(|n| n.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                NotificationKind::AppRestarted,
+                NotificationKind::MonitorRestarted { id: 3 },
+                NotificationKind::JobExited { id: 77 },
+            ]
+        );
     }
 
     #[test]
@@ -848,6 +1004,45 @@ mod tests {
             handle.start("s2".into(), 0, start("true", Duration::from_secs(5))),
             1
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_monitors_and_jobs_are_recorded_for_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let restore = SessionRestore::open(tmp.path().to_path_buf());
+        let sink = Arc::new(RecordingSink::default());
+        let handle = MonitorHandle::new(sink.clone(), None).with_restore(Some(restore.clone()));
+
+        let first = handle.start("s1".into(), 0, start("sleep 30", Duration::from_secs(60)));
+        // A monitor started again after a restart keeps its id.
+        handle.restart("s1".into(), 5, start("sleep 30", Duration::from_secs(60)));
+        let recorded: Vec<u64> = restore.record("s1").monitors.iter().map(|m| m.id).collect();
+        assert_eq!(recorded, vec![first, 5]);
+        // New ones continue above it.
+        assert_eq!(
+            handle.start("s1".into(), 0, start("sleep 30", Duration::from_secs(60))),
+            6
+        );
+        handle.stop("s1", 5);
+        let recorded: Vec<u64> = restore.record("s1").monitors.iter().map(|m| m.id).collect();
+        assert_eq!(recorded, vec![first, 6]);
+        handle.stop_session("s1");
+        assert!(restore.record("s1").monitors.is_empty());
+
+        // A background job is recorded until it exits.
+        let monitors = SessionMonitors {
+            handle,
+            session_id: "s2".into(),
+            used_ids: 0,
+        };
+        let jobs = Arc::new(PtySessionManager::default());
+        let mut config = PtySpawnConfig::shell_command("sleep 0.3");
+        config.tty = false;
+        let job = Arc::new(PtySession::spawn(config).unwrap());
+        let job_id = jobs.register(job.clone(), "sleep");
+        monitors.watch_job_exit(&jobs, job_id, &job, "sleep 0.3");
+        assert_eq!(restore.record("s2").jobs.len(), 1);
+        wait_for("the job's exit", || restore.record("s2").jobs.is_empty()).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -131,6 +131,10 @@ pub struct LifecycleConfig {
     pub auto_settle_after_days: u32,
     /// Settle a session once its branch is merged into the base branch.
     pub auto_settle_on_merge: bool,
+    /// After the app restarted, continue what ran in the background of the
+    /// sessions — wakeups, monitors, interrupted turns — and tell the agents
+    /// what the restart stopped (see [`crate::session::restore`]).
+    pub resume_after_restart: bool,
 }
 
 impl Default for LifecycleConfig {
@@ -138,6 +142,7 @@ impl Default for LifecycleConfig {
         Self {
             auto_settle_after_days: 14,
             auto_settle_on_merge: true,
+            resume_after_restart: true,
         }
     }
 }
@@ -555,6 +560,7 @@ mod tests {
         let config = LifecycleConfig {
             auto_settle_after_days: 14,
             auto_settle_on_merge: true,
+            resume_after_restart: true,
         };
         let lifecycle = SessionLifecycle::default();
         let updated = t(0);
@@ -573,6 +579,7 @@ mod tests {
         let config = LifecycleConfig {
             auto_settle_after_days: 0,
             auto_settle_on_merge: true,
+            resume_after_restart: true,
         };
         let lifecycle = SessionLifecycle::default();
         assert_eq!(
@@ -660,6 +667,7 @@ mod tests {
             LifecycleConfig {
                 auto_settle_after_days: 3,
                 auto_settle_on_merge: true,
+                resume_after_restart: true,
             }
         );
     }

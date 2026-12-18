@@ -3,17 +3,20 @@
 //! framed message is injected and a turn is started — the session stays
 //! idle-but-alive in between, exactly like between user messages.
 //!
-//! Wakeups are deliberately not persisted: they die with the process. Durable
+//! The scheduler lives in memory; armed wakeups are recorded for the next
+//! start of the app (see [`crate::session::restore`]), which arms them again
+//! — one whose time passed while the app was closed fires right away. Durable
 //! cross-session scheduling is an application concern (see
-//! `docs/session-wakeups.md`). What is persisted is the `schedule_wakeup`
-//! result: which process armed the wakeup and, once it fired, when — so a
-//! frontend can tell an armed wakeup from one lost with a restart.
+//! `docs/session-wakeups.md`). The `schedule_wakeup` result records which
+//! process armed the wakeup and, once it fired, when — so a frontend can
+//! tell an armed wakeup from one lost with a restart that did not restore it.
 //!
 //! Wakeup ids are numbered per session (1, 2, 3, … across restarts, seeded
 //! from the session's history), so the model sees short ids; internally a
 //! wakeup is identified by session and id.
 
 use crate::session::SessionService;
+use crate::session::restore::SessionRestore;
 use crate::session::sleep_inhibitor::SleepInhibitor;
 use agent_core::SerializedToolExecution;
 use std::collections::{BTreeMap, HashMap};
@@ -173,6 +176,30 @@ impl WakeupHandle {
         id
     }
 
+    /// Arm wakeup `id` of `session_id` again after the app restarted, to
+    /// fire at `fires_at` — right away when that has passed.
+    pub fn rearm(
+        &self,
+        session_id: String,
+        id: u64,
+        fires_at: chrono::DateTime<chrono::Utc>,
+        prompt: String,
+    ) {
+        {
+            let mut issued = self.issued.lock().unwrap();
+            let last = issued.entry(session_id.clone()).or_default();
+            *last = (*last).max(id);
+        }
+        let delay = (fires_at - chrono::Utc::now()).to_std().unwrap_or_default();
+        let _ = self.tx.send(Command::Arm(ArmedWakeup {
+            session_id,
+            id,
+            fire_at: Instant::now() + delay,
+            fires_at,
+            prompt,
+        }));
+    }
+
     /// The wakeups still to fire in `session_id`, soonest first.
     pub fn armed(&self, session_id: &str) -> Vec<ArmedWakeupInfo> {
         self.armed
@@ -225,9 +252,24 @@ pub fn spawn_wakeup_scheduler(
     sink: impl WakeupSink,
     sleep_inhibitor: Option<Arc<SleepInhibitor>>,
 ) -> WakeupHandle {
+    spawn_restoring_wakeup_scheduler(sink, sleep_inhibitor, None)
+}
+
+/// [`spawn_wakeup_scheduler`] recording the armed wakeups in `restore`, so
+/// the next start of the app can arm them again.
+pub fn spawn_restoring_wakeup_scheduler(
+    sink: impl WakeupSink,
+    sleep_inhibitor: Option<Arc<SleepInhibitor>>,
+    restore: Option<Arc<SessionRestore>>,
+) -> WakeupHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let armed = ArmedBySession::default();
-    tokio::spawn(run_scheduler(rx, sink, armed.clone(), sleep_inhibitor));
+    let scheduler = Scheduler {
+        sink,
+        shared: armed.clone(),
+        restore,
+    };
+    tokio::spawn(run_scheduler(rx, scheduler, sleep_inhibitor));
     WakeupHandle {
         tx,
         issued: Arc::default(),
@@ -235,35 +277,41 @@ pub fn spawn_wakeup_scheduler(
     }
 }
 
-/// Bring the shared view of `session_id`'s wakeups in line with `armed` and
-/// tell the sink.
-fn publish_session(
-    session_id: &str,
-    armed: &BTreeMap<u64, ArmedWakeup>,
-    shared: &ArmedBySession,
-    sink: &impl WakeupSink,
-) {
-    let mut wakeups: Vec<ArmedWakeupInfo> = armed
-        .values()
-        .filter(|w| w.session_id == session_id)
-        .map(ArmedWakeup::info)
-        .collect();
-    wakeups.sort_by_key(|w| w.fires_at);
-    {
-        let mut shared = shared.lock().unwrap();
-        if wakeups.is_empty() {
-            shared.remove(session_id);
-        } else {
-            shared.insert(session_id.to_string(), wakeups.clone());
+/// Where the scheduler task reports what is armed.
+struct Scheduler<S> {
+    sink: S,
+    shared: ArmedBySession,
+    restore: Option<Arc<SessionRestore>>,
+}
+
+impl<S: WakeupSink> Scheduler<S> {
+    /// Bring the shared view and the restore record of `session_id`'s
+    /// wakeups in line with `armed` and tell the sink.
+    fn publish_session(&self, session_id: &str, armed: &BTreeMap<u64, ArmedWakeup>) {
+        let mut wakeups: Vec<ArmedWakeupInfo> = armed
+            .values()
+            .filter(|w| w.session_id == session_id)
+            .map(ArmedWakeup::info)
+            .collect();
+        wakeups.sort_by_key(|w| w.fires_at);
+        {
+            let mut shared = self.shared.lock().unwrap();
+            if wakeups.is_empty() {
+                shared.remove(session_id);
+            } else {
+                shared.insert(session_id.to_string(), wakeups.clone());
+            }
         }
+        if let Some(restore) = &self.restore {
+            restore.set_wakeups(session_id, &wakeups);
+        }
+        self.sink.armed_changed(session_id, wakeups);
     }
-    sink.armed_changed(session_id, wakeups);
 }
 
 async fn run_scheduler(
     mut rx: mpsc::UnboundedReceiver<Command>,
-    sink: impl WakeupSink,
-    shared: ArmedBySession,
+    scheduler: Scheduler<impl WakeupSink>,
     sleep_inhibitor: Option<Arc<SleepInhibitor>>,
 ) {
     // Keyed by arm order, which breaks fire-time ties deterministically.
@@ -282,6 +330,8 @@ async fn run_scheduler(
                 };
                 let session_id = match command {
                     Command::Arm(wakeup) => {
+                        // Armed again (after a restart): replaces the old one.
+                        armed.retain(|_, w| !(w.session_id == wakeup.session_id && w.id == wakeup.id));
                         debug!(
                             "Wakeup {} armed for session {} in {:?}",
                             wakeup.id,
@@ -302,7 +352,7 @@ async fn run_scheduler(
                         session_id
                     }
                 };
-                publish_session(&session_id, &armed, &shared, &sink);
+                scheduler.publish_session(&session_id, &armed);
             }
             _ = sleep_until_or_never(next_deadline) => {
                 let now = Instant::now();
@@ -314,8 +364,8 @@ async fn run_scheduler(
                 for key in due {
                     let wakeup = armed.remove(&key).expect("due key was just collected");
                     debug!("Wakeup {} fires for session {}", wakeup.id, wakeup.session_id);
-                    publish_session(&wakeup.session_id, &armed, &shared, &sink);
-                    sink.fire(
+                    scheduler.publish_session(&wakeup.session_id, &armed);
+                    scheduler.sink.fire(
                         &wakeup.session_id,
                         wakeup.id,
                         &wakeup_message(wakeup.id, &wakeup.prompt),
@@ -579,6 +629,44 @@ mod tests {
         settle().await;
         assert_eq!(sink.fired.lock().unwrap().len(), 2);
         assert!(sink.fired.lock().unwrap()[1].1.contains("second"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rearmed_wakeups_keep_their_ids_and_overdue_ones_fire_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let restore = SessionRestore::open(tmp.path().to_path_buf());
+        let sink = Arc::new(RecordingSink::default());
+        let handle = spawn_restoring_wakeup_scheduler(sink.clone(), None, Some(restore.clone()));
+        let now = chrono::Utc::now();
+        handle.rearm(
+            "s1".into(),
+            4,
+            now + chrono::TimeDelta::seconds(600),
+            "later".into(),
+        );
+        handle.rearm(
+            "s1".into(),
+            2,
+            now - chrono::TimeDelta::seconds(60),
+            "overdue".into(),
+        );
+        settle().await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+
+        assert_eq!(
+            sink.fired.lock().unwrap().clone(),
+            vec![("s1".to_string(), wakeup_message(2, "overdue"))]
+        );
+        let recorded: Vec<u64> = restore.record("s1").wakeups.iter().map(|w| w.id).collect();
+        assert_eq!(recorded, vec![4]);
+        // New wakeups of the session number above the restored ones.
+        assert_eq!(
+            handle.arm("s1".into(), 0, Duration::from_secs(5), "new".into()),
+            5
+        );
+        settle().await;
+        assert_eq!(restore.record("s1").wakeups.len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
