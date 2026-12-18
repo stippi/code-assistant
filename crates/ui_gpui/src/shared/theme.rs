@@ -6,15 +6,15 @@ use std::sync::{Arc, LazyLock};
 
 pub fn custom_dark_theme() -> ThemeColor {
     let mut colors = *ThemeColor::dark();
-    colors.popover = rgb(0x1b1c22).into();
-    colors.title_bar = rgb(0x18191f).into();
-    colors.sidebar = rgb(0x15161b).into();
-    colors.muted = rgb(0x262730).into();
-    colors.border = rgb(0x363741).into();
-    colors.foreground = rgb(0xf0f0f6).into();
-    colors.muted_foreground = rgb(0xaaaebb).into();
-    colors.primary = rgb(0xada5ff).into();
-    colors.primary_foreground = rgb(0x111217).into();
+    colors.popover = rgb(0x1e1f21).into();
+    colors.title_bar = rgb(0x1a1b1d).into();
+    colors.sidebar = rgb(0x17181a).into();
+    colors.muted = rgb(0x2a2b2e).into();
+    colors.border = rgb(0x3c3e42).into();
+    colors.foreground = rgb(0xf1f2f3).into();
+    colors.muted_foreground = rgb(0xaeb2b8).into();
+    colors.primary = rgb(0xa3b8d3).into();
+    colors.primary_foreground = rgb(0x14171b).into();
     colors.success = rgb(0x68d6a0).into();
     colors.warning = rgb(0xf7ba67).into();
     colors.danger = rgb(0xff818e).into();
@@ -25,13 +25,13 @@ pub fn custom_dark_theme() -> ThemeColor {
 pub fn custom_light_theme() -> ThemeColor {
     let mut colors = *ThemeColor::light();
     colors.popover = rgb(0xffffff).into();
-    colors.title_bar = rgb(0xfafafe).into();
-    colors.sidebar = rgb(0xf4f5fa).into();
-    colors.muted = rgb(0xeeeef7).into();
-    colors.border = rgb(0xdedfe9).into();
-    colors.foreground = rgb(0x212232).into();
-    colors.muted_foreground = rgb(0x585c71).into();
-    colors.primary = rgb(0x5847c9).into();
+    colors.title_bar = rgb(0xfafafa).into();
+    colors.sidebar = rgb(0xf4f5f6).into();
+    colors.muted = rgb(0xedeff1).into();
+    colors.border = rgb(0xdcdfe2).into();
+    colors.foreground = rgb(0x222529).into();
+    colors.muted_foreground = rgb(0x585f68).into();
+    colors.primary = rgb(0x405b7b).into();
     colors.primary_foreground = rgb(0xffffff).into();
     colors.success = rgb(0x117449).into();
     colors.warning = rgb(0x955007).into();
