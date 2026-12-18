@@ -417,7 +417,7 @@ impl Gpui {
     }
 
     // ========================================================================
-    // Model & sandbox
+    // Model & effort
     // ========================================================================
 
     pub(crate) fn cmd_switch_model(&self, session_id: String, model_name: String) {
@@ -462,23 +462,6 @@ impl Gpui {
         self.dispatch(async move {
             // The UpdateEffort notification arrives via the stream.
             if let Err(e) = service.set_effort(session_id, Some(effort)).await {
-                gpui.display_error(format!("{e:#}"));
-            }
-        });
-    }
-
-    pub(crate) fn cmd_change_sandbox_policy(
-        &self,
-        session_id: String,
-        policy: sandbox::SandboxPolicy,
-    ) {
-        let Some(service) = self.session_service() else {
-            return;
-        };
-        let gpui = self.clone();
-        self.dispatch(async move {
-            // The UpdateSandboxPolicy notification arrives via the stream.
-            if let Err(e) = service.change_sandbox_policy(session_id, policy).await {
                 gpui.display_error(format!("{e:#}"));
             }
         });

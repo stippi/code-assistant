@@ -10,10 +10,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use code_assistant_core::session::permissions::permission_options_for;
 use serde_json::json;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 /// Stable option id for a decision, round-tripped through the ACP protocol.
 fn option_id(decision: PermissionDecision) -> &'static str {
@@ -40,7 +37,6 @@ pub struct AcpPermissionMediator {
     session_id: acp::SessionId,
     conn: ClientConn,
     ui: Arc<ACPUserUI>,
-    allow_execute_command_always: AtomicBool,
 }
 
 impl AcpPermissionMediator {
@@ -49,7 +45,6 @@ impl AcpPermissionMediator {
             session_id,
             conn,
             ui,
-            allow_execute_command_always: AtomicBool::new(false),
         }
     }
 
@@ -81,17 +76,6 @@ impl AcpPermissionMediator {
 
     fn reason_summary(&self, tool_name: &str, reason: &PermissionRequestReason<'_>) -> String {
         match reason {
-            PermissionRequestReason::ExecuteCommand {
-                command_line,
-                working_dir,
-            } => match working_dir {
-                Some(dir) => format!(
-                    "Command: `{}`\nWorking directory: {}",
-                    command_line,
-                    dir.display()
-                ),
-                None => format!("Command: `{}`", command_line),
-            },
             PermissionRequestReason::ToolInvocation { params } => {
                 format!(
                     "Tool: `{}`\nParameters: {}",
@@ -133,14 +117,6 @@ impl AcpPermissionMediator {
 
     fn reason_metadata(&self, reason: &PermissionRequestReason<'_>) -> serde_json::Value {
         match reason {
-            PermissionRequestReason::ExecuteCommand {
-                command_line,
-                working_dir,
-            } => json!({
-                "type": "execute_command",
-                "command_line": command_line,
-                "working_dir": working_dir.map(|dir| dir.display().to_string()),
-            }),
             PermissionRequestReason::ToolInvocation { params } => json!({
                 "type": "tool_invocation",
                 "params": params,
@@ -173,14 +149,6 @@ impl PermissionMediator for AcpPermissionMediator {
         &self,
         permission_request: PermissionRequest<'_>,
     ) -> Result<PermissionDecision> {
-        if matches!(
-            permission_request.reason,
-            PermissionRequestReason::ExecuteCommand { .. }
-        ) && self.allow_execute_command_always.load(Ordering::Relaxed)
-        {
-            return Ok(PermissionDecision::GrantedSession);
-        }
-
         let tool_call = self.tool_call_update(&permission_request);
         // The choices are the shared source of truth; ACP just renders them
         // and maps the selection back to a decision.
@@ -228,17 +196,6 @@ impl PermissionMediator for AcpPermissionMediator {
             // Non-exhaustive enum - handle future variants
             _ => return Err(anyhow!("Unknown permission outcome variant")),
         };
-
-        // Remember an "always allow" for command execution so we stop asking.
-        if decision == PermissionDecision::GrantedSession
-            && matches!(
-                permission_request.reason,
-                PermissionRequestReason::ExecuteCommand { .. }
-            )
-        {
-            self.allow_execute_command_always
-                .store(true, Ordering::Relaxed);
-        }
 
         Ok(decision)
     }

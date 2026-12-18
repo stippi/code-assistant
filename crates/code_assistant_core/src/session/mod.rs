@@ -4,7 +4,6 @@ use crate::utils::serde_fallback::{or_default, or_else};
 use agent_core::types::SerializedToolExecution;
 use agent_core::types::ToolExecution;
 use llm::Message;
-use sandbox::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -68,7 +67,6 @@ pub struct SessionSnapshot {
     pub current_model: String,
     pub effort: effort::EffortChoice,
     pub allowed_models: Vec<String>,
-    pub sandbox_policy: SandboxPolicy,
     pub permission_tier: PermissionTier,
     /// MCP servers available to this session and whether each is enabled for
     /// it (global `mcp-servers.json` plus the project's trusted `.mcp.json`).
@@ -143,9 +141,6 @@ impl SessionSnapshot {
         events.push(UiEvent::UpdateEffort {
             choice: self.effort.clone(),
         });
-        events.push(UiEvent::UpdateSandboxPolicy {
-            policy: self.sandbox_policy.clone(),
-        });
         events.push(UiEvent::UpdatePermissionTier {
             tier: self.permission_tier,
         });
@@ -182,7 +177,7 @@ impl SessionSnapshot {
 /// Enum-valued settings fall back to their default when the stored value is
 /// unknown to this build (written by a newer build or naming a removed
 /// option), so a stale setting never prevents loading the session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_path: Option<PathBuf>,
@@ -192,8 +187,6 @@ pub struct SessionConfig {
     pub tool_syntax: ToolSyntax,
     #[serde(default)]
     pub use_diff_blocks: bool,
-    #[serde(default, deserialize_with = "or_default")]
-    pub sandbox_policy: SandboxPolicy,
     /// When to ask the user for permission before running a tool.
     #[serde(default, deserialize_with = "permission_tier_or_strictest")]
     pub permission_tier: PermissionTier,
@@ -233,25 +226,6 @@ where
     D: serde::Deserializer<'de>,
 {
     or_else(deserializer, || PermissionTier::AllTools)
-}
-
-impl Default for SessionConfig {
-    fn default() -> Self {
-        Self {
-            init_path: None,
-            initial_project: String::new(),
-            tool_syntax: ToolSyntax::default(),
-            use_diff_blocks: false,
-            sandbox_policy: SandboxPolicy::DangerFullAccess,
-            permission_tier: PermissionTier::default(),
-            worktree_path: None,
-            branch: None,
-            enabled_mcp_servers: Vec::new(),
-            disabled_mcp_servers: Vec::new(),
-            enabled_builtin_tools: Vec::new(),
-            disabled_builtin_tools: Vec::new(),
-        }
-    }
 }
 
 impl SessionConfig {
@@ -393,13 +367,15 @@ impl SessionState {
 mod tests {
     use super::*;
 
+    /// Also covers `sandbox_policy`, which sessions stored before the
+    /// sandbox became an app-wide setting still carry.
     #[test]
     fn session_config_survives_unknown_setting_values() {
         let config: SessionConfig = serde_json::from_str(
             r#"{
                 "initial_project": "demo",
                 "tool_syntax": "Yaml",
-                "sandbox_policy": {"mode": "future-policy"},
+                "sandbox_policy": {"mode": "workspace-write"},
                 "permission_tier": "ask-the-oracle",
                 "branch": "feature/x"
             }"#,
@@ -408,7 +384,6 @@ mod tests {
 
         assert_eq!(config.initial_project, "demo");
         assert_eq!(config.tool_syntax, ToolSyntax::Native);
-        assert_eq!(config.sandbox_policy, SandboxPolicy::DangerFullAccess);
         assert_eq!(config.permission_tier, PermissionTier::AllTools);
         assert_eq!(config.branch.as_deref(), Some("feature/x"));
     }
@@ -417,7 +392,6 @@ mod tests {
     fn session_config_keeps_known_setting_values() {
         let original = SessionConfig {
             tool_syntax: ToolSyntax::Caret,
-            sandbox_policy: SandboxPolicy::ReadOnly,
             permission_tier: PermissionTier::OutwardTools,
             ..SessionConfig::default()
         };
@@ -425,7 +399,6 @@ mod tests {
         let config: SessionConfig = serde_json::from_str(&json).unwrap();
 
         assert_eq!(config.tool_syntax, ToolSyntax::Caret);
-        assert_eq!(config.sandbox_policy, SandboxPolicy::ReadOnly);
         assert_eq!(config.permission_tier, PermissionTier::OutwardTools);
     }
 }

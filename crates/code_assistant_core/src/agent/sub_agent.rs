@@ -409,11 +409,10 @@ impl DefaultSubAgentRunner {
         session_source: Option<Arc<dyn crate::session_query::SessionSource>>,
         hooks_factory: Option<agent_core::hooks::HookRegistryFactory>,
     ) -> Self {
-        let sandbox_policy = session_config.sandbox_policy.clone();
         Self {
             model,
             session_config,
-            sandbox_policy,
+            sandbox_policy: SandboxPolicy::DangerFullAccess,
             sandbox_context,
             cancellation_registry,
             ui,
@@ -497,6 +496,12 @@ impl DefaultSubAgentRunner {
         factory: crate::session::service::ProjectManagerFactory,
     ) -> Self {
         self.project_manager_factory = factory;
+        self
+    }
+
+    /// Run the sub-agents' shell commands in this sandbox (the parent's).
+    pub fn with_sandbox_policy(mut self, policy: SandboxPolicy) -> Self {
+        self.sandbox_policy = policy;
         self
     }
 

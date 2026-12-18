@@ -3,7 +3,6 @@ use crate::session::instance::SessionActivityState;
 use crate::tools::core::ImageData;
 use crate::types::PlanState;
 use crate::ui::{DisplayFragment, ToolStatus};
-use sandbox::SandboxPolicy;
 use std::path::PathBuf;
 
 /// Role of a message in the conversation.
@@ -335,8 +334,6 @@ pub enum UiEvent {
     },
     /// Update the models that may be selected for the active session.
     UpdateAllowedModels { models: Vec<String> },
-    /// Update the current sandbox selection in the UI
-    UpdateSandboxPolicy { policy: SandboxPolicy },
     /// Update the current permission tier selection in the UI
     UpdatePermissionTier {
         tier: tools_core::permissions::PermissionTier,

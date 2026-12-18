@@ -829,14 +829,6 @@ impl MainScreen {
                 }
             }
 
-            InputAreaEvent::SandboxChanged { policy } => {
-                if let Some(session_id) = &self.current_session_id {
-                    let gpui = cx
-                        .try_global::<Gpui>()
-                        .expect("Failed to obtain Gpui global");
-                    gpui.cmd_change_sandbox_policy(session_id.clone(), policy.clone());
-                }
-            }
             InputAreaEvent::PermissionTierChanged { tier } => {
                 if let Some(session_id) = &self.current_session_id {
                     let gpui = cx
@@ -1672,7 +1664,6 @@ impl Render for MainScreen {
             current_activity_state,
             current_model,
             plan_state,
-            current_sandbox_policy,
             current_permission_tier,
             current_worktree_data,
             current_last_usage,
@@ -1688,7 +1679,6 @@ impl Render for MainScreen {
                 gpui.current_session_activity_state.lock().unwrap().clone(),
                 gpui.get_current_model(),
                 gpui.get_plan_state(),
-                gpui.get_current_sandbox_policy(),
                 gpui.get_current_permission_tier(),
                 gpui.get_current_worktree_data(),
                 gpui.get_current_session_last_usage(),
@@ -1701,7 +1691,6 @@ impl Render for MainScreen {
             (
                 Vec::new(),
                 HashMap::new(),
-                None,
                 None,
                 None,
                 None,
@@ -1812,14 +1801,6 @@ impl Render for MainScreen {
                             .context_limit(model_name)
                             .map(|limit| (model_name.clone(), limit))
                     })
-            });
-        }
-
-        if let Some(policy) = current_sandbox_policy
-            && self.input_area.read(cx).current_sandbox_policy() != policy
-        {
-            self.input_area.update(cx, |input_area, cx| {
-                input_area.set_current_sandbox_policy(policy.clone(), window, cx);
             });
         }
 

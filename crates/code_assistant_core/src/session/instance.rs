@@ -738,7 +738,6 @@ impl SessionInstance {
             current_model: String::new(),
             effort: Default::default(),
             allowed_models: Vec::new(),
-            sandbox_policy: self.session.config.sandbox_policy.clone(),
             permission_tier: self.session.config.permission_tier,
             mcp_servers: crate::tools::mcp_selection::session_mcp_servers(&self.session.config),
             builtin_tools: crate::tools::builtin_selection::session_builtin_tools(

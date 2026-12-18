@@ -4,7 +4,6 @@ use code_assistant_core::session::instance::SessionActivityState;
 use code_assistant_core::session::permissions::ToolPermissionRequestData;
 use code_assistant_core::session::service::SkillCatalogEntry;
 use code_assistant_core::types::{PlanItemStatus, PlanState};
-use sandbox::SandboxPolicy;
 use std::collections::{HashMap, HashSet};
 use tools_core::permissions::PermissionTier;
 
@@ -39,7 +38,6 @@ pub struct AppState {
     pub tool_statuses: HashMap<String, code_assistant_core::ui::ToolStatus>,
     pub current_model: Option<String>,
     pub info_message: Option<InfoMessage>,
-    pub current_sandbox_policy: Option<SandboxPolicy>,
     pub current_permission_tier: Option<PermissionTier>,
     /// Effort levels of the session's model and the one it runs at.
     pub current_effort: code_assistant_core::session::effort::EffortChoice,
@@ -76,7 +74,6 @@ impl AppState {
             tool_statuses: HashMap::new(),
             current_model: None,
             info_message: None,
-            current_sandbox_policy: None,
             current_permission_tier: None,
             current_effort: Default::default(),
             pending_permission_requests: Vec::new(),
@@ -125,10 +122,6 @@ impl AppState {
     /// baseline is replaced, e.g. `SetMessages` on connect).
     pub fn reset_seen_nodes(&mut self, node_ids: impl IntoIterator<Item = NodeId>) {
         self.seen_node_ids = node_ids.into_iter().collect();
-    }
-
-    pub fn update_sandbox_policy(&mut self, policy: Option<SandboxPolicy>) {
-        self.current_sandbox_policy = policy;
     }
 
     pub fn update_permission_tier(&mut self, tier: Option<PermissionTier>) {

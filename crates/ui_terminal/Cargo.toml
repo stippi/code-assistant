@@ -9,7 +9,6 @@ code_assistant_core = { path = "../code_assistant_core", default-features = fals
 agent_core = { path = "../agent_core" }
 command_executor = { path = "../command_executor" }
 llm = { path = "../llm" }
-sandbox = { path = "../sandbox" }
 tools_core = { path = "../tools_core" }
 
 # Terminal UI

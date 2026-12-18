@@ -1117,7 +1117,9 @@ impl ToolTestFixture {
             tool_id: None,
             session_id: None,
             permission_handler: None,
-            permissions: tools_core::ToolPermissions::default(),
+            // A tier that asks, so escalation tests see the question; the
+            // default (bypass) would grant every escalation unasked.
+            permissions: tools_core::ToolPermissions::new(tools_core::PermissionTier::AllTools),
             services,
             spill_dir,
         }
@@ -1334,6 +1336,12 @@ impl ToolTestFixture {
         T: PermissionMediator + 'static,
     {
         self.permission_handler = Some(handler);
+        self
+    }
+
+    /// Run with this permission tier (the default asks for everything).
+    pub fn with_permission_tier(mut self, tier: tools_core::PermissionTier) -> Self {
+        self.permissions = tools_core::ToolPermissions::new(tier);
         self
     }
 

@@ -193,9 +193,6 @@ impl Gpui {
                         .remove(current_session_id);
                 }
             }
-            UiEvent::UpdateSandboxPolicy { policy } => {
-                *self.current_sandbox_policy.lock().unwrap() = Some(policy.clone());
-            }
             UiEvent::UpdatePermissionTier { tier } => {
                 *self.current_permission_tier.lock().unwrap() = Some(*tier);
             }
@@ -464,7 +461,6 @@ mod tests {
             pending_message: None,
             current_model: String::new(),
             allowed_models: Vec::new(),
-            sandbox_policy: Default::default(),
             permission_tier: Default::default(),
             mcp_servers: Vec::new(),
             builtin_tools: Vec::new(),

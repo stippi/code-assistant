@@ -10,14 +10,15 @@ use std::sync::{Arc, Mutex};
 
 /// When to ask the user for permission before running a tool.
 ///
-/// The tier only decides *whether* to ask; the actual question is routed
-/// through the session's [`PermissionMediator`]. Tools may additionally
-/// request permission for specific escalations (e.g. `execute_command`
-/// asking to bypass the sandbox) independently of the tier.
+/// The tier decides *whether* to ask; the actual question is routed through
+/// the session's [`PermissionMediator`]. Tools may additionally ask for
+/// escalations of their own (e.g. a file tool reaching outside the project),
+/// which the tier also governs (see [`PermissionTier::grants_escalation`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionTier {
-    /// Never ask; every tool call runs without prompting.
+    /// Never ask; every tool call and every escalation runs without
+    /// prompting.
     #[default]
     BypassAll,
     /// Ask before running tools whose effects leave the machine — anything
@@ -32,7 +33,9 @@ pub enum PermissionTier {
     /// Let a [`ToolCallReviewer`] judge every call that may change state
     /// against what the user asked for; ask the user only when it blocks a
     /// call (or cannot judge it). Read-only tools and file edits run
-    /// without review unless they are [`capabilities::OUTWARD`].
+    /// without review unless they are [`capabilities::OUTWARD`]; an edit
+    /// outside the project is reviewed when it asks to leave the project
+    /// (see [`AutoModeMediator`]).
     Auto,
 }
 
@@ -51,6 +54,26 @@ impl PermissionTier {
             }
         }
     }
+
+    /// Whether a tool's own escalation (see
+    /// [`crate::ToolContext::request_escalation`]) is granted without asking
+    /// anyone. Bypass grants every escalation; auto mode lets file tools
+    /// read outside the project, since reading changes nothing.
+    pub fn grants_escalation(&self, reason: &PermissionRequestReason<'_>) -> bool {
+        match self {
+            PermissionTier::BypassAll => true,
+            PermissionTier::Auto => matches!(
+                reason,
+                PermissionRequestReason::OutsideProject {
+                    access: FileAccess::Read,
+                    ..
+                }
+            ),
+            PermissionTier::OutwardTools
+            | PermissionTier::WriteTools
+            | PermissionTier::AllTools => false,
+        }
+    }
 }
 
 /// How [`ToolPermissions::check`] cleared a call.
@@ -59,35 +82,80 @@ pub enum Clearance {
     /// No question needed, or the user (or a session grant) allowed it.
     Allowed,
     /// The [`ToolCallReviewer`] allowed it, having seen its parameters.
-    /// The tool's own escalations those parameters ask for are covered too
-    /// (see [`ReviewedCallMediator`]).
+    /// The escalations those parameters imply are covered too (see
+    /// [`AutoModeMediator`]).
     Reviewed,
 }
 
-/// The mediator a tool gets for a call the reviewer allowed. The reviewer
-/// saw the parameters, among them a request to run a command outside the
-/// sandbox (`ExecuteCommand`), so that escalation is granted without asking
-/// again; every other question still goes to the user.
-pub struct ReviewedCallMediator {
+/// The mediator a tool gets for a call under [`PermissionTier::Auto`]: the
+/// reviewer, rather than the user, answers the call's request to write
+/// outside the project. It judges the whole call, as the review before an
+/// unreviewed tool runs would; if the call was reviewed already, that review
+/// saw the paths and covers the write. What it blocks, and every other
+/// question, goes to the user.
+pub struct AutoModeMediator {
     inner: Arc<dyn PermissionMediator>,
+    reviewer: Option<Arc<dyn ToolCallReviewer>>,
+    spec: ToolSpec,
+    params: serde_json::Value,
+    user_messages: Vec<String>,
+    reviewed: bool,
 }
 
-impl ReviewedCallMediator {
-    pub fn new(inner: Arc<dyn PermissionMediator>) -> Self {
-        Self { inner }
+impl AutoModeMediator {
+    /// `reviewed`: the reviewer allowed this call before it ran. In that
+    /// case the review is not repeated, and `user_messages` may be empty.
+    pub fn new(
+        inner: Arc<dyn PermissionMediator>,
+        reviewer: Option<Arc<dyn ToolCallReviewer>>,
+        spec: ToolSpec,
+        params: serde_json::Value,
+        user_messages: Vec<String>,
+        reviewed: bool,
+    ) -> Self {
+        Self {
+            inner,
+            reviewer,
+            spec,
+            params,
+            user_messages,
+            reviewed,
+        }
+    }
+
+    async fn reviewer_allows(&self) -> bool {
+        if self.reviewed {
+            return true;
+        }
+        let Some(reviewer) = &self.reviewer else {
+            return false;
+        };
+        let review = ToolCallReview {
+            spec: &self.spec,
+            params: &self.params,
+            user_messages: &self.user_messages,
+        };
+        matches!(reviewer.review(review).await, Ok(ReviewVerdict::Allow))
     }
 }
 
 #[async_trait]
-impl PermissionMediator for ReviewedCallMediator {
+impl PermissionMediator for AutoModeMediator {
     async fn request_permission(
         &self,
         request: PermissionRequest<'_>,
     ) -> Result<PermissionDecision> {
-        match request.reason {
-            PermissionRequestReason::ExecuteCommand { .. } => Ok(PermissionDecision::GrantedOnce),
-            _ => self.inner.request_permission(request).await,
+        let outside_write = matches!(
+            request.reason,
+            PermissionRequestReason::OutsideProject {
+                access: FileAccess::Write,
+                ..
+            }
+        );
+        if outside_write && self.reviewer_allows().await {
+            return Ok(PermissionDecision::GrantedOnce);
         }
+        self.inner.request_permission(request).await
     }
 }
 
@@ -250,10 +318,6 @@ impl ToolPermissions {
 /// Context about why permission is being requested.
 #[derive(Debug)]
 pub enum PermissionRequestReason<'a> {
-    ExecuteCommand {
-        command_line: &'a str,
-        working_dir: Option<&'a Path>,
-    },
     /// Tier-based gate before invoking a tool ([`PermissionTier`]).
     ToolInvocation { params: &'a serde_json::Value },
     /// Under [`PermissionTier::Auto`], the reviewer blocked the call (or
@@ -263,8 +327,9 @@ pub enum PermissionRequestReason<'a> {
         reason: &'a str,
     },
     /// A tool wants to read or write files outside the project it works in.
-    /// Asked independently of the tier, since the project root is the
-    /// boundary the file tools otherwise enforce.
+    /// The project root is the boundary the file tools otherwise enforce;
+    /// whether crossing it needs a question depends on the tier (see
+    /// [`PermissionTier::grants_escalation`]).
     OutsideProject {
         access: FileAccess,
         paths: &'a [PathBuf],
@@ -612,7 +677,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_reports_reviewed_calls_and_their_mediator_grants_escalations() {
+    async fn auto_reports_reviewed_calls() {
         let reviewer = ScriptedReviewer::new(Ok(ReviewVerdict::Allow));
         let permissions = auto_permissions(Some(reviewer));
         let params = serde_json::json!({});
@@ -621,22 +686,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(clearance, Clearance::Reviewed);
+    }
 
+    fn outside(access: FileAccess, paths: &[PathBuf]) -> PermissionRequest<'_> {
+        PermissionRequest {
+            tool_id: None,
+            tool_name: "write_file",
+            reason: PermissionRequestReason::OutsideProject { access, paths },
+        }
+    }
+
+    fn auto_mediator(
+        inner: Arc<ScriptedMediator>,
+        reviewer: Option<Arc<ScriptedReviewer>>,
+        reviewed: bool,
+    ) -> AutoModeMediator {
+        AutoModeMediator::new(
+            inner,
+            reviewer.map(|r| r as Arc<dyn ToolCallReviewer>),
+            spec_with(&[capabilities::EDITS_FILES]),
+            serde_json::json!({"path": "/elsewhere/notes.md"}),
+            vec!["update my notes".to_string()],
+            reviewed,
+        )
+    }
+
+    #[tokio::test]
+    async fn auto_mediator_lets_the_reviewer_allow_writes_outside_the_project() {
+        let paths = [PathBuf::from("/elsewhere/notes.md")];
+        let reviewer = ScriptedReviewer::new(Ok(ReviewVerdict::Allow));
         let inner = Arc::new(ScriptedMediator::new(PermissionDecision::Denied));
-        let mediator = ReviewedCallMediator::new(inner.clone());
-        let escalation = mediator
-            .request_permission(PermissionRequest {
-                tool_id: None,
-                tool_name: "execute_command",
-                reason: PermissionRequestReason::ExecuteCommand {
-                    command_line: "find ~/Downloads -type f",
-                    working_dir: None,
-                },
-            })
+        let mediator = auto_mediator(inner.clone(), Some(reviewer.clone()), false);
+        let decision = mediator
+            .request_permission(outside(FileAccess::Write, &paths))
             .await
             .unwrap();
-        assert_eq!(escalation, PermissionDecision::GrantedOnce);
-        let other = mediator
+        assert_eq!(decision, PermissionDecision::GrantedOnce);
+        assert_eq!(inner.call_count(), 0);
+        assert_eq!(
+            *reviewer.seen.lock().unwrap(),
+            vec![vec!["update my notes".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_mediator_asks_the_user_about_writes_the_reviewer_blocks() {
+        let paths = [PathBuf::from("/elsewhere/notes.md")];
+        for reviewer in [
+            Some(ScriptedReviewer::new(Ok(ReviewVerdict::Block {
+                reason: "not asked for".into(),
+            }))),
+            Some(ScriptedReviewer::new(Err("timeout".into()))),
+            None,
+        ] {
+            let inner = Arc::new(ScriptedMediator::new(PermissionDecision::Denied));
+            let mediator = auto_mediator(inner.clone(), reviewer, false);
+            let decision = mediator
+                .request_permission(outside(FileAccess::Write, &paths))
+                .await
+                .unwrap();
+            assert_eq!(decision, PermissionDecision::Denied);
+            assert_eq!(inner.call_count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_mediator_does_not_review_a_reviewed_call_again() {
+        let paths = [PathBuf::from("/elsewhere/notes.md")];
+        let reviewer = ScriptedReviewer::new(Ok(ReviewVerdict::Block {
+            reason: "would block".into(),
+        }));
+        let inner = Arc::new(ScriptedMediator::new(PermissionDecision::Denied));
+        let mediator = auto_mediator(inner.clone(), Some(reviewer.clone()), true);
+        let decision = mediator
+            .request_permission(outside(FileAccess::Write, &paths))
+            .await
+            .unwrap();
+        assert_eq!(decision, PermissionDecision::GrantedOnce);
+        assert!(reviewer.seen.lock().unwrap().is_empty());
+        assert_eq!(inner.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_mediator_passes_other_questions_to_the_user() {
+        let reviewer = ScriptedReviewer::new(Ok(ReviewVerdict::Allow));
+        let inner = Arc::new(ScriptedMediator::new(PermissionDecision::Denied));
+        let mediator = auto_mediator(inner.clone(), Some(reviewer.clone()), true);
+        let params = serde_json::json!({});
+        let decision = mediator
             .request_permission(PermissionRequest {
                 tool_id: None,
                 tool_name: "browser",
@@ -644,8 +781,34 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(other, PermissionDecision::Denied);
+        assert_eq!(decision, PermissionDecision::Denied);
         assert_eq!(inner.call_count(), 1);
+        assert!(reviewer.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_bypass_and_auto_grant_escalations_without_asking() {
+        let paths = [PathBuf::from("/elsewhere")];
+        let read = PermissionRequestReason::OutsideProject {
+            access: FileAccess::Read,
+            paths: &paths,
+        };
+        let write = PermissionRequestReason::OutsideProject {
+            access: FileAccess::Write,
+            paths: &paths,
+        };
+        assert!(PermissionTier::BypassAll.grants_escalation(&read));
+        assert!(PermissionTier::BypassAll.grants_escalation(&write));
+        assert!(PermissionTier::Auto.grants_escalation(&read));
+        assert!(!PermissionTier::Auto.grants_escalation(&write));
+        for tier in [
+            PermissionTier::OutwardTools,
+            PermissionTier::WriteTools,
+            PermissionTier::AllTools,
+        ] {
+            assert!(!tier.grants_escalation(&read));
+            assert!(!tier.grants_escalation(&write));
+        }
     }
 
     #[tokio::test]

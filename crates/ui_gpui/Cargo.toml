@@ -16,7 +16,6 @@ command_executor = { path = "../command_executor" }
 git = { path = "../git" }
 github = { path = "../github" }
 llm = { path = "../llm" }
-sandbox = { path = "../sandbox" }
 terminal = { path = "../terminal" }
 terminal_view = { path = "../terminal_view" }
 tools_core = { path = "../tools_core" }

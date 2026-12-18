@@ -31,7 +31,6 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
         initial_project: String::new(),
         tool_syntax: config.tool_syntax,
         use_diff_blocks: config.use_diff_format,
-        sandbox_policy: config.sandbox_policy.clone(),
         ..SessionConfig::default()
     };
 
@@ -53,6 +52,7 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
         events.clone(),
     );
     session_manager.set_tool_registry_provider(registry_provider.as_provider());
+    session_manager.set_sandbox_policy(config.sandbox_policy.clone());
     registry_provider.set_event_stream(events.clone());
     session_manager.set_mcp_server_control(registry_provider.as_mcp_server_control());
     if !config.model_pinned {

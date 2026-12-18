@@ -49,8 +49,10 @@ impl<'a> ToolContext<'a> {
             .and_then(|ext| ext.downcast_mut::<T>())
     }
 
-    /// Ask the user for an escalation a tool needs regardless of the tier
-    /// (e.g. reading outside the project). An "always (session)" answer is
+    /// Ask for an escalation a tool needs beyond the call itself (e.g.
+    /// reading outside the project). The tier may grant it without asking
+    /// (see [`crate::PermissionTier::grants_escalation`]); otherwise the
+    /// question goes to the mediator. An "always (session)" answer is
     /// remembered under `grant_key`, so later requests pass without asking.
     ///
     /// Returns whether the escalation was granted, or an error when this
@@ -62,6 +64,12 @@ impl<'a> ToolContext<'a> {
         tool_name: &str,
         reason: PermissionRequestReason<'_>,
     ) -> Result<bool> {
+        if self
+            .permissions
+            .is_some_and(|p| p.tier.grants_escalation(&reason))
+        {
+            return Ok(true);
+        }
         // One question at a time per session; the grant is checked after
         // waiting, since the question before may have granted it.
         let _turn = match self.permissions {
@@ -153,7 +161,7 @@ mod escalation_tests {
         let mediator = SlowSessionGrant {
             asked: AtomicUsize::new(0),
         };
-        let permissions = ToolPermissions::default();
+        let permissions = ToolPermissions::new(crate::PermissionTier::AllTools);
         let paths = [PathBuf::from("/elsewhere")];
         let context = || ToolContext {
             command_executor: &executor,
@@ -176,5 +184,35 @@ mod escalation_tests {
 
         assert!(a.unwrap() && b.unwrap());
         assert_eq!(mediator.asked.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn bypass_grants_escalations_without_asking() {
+        let executor = command_executor::DefaultCommandExecutor;
+        let mediator = SlowSessionGrant {
+            asked: AtomicUsize::new(0),
+        };
+        let permissions = ToolPermissions::new(crate::PermissionTier::BypassAll);
+        let paths = [PathBuf::from("/elsewhere")];
+        let mut context = ToolContext {
+            command_executor: &executor,
+            tool_id: None,
+            session_id: None,
+            permission_handler: Some(&mediator),
+            permissions: Some(&permissions),
+            extensions: None,
+        };
+        let granted = context
+            .request_escalation(
+                "key",
+                "tool",
+                PermissionRequestReason::OutsideProject {
+                    access: FileAccess::Write,
+                    paths: &paths,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(granted);
+        assert_eq!(mediator.asked.load(Ordering::SeqCst), 0);
     }
 }

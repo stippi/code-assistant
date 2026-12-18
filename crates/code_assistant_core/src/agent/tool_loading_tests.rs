@@ -10,7 +10,6 @@ use crate::mocks::{
 use crate::tools::core::{Render, ResourcesTracker, Tool, ToolContext, ToolResult, ToolSpec};
 use crate::types::ToolSyntax;
 use llm::types::*;
-use sandbox::SandboxPolicy;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -105,7 +104,6 @@ fn agent_with_jira(
         initial_project: String::new(),
         tool_syntax,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
     let mut agent = Agent::new(components, session_config);

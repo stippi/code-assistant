@@ -19,9 +19,9 @@ delivery), `tools::impls::monitor` (tools), `tools::impls::execute_command`
 
 ## Monitors (`monitor`, `stop_monitor`)
 
-`monitor(project, command_line, description, working_dir?, timeout_seconds?,
-ask_user_approval?)` runs a command (sandboxed like `execute_command`, plain
-pipes, stdin closed). **Every line it prints is an event.** The tool
+`monitor(project, command_line, description, working_dir?, timeout_seconds?)`
+runs a command (sandboxed like `execute_command` when `--sandbox-mode` asks
+for it, plain pipes, stdin closed). **Every line it prints is an event.** The tool
 description limits it to events the agent has to act on — something it
 waits for completed, or something changed into an unexpected or failed
 state — and rules out FYI output (heartbeats, progress, every log line),

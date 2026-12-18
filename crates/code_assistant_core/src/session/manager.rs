@@ -189,6 +189,11 @@ pub struct SessionManager {
     /// false, the model's `edit_format` from the model selection is honored.
     force_diff_format: bool,
 
+    /// Sandbox for the shell commands of every agent this manager runs.
+    /// Unrestricted unless the command line asks for one (`--sandbox-mode`);
+    /// the permission tier, not a sandbox, decides what runs unasked.
+    sandbox_policy: SandboxPolicy,
+
     /// Prevents system idle sleep while any agent is running.
     /// Shared with spawned agent tasks so they can signal completion.
     sleep_inhibitor: Arc<SleepInhibitor>,
@@ -261,6 +266,7 @@ impl SessionManager {
             default_model_name,
             default_model_lookup: None,
             force_diff_format,
+            sandbox_policy: SandboxPolicy::DangerFullAccess,
             sleep_inhibitor: Arc::new(SleepInhibitor::default()),
             tool_registry,
             tool_registry_provider: None,
@@ -273,6 +279,12 @@ impl SessionManager {
             permission_timeout: None,
             events,
         }
+    }
+
+    /// Run the shell commands of every agent in this sandbox (see the
+    /// `sandbox_policy` field).
+    pub fn set_sandbox_policy(&mut self, policy: SandboxPolicy) {
+        self.sandbox_policy = policy;
     }
 
     /// Install a hook factory applied to every agent this manager starts.
@@ -1426,10 +1438,10 @@ impl SessionManager {
         let sandbox_context_clone = sandbox_context.clone();
 
         let command_executor: Box<dyn CommandExecutor> =
-            if session_config.sandbox_policy.requires_restrictions() {
+            if self.sandbox_policy.requires_restrictions() {
                 Box::new(SandboxedCommandExecutor::new(
                     command_executor,
-                    session_config.sandbox_policy.clone(),
+                    self.sandbox_policy.clone(),
                     Some(sandbox_context_clone.clone()),
                     Some(session_id.to_string()),
                 ))
@@ -1501,6 +1513,7 @@ impl SessionManager {
                 Some(self.session_source()),
                 self.hooks_factory.clone(),
             )
+            .with_sandbox_policy(self.sandbox_policy.clone())
             .with_parent_cancellation(cancellation.clone())
             .with_output_spill(output_spill.clone())
             .with_session_browsers(
@@ -2327,23 +2340,6 @@ impl SessionManager {
             },
         );
         Ok(metadata)
-    }
-
-    pub fn set_session_sandbox_policy(
-        &mut self,
-        session_id: &str,
-        policy: SandboxPolicy,
-    ) -> Result<()> {
-        self.persistence.update_entry(session_id, |session| {
-            session.config.sandbox_policy = policy.clone();
-            Ok(())
-        })?;
-
-        if let Some(instance) = self.active_sessions.get_mut(session_id) {
-            instance.session.config.sandbox_policy = policy;
-        }
-
-        Ok(())
     }
 
     /// Set the permission tier for a session. Takes effect on the next
@@ -3357,9 +3353,6 @@ mod tests {
         );
         settings
             .set_session_permission_tier(&id, tools_core::PermissionTier::AllTools)
-            .unwrap();
-        settings
-            .set_session_sandbox_policy(&id, SandboxPolicy::ReadOnly)
             .unwrap();
         settings
             .set_session_worktree(

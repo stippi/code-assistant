@@ -85,8 +85,7 @@ pub fn permission_options_for(reason: &PermissionRequestReason<'_>) -> Vec<Permi
                 ),
             ]
         }
-        PermissionRequestReason::ExecuteCommand { .. }
-        | PermissionRequestReason::ToolInvocation { .. }
+        PermissionRequestReason::ToolInvocation { .. }
         | PermissionRequestReason::AutoModeBlocked { .. } => vec![
             PermissionOption::new(
                 PermissionDecision::GrantedOnce,
@@ -120,7 +119,7 @@ pub struct ToolPermissionRequestData {
     pub tool_name: String,
     /// Human-readable description of what is being asked.
     pub summary: String,
-    /// Structured request details (tool parameters or command line).
+    /// Structured request details (tool parameters, paths, …).
     pub metadata: serde_json::Value,
     /// The answers the user may choose from (see [`permission_options_for`]).
     pub options: Vec<PermissionOption>,
@@ -227,20 +226,6 @@ impl SessionPermissionMediator {
 
     fn request_data(request: &PermissionRequest<'_>) -> ToolPermissionRequestData {
         let (summary, metadata) = match &request.reason {
-            PermissionRequestReason::ExecuteCommand {
-                command_line,
-                working_dir,
-            } => (
-                match working_dir {
-                    Some(dir) => format!("Run `{}` in {}", command_line, dir.display()),
-                    None => format!("Run `{command_line}`"),
-                },
-                serde_json::json!({
-                    "type": "execute_command",
-                    "command_line": command_line,
-                    "working_dir": working_dir.map(|dir| dir.display().to_string()),
-                }),
-            ),
             PermissionRequestReason::ToolInvocation { params } => (
                 format!("Run tool `{}`", request.tool_name),
                 serde_json::json!({

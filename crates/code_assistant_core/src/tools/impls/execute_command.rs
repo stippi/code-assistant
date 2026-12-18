@@ -9,7 +9,6 @@ use command_executor::{SandboxCommandRequest, StreamingCallback};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
-use tools_core::permissions::{PermissionDecision, PermissionRequest, PermissionRequestReason};
 
 // Input type for the execute_command tool
 #[derive(Deserialize, Serialize)]
@@ -18,8 +17,6 @@ pub struct ExecuteCommandInput {
     pub command_line: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ask_user_approval: bool,
     /// Run in a terminal session that goes to the background when the
     /// command is still running after [`BACKGROUND_AFTER`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -235,11 +232,6 @@ impl Tool for ExecuteCommandTool {
                         "type": "string",
                         "description": "Optional: working directory (relative to project root)"
                     },
-                    "ask_user_approval": {
-                        "type": "boolean",
-                        "description": "Set to true if this command should request user approval to run outside the sandbox",
-                        "default": false
-                    },
                     "background": {
                         "type": "boolean",
                         "description": "Run in a terminal session (stdin open) that goes to the background if the command is still running after 5 seconds. Only for long-running or interactive commands.",
@@ -273,15 +265,7 @@ impl Tool for ExecuteCommandTool {
         let PreparedCommand {
             effective_working_dir,
             sandbox_request,
-        } = prepare_command(
-            context,
-            "execute_command",
-            &input.project,
-            input.working_dir.as_deref(),
-            &input.command_line,
-            input.ask_user_approval,
-        )
-        .await?;
+        } = prepare_command(context, &input.project, input.working_dir.as_deref())?;
         let working_dir_path = input.working_dir.as_ref().map(PathBuf::from);
 
         // Background mode: run in a PTY session that can outlive this call.
@@ -363,17 +347,12 @@ pub(crate) struct PreparedCommand {
     pub sandbox_request: SandboxCommandRequest,
 }
 
-/// Resolve the scope and working directory of a command and, when
-/// `ask_user_approval` is set, ask the user to let it run outside the
-/// sandbox. Shared by `execute_command` and `monitor`.
-pub(crate) async fn prepare_command(
-    // `&mut` for `Send`: the context is not `Sync`.
-    context: &mut ToolContext<'_>,
-    tool_name: &str,
+/// Resolve the scope and working directory of a command. Shared by
+/// `execute_command` and `monitor`.
+pub(crate) fn prepare_command(
+    context: &ToolContext<'_>,
     project: &str,
     working_dir: Option<&str>,
-    command_line: &str,
-    ask_user_approval: bool,
 ) -> Result<PreparedCommand> {
     // Resolve the scope (a project name, or a reserved skills-scope token
     // such as `:config:` / `:system:`) to a sandboxed explorer. This lets
@@ -399,42 +378,8 @@ pub(crate) async fn prepare_command(
         .map(|dir| project_root.join(dir))
         .unwrap_or_else(|| project_root.clone());
 
-    let mut bypass_sandbox = false;
-    if ask_user_approval {
-        let handler = context.permission_handler.ok_or_else(|| {
-            anyhow!(
-                "Cannot request user approval: no permission handler configured for {tool_name}"
-            )
-        })?;
-
-        let decision = handler
-            .request_permission(PermissionRequest {
-                tool_id: context.tool_id.as_deref(),
-                tool_name,
-                reason: PermissionRequestReason::ExecuteCommand {
-                    command_line,
-                    working_dir: Some(effective_working_dir.as_path()),
-                },
-            })
-            .await?;
-
-        match decision {
-            PermissionDecision::Denied => {
-                return Err(anyhow!(
-                    "Command execution cancelled: user denied permission"
-                ));
-            }
-            PermissionDecision::GrantedOnce
-            | PermissionDecision::GrantedSession
-            | PermissionDecision::GrantedPersistent => {
-                bypass_sandbox = true;
-            }
-        }
-    }
-
     let mut sandbox_request = SandboxCommandRequest::default();
     sandbox_request.writable_roots.push(project_root.clone());
-    sandbox_request.bypass_sandbox = bypass_sandbox;
 
     Ok(PreparedCommand {
         effective_working_dir,
@@ -598,7 +543,7 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use tools_core::permissions::PermissionMediator;
+    use tools_core::permissions::{PermissionDecision, PermissionMediator, PermissionRequest};
 
     struct TestPermissionMediator {
         decision: PermissionDecision,
@@ -627,6 +572,19 @@ mod tests {
             self.call_count.fetch_add(1, Ordering::SeqCst);
             Ok(self.decision)
         }
+    }
+
+    /// Saved conversations hold calls from before `ask_user_approval` was
+    /// removed; they must still load.
+    #[test]
+    fn input_with_the_removed_approval_flag_still_parses() {
+        let input: ExecuteCommandInput = serde_json::from_value(serde_json::json!({
+            "project": "test",
+            "command_line": "ls",
+            "ask_user_approval": true,
+        }))
+        .unwrap();
+        assert_eq!(input.command_line, "ls");
     }
 
     #[tokio::test]
@@ -690,7 +648,6 @@ mod tests {
             project: "test".to_string(),
             command_line: "ls -la".to_string(),
             working_dir: Some("src".to_string()),
-            ask_user_approval: false,
             background: false,
             tty: None,
             yield_time_ms: None,
@@ -730,7 +687,6 @@ mod tests {
             project: "test".to_string(),
             command_line: "rm -rf /tmp/nonexistent".to_string(),
             working_dir: None,
-            ask_user_approval: false,
             background: false,
             tty: None,
             yield_time_ms: None,
@@ -766,7 +722,6 @@ mod tests {
             project: "test".to_string(),
             command_line: "python3 check.py".to_string(),
             working_dir: None,
-            ask_user_approval: false,
             background: false,
             tty: None,
             yield_time_ms: None,
@@ -796,7 +751,6 @@ mod tests {
             project: "test".to_string(),
             command_line: "echo 'test'".to_string(),
             working_dir: None,
-            ask_user_approval: false,
             background: false,
             tty: None,
             yield_time_ms: None,
@@ -824,7 +778,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_command_without_permission_flag_does_not_prompt() -> Result<()> {
+    async fn test_execute_command_does_not_prompt() -> Result<()> {
         let mediator = Arc::new(TestPermissionMediator::new(PermissionDecision::GrantedOnce));
         let mut fixture = ToolTestFixture::with_command_responses(vec![Ok(
             CommandOutput::success("Command output"),
@@ -838,7 +792,6 @@ mod tests {
             project: "test".to_string(),
             command_line: "ls".to_string(),
             working_dir: None,
-            ask_user_approval: false,
             background: false,
             tty: None,
             yield_time_ms: None,
@@ -850,74 +803,7 @@ mod tests {
         assert_eq!(
             mediator.calls(),
             0,
-            "Permission handler should not be invoked without flag"
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_execute_command_permission_denied() {
-        let mediator = Arc::new(TestPermissionMediator::new(PermissionDecision::Denied));
-        let mut fixture = ToolTestFixture::with_command_responses(vec![Ok(
-            CommandOutput::success("Command output"),
-        )])
-        .with_permission_handler(mediator.clone())
-        .with_ui()
-        .with_tool_id("test-tool-permission-denied".to_string());
-        let mut context = fixture.context();
-
-        let mut input = ExecuteCommandInput {
-            project: "test".to_string(),
-            command_line: "ls".to_string(),
-            working_dir: None,
-            ask_user_approval: true,
-            background: false,
-            tty: None,
-            yield_time_ms: None,
-        };
-
-        let tool = ExecuteCommandTool;
-        let result = tool.execute(&mut context, &mut input).await;
-        assert!(result.is_err(), "Execution should fail when user denies");
-        assert_eq!(mediator.calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_execute_command_permission_bypasses_sandbox() -> Result<()> {
-        let mediator = Arc::new(TestPermissionMediator::new(PermissionDecision::GrantedOnce));
-        let mut fixture = ToolTestFixture::with_command_responses(vec![Ok(
-            CommandOutput::success("Command output"),
-        )])
-        .with_permission_handler(mediator.clone())
-        .with_ui()
-        .with_tool_id("test-tool-permission-bypass".to_string());
-        let mut context = fixture.context();
-
-        let mut input = ExecuteCommandInput {
-            project: "test".to_string(),
-            command_line: "ls".to_string(),
-            working_dir: None,
-            ask_user_approval: true,
-            background: false,
-            tty: None,
-            yield_time_ms: None,
-        };
-
-        let tool = ExecuteCommandTool;
-        let result = tool.execute(&mut context, &mut input).await?;
-        assert!(result.success);
-        assert_eq!(mediator.calls(), 1);
-
-        let commands = fixture.command_executor().get_captured_commands();
-        assert_eq!(commands.len(), 1);
-        let sandbox_request = commands[0]
-            .sandbox_request
-            .as_ref()
-            .expect("sandbox request should be present");
-        assert!(
-            sandbox_request.bypass_sandbox,
-            "bypass flag should be set after approval"
+            "Running a command never asks on its own"
         );
 
         Ok(())
@@ -941,7 +827,6 @@ mod tests {
             project: "real".to_string(),
             command_line: command_line.to_string(),
             working_dir: None,
-            ask_user_approval: false,
             background: true,
             tty: None,
             yield_time_ms: None,

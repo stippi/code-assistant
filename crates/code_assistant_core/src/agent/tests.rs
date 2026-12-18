@@ -19,7 +19,6 @@ use anyhow::Result;
 use command_executor::CommandOutput;
 use fs_explorer::Explorer;
 use llm::types::*;
-use sandbox::SandboxPolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,7 +63,6 @@ async fn test_unknown_tool_error_handling() -> Result<()> {
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -186,7 +184,6 @@ async fn test_invalid_xml_tool_error_handling() -> Result<()> {
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Xml,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -312,7 +309,6 @@ async fn test_parse_error_handling() -> Result<()> {
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -437,21 +433,25 @@ async fn test_write_file_outside_root_error_masks_paths() -> Result<()> {
         Box::new(Explorer::new(project_root.clone())),
     );
 
-    let components = AgentComponents::new(
-        Box::new(mock_llm),
-        Arc::new(project_manager),
-        Arc::new(create_command_executor_mock()),
-        Arc::new(MockUI::default()),
-        Box::new(NoOpStatePersistence),
-        crate::tools::test_registry(),
-    );
+    // A tier that runs the tool but asks before it leaves the project, with
+    // nobody to ask: the write is refused. (Bypass would let it through.)
+    let components = AgentComponents {
+        permissions: tools_core::ToolPermissions::new(tools_core::PermissionTier::OutwardTools),
+        ..AgentComponents::new(
+            Box::new(mock_llm),
+            Arc::new(project_manager),
+            Arc::new(create_command_executor_mock()),
+            Arc::new(MockUI::default()),
+            Box::new(NoOpStatePersistence),
+            crate::tools::test_registry(),
+        )
+    };
 
     let session_config = SessionConfig {
         init_path: Some(project_root.clone()),
         initial_project: project_name.to_string(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -553,7 +553,6 @@ async fn test_context_compaction_inserts_summary() -> Result<()> {
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -709,7 +708,6 @@ async fn test_compaction_reminds_about_active_skills() -> Result<()> {
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -796,7 +794,6 @@ async fn test_compaction_prompt_not_persisted_in_history() -> Result<()> {
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -925,7 +922,6 @@ async fn test_context_compaction_uses_only_messages_after_previous_summary() -> 
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -1034,7 +1030,6 @@ fn test_ui_filtering_with_failed_tool_messages() -> Result<()> {
             initial_project: String::new(),
             tool_syntax: ToolSyntax::Xml,
             use_diff_blocks: false,
-            sandbox_policy: SandboxPolicy::DangerFullAccess,
             ..SessionConfig::default()
         },
         None,
@@ -1129,7 +1124,6 @@ fn test_inject_naming_reminder_skips_tool_result_messages() -> Result<()> {
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Xml,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -2048,7 +2042,6 @@ async fn large_tool_results_reach_the_model_as_a_stub_with_the_spill_file() -> R
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
     let mut agent = Agent::new(components, session_config);
@@ -2168,7 +2161,6 @@ async fn test_prompt_too_long_replaces_large_tool_results() -> Result<()> {
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -2296,7 +2288,6 @@ async fn test_prompt_too_long_fallback_drops_exchange_and_compacts() -> Result<(
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
 
@@ -2412,7 +2403,6 @@ fn permission_test_session_config() -> SessionConfig {
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     }
 }
@@ -2570,24 +2560,26 @@ async fn test_granted_session_asks_only_once_per_tool() -> Result<()> {
     Ok(())
 }
 
-/// Runs an agent under auto mode whose one tool call is `execute_command`,
-/// asking to leave the sandbox if `escalate`; `verdict` is the reviewer's
-/// answer. Returns the reviewer's requests and how often the user was asked.
-async fn run_auto_mode_command(verdict: &str, escalate: bool) -> Result<(Vec<LLMRequest>, usize)> {
+/// Runs an agent under auto mode whose one tool call is `tool` with
+/// `params` (its `project` is filled in), in a project of `project_manager`;
+/// `verdict` is the reviewer's answer to every review. Returns the
+/// reviewer's requests and how often the user was asked.
+async fn run_auto_mode_call(
+    project_manager: MockProjectManager,
+    project: &str,
+    tool: &str,
+    mut params: serde_json::Value,
+    verdict: &str,
+) -> Result<(Vec<LLMRequest>, usize)> {
+    params["project"] = serde_json::json!(project);
     let mock_llm = MockLLMProvider::new(vec![
         Ok(create_test_response_text("Done.")),
-        Ok(create_test_response(
-            "cmd-1",
-            "execute_command",
-            serde_json::json!({
-                "project": "test",
-                "command_line": "cargo test",
-                "ask_user_approval": escalate
-            }),
-            "Running the tests",
-        )),
+        Ok(create_test_response("call-1", tool, params, "Working")),
     ]);
-    let reviewer_llm = MockLLMProvider::new(vec![Ok(create_test_response_text(verdict))]);
+    let reviewer_llm = MockLLMProvider::new(vec![
+        Ok(create_test_response_text(verdict)),
+        Ok(create_test_response_text(verdict)),
+    ]);
     let mediator = Arc::new(ScriptedPermissionMediator::new(
         tools_core::PermissionDecision::GrantedOnce,
     ));
@@ -2606,7 +2598,7 @@ async fn run_auto_mode_command(verdict: &str, escalate: bool) -> Result<(Vec<LLM
         permissions,
         ..AgentComponents::new(
             Box::new(mock_llm),
-            Arc::new(MockProjectManager::new()),
+            Arc::new(project_manager),
             Arc::new(create_command_executor_mock()),
             Arc::new(MockUI::default()),
             Box::new(NoOpStatePersistence),
@@ -2617,18 +2609,44 @@ async fn run_auto_mode_command(verdict: &str, escalate: bool) -> Result<(Vec<LLM
     let mut agent = Agent::new(components, permission_test_session_config());
     agent.disable_naming_reminders();
     agent
-        .start_with_task("Please run the test suite".to_string())
+        .start_with_task("Please run the test suite and update my notes".to_string())
         .await?;
     Ok((reviewer_llm.get_requests(), mediator.call_count()))
 }
 
+async fn run_auto_mode_command(verdict: &str) -> Result<(Vec<LLMRequest>, usize)> {
+    run_auto_mode_call(
+        MockProjectManager::new(),
+        "test",
+        "execute_command",
+        serde_json::json!({"command_line": "cargo test"}),
+        verdict,
+    )
+    .await
+}
+
+/// A project folder `proj` next to a folder `other` holding `note.txt`.
+fn outside_project_setup() -> (tempfile::TempDir, MockProjectManager) {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("proj");
+    std::fs::create_dir(&project).unwrap();
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("note.txt"), "old notes").unwrap();
+    let manager = MockProjectManager::default().with_project_path(
+        "proj",
+        project.clone(),
+        Box::new(fs_explorer::Explorer::new(project)),
+    );
+    (dir, manager)
+}
+
+const ALLOW: &str = r#"{"decision": "allow", "reason": "Requested."}"#;
+const BLOCK: &str = r#"{"decision": "block", "reason": "Not requested."}"#;
+
 #[tokio::test]
 async fn test_auto_mode_runs_calls_the_reviewer_allows() -> Result<()> {
-    let (reviews, asked) = run_auto_mode_command(
-        r#"{"decision": "allow", "reason": "Tests were requested."}"#,
-        false,
-    )
-    .await?;
+    let (reviews, asked) = run_auto_mode_command(ALLOW).await?;
     assert_eq!(asked, 0);
     assert_eq!(reviews.len(), 1);
     let MessageContent::Text(prompt) = &reviews[0].messages[0].content else {
@@ -2640,23 +2658,56 @@ async fn test_auto_mode_runs_calls_the_reviewer_allows() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_auto_mode_allow_covers_the_sandbox_escalation() -> Result<()> {
-    let (reviews, asked) =
-        run_auto_mode_command(r#"{"decision": "allow", "reason": "Requested."}"#, true).await?;
+async fn test_auto_mode_asks_the_user_about_blocked_calls() -> Result<()> {
+    let (reviews, asked) = run_auto_mode_command(BLOCK).await?;
     assert_eq!(reviews.len(), 1);
-    assert_eq!(asked, 0);
+    assert_eq!(asked, 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn test_auto_mode_asks_the_user_about_blocked_calls() -> Result<()> {
-    let (reviews, asked) = run_auto_mode_command(
-        r#"{"decision": "block", "reason": "Not requested."}"#,
-        false,
-    )
-    .await?;
+async fn test_auto_mode_lets_the_reviewer_allow_a_write_outside_the_project() -> Result<()> {
+    let (dir, manager) = outside_project_setup();
+    let params = serde_json::json!({"path": "../other/note.txt", "content": "new notes"});
+    let (reviews, asked) = run_auto_mode_call(manager, "proj", "write_file", params, ALLOW).await?;
+    assert_eq!(
+        reviews.len(),
+        1,
+        "the write is reviewed once it leaves the project"
+    );
+    assert_eq!(asked, 0);
+    let note = std::fs::read_to_string(dir.path().join("other/note.txt"))?;
+    assert_eq!(note.trim_end(), "new notes");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_auto_mode_asks_the_user_about_a_blocked_write_outside_the_project() -> Result<()> {
+    let (_dir, manager) = outside_project_setup();
+    let params = serde_json::json!({"path": "../other/note.txt", "content": "new notes"});
+    let (reviews, asked) = run_auto_mode_call(manager, "proj", "write_file", params, BLOCK).await?;
     assert_eq!(reviews.len(), 1);
     assert_eq!(asked, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_auto_mode_edits_inside_and_reads_outside_the_project_unreviewed() -> Result<()> {
+    for (tool, params) in [
+        (
+            "write_file",
+            serde_json::json!({"path": "inside.txt", "content": "text"}),
+        ),
+        (
+            "read_files",
+            serde_json::json!({"paths": ["../other/note.txt"]}),
+        ),
+    ] {
+        let (_dir, manager) = outside_project_setup();
+        let (reviews, asked) = run_auto_mode_call(manager, "proj", tool, params, BLOCK).await?;
+        assert!(reviews.is_empty(), "{tool}");
+        assert_eq!(asked, 0, "{tool}");
+    }
     Ok(())
 }
 
@@ -2678,7 +2729,6 @@ fn compaction_test_agent(
         initial_project: String::new(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
     let mut agent = Agent::new(components, session_config);
@@ -3171,7 +3221,6 @@ async fn run_text_dialect_turn(
         initial_project: String::new(),
         tool_syntax: syntax,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
         ..SessionConfig::default()
     };
     let mut agent = Agent::new(components, session_config);

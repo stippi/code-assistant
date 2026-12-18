@@ -25,8 +25,8 @@ pub mod tool;
 pub use dyn_tool::{AnyOutput, DynTool};
 pub use image::{MAX_IMAGE_EDGE, cap_base64_image, cap_image_data, svg_to_png};
 pub use permissions::{
-    Clearance, FileAccess, PermissionDecision, PermissionMediator, PermissionRequest,
-    PermissionRequestReason, PermissionTier, ReviewVerdict, ReviewedCallMediator, ToolCallReview,
+    AutoModeMediator, Clearance, FileAccess, PermissionDecision, PermissionMediator,
+    PermissionRequest, PermissionRequestReason, PermissionTier, ReviewVerdict, ToolCallReview,
     ToolCallReviewer, ToolPermissions,
 };
 pub use registry::ToolRegistry;
