@@ -55,6 +55,10 @@ after it:
 - Other shells start without hooks: the terminal works, but commands are not
   reported.
 
+The shell is the user's login shell (`$SHELL`) unless *Settings → General →
+Terminal shell* names another (`<config_dir>/terminal.json`,
+`UserTerminalConfig`); it applies to terminals started afterwards.
+
 `session::user_terminal::integration` reads the markers from the raw output
 (`MarkerScanner`, sequences may be split across chunks) and turns them into
 finished commands (`CommandTracker`); the output is cleaned for the model

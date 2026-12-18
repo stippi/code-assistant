@@ -28,6 +28,7 @@ pub mod shell;
 use anyhow::{Result, anyhow};
 use integration::{CommandTracker, FinishedCommand, MarkerScanner};
 use pty_session::{PtySession, PtySpawnConfig, TerminalOutputSink};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -48,6 +49,48 @@ const SUGGESTION_OUTPUT_LINES: usize = 200;
 const SUGGESTION_OUTPUT_CHARS: usize = 16_000;
 /// Command lines in a notification header are cut to this many characters.
 const MAX_TITLE_CHARS: usize = 120;
+
+/// The terminal's settings, persisted at `<config_dir>/terminal.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserTerminalConfig {
+    /// The shell to start (a path, or a name looked up on the login `PATH`);
+    /// the user's login shell (`$SHELL`) when empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+}
+
+impl UserTerminalConfig {
+    pub fn path() -> PathBuf {
+        crate::config_dir::config_dir().join("terminal.json")
+    }
+
+    /// Load the settings; a missing or malformed file yields the defaults.
+    pub fn load() -> Self {
+        let path = Self::path();
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&content).unwrap_or_else(|e| {
+            tracing::warn!("Failed to parse {}: {e}; using defaults", path.display());
+            Self::default()
+        })
+    }
+
+    pub fn save(&self) -> Result<()> {
+        crate::utils::file_utils::atomic_write_json(&Self::path(), self)
+    }
+
+    /// The shell to start: the configured one, else the login shell.
+    pub fn shell_program(&self) -> String {
+        self.shell
+            .as_deref()
+            .map(str::trim)
+            .filter(|shell| !shell.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(shell::user_shell)
+    }
+}
 
 /// What a frontend showing the terminal receives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,7 +235,7 @@ impl TerminalOutputSink for Sink {
 pub struct UserTerminalOptions {
     /// The directory the shell starts in.
     pub working_dir: Option<PathBuf>,
-    /// The shell; the user's login shell when not set.
+    /// The shell; the configured one ([`UserTerminalConfig`]) when not set.
     pub shell: Option<String>,
     /// The grid's size (`cols`, `rows`).
     pub size: Option<(u16, u16)>,
@@ -204,7 +247,9 @@ impl UserTerminal {
     /// Start the user's shell. Finished suggested commands are sent to
     /// `suggestions`.
     pub fn spawn(options: UserTerminalOptions, suggestions: SuggestionSender) -> Result<Arc<Self>> {
-        let program = options.shell.unwrap_or_else(shell::user_shell);
+        let program = options
+            .shell
+            .unwrap_or_else(|| UserTerminalConfig::load().shell_program());
         let launch = shell::launch(&program)?;
         let state = Arc::new(Mutex::new(State {
             scanner: MarkerScanner::default(),
@@ -540,6 +585,22 @@ mod tests {
         });
         assert!(edited.contains("an edited version of the command you suggested (`cargo test`)"));
         assert!(edited.ends_with("(exit code 101, 1.5s, in /work)\n(no output)"));
+    }
+
+    #[test]
+    fn an_empty_shell_setting_means_the_login_shell() {
+        let config = UserTerminalConfig {
+            shell: Some("  ".into()),
+        };
+        assert_eq!(config.shell_program(), shell::user_shell());
+        let config = UserTerminalConfig {
+            shell: Some("/opt/homebrew/bin/fish".into()),
+        };
+        assert_eq!(config.shell_program(), "/opt/homebrew/bin/fish");
+        assert_eq!(
+            serde_json::to_string(&UserTerminalConfig::default()).unwrap(),
+            "{}"
+        );
     }
 
     #[test]
