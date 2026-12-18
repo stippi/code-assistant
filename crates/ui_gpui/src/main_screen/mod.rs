@@ -250,7 +250,7 @@ impl MainScreen {
              request: &crate::shared::run_in_terminal::RunInTerminalRequest,
              window,
              cx| {
-                this.insert_suggested_command(request.clone(), window, cx);
+                this.run_suggested_command(request.clone(), window, cx);
             },
         );
         // Comments made on chat messages change the composer's draft too.
@@ -443,7 +443,7 @@ impl MainScreen {
 
     /// Put a command the agent suggested into the session's terminal,
     /// opening the panel on it.
-    fn insert_suggested_command(
+    fn run_suggested_command(
         &mut self,
         request: crate::shared::run_in_terminal::RunInTerminalRequest,
         window: &mut gpui_kit::Window,
@@ -456,7 +456,7 @@ impl MainScreen {
             self.toggle_right_sidebar(cx);
         }
         self.right_panel.update(cx, |panel, cx| {
-            panel.insert_suggested_command(request.tool_id, request.command, window, cx)
+            panel.run_suggested_command(request.tool_id, request.command, window, cx)
         });
     }
 

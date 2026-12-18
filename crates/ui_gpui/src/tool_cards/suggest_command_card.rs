@@ -2,8 +2,8 @@
 //! their own terminal.
 //!
 //! The card shows the command (and why) with a *Run in terminal* button: it
-//! opens the terminal in the right panel with the command in the prompt
-//! ([`crate::shared::run_in_terminal`]); the user presses Enter. Once the
+//! opens the terminal in the right panel and runs the command there
+//! ([`crate::shared::run_in_terminal`]). Once the
 //! command finished, the card says how it went (the agent gets the output
 //! as a `[terminal]` message).
 
@@ -153,7 +153,7 @@ impl ToolBlockRenderer for SuggestCommandRenderer {
                     .truncate()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("You press Enter; the agent sees the result."),
+                    .child("Runs in your terminal; the agent sees the result."),
             );
 
         Some(

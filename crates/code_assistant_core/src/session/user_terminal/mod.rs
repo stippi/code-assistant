@@ -8,9 +8,8 @@
 //!   with the next message of the session, as an injected `<user-terminal>`
 //!   block (hidden in the transcript) — they never start a turn.
 //! - The agent can propose a command with the `suggest_command` tool. The
-//!   frontend offers to put it into the terminal's prompt
-//!   ([`UserTerminal::insert_suggestion`]); the user presses Enter (or edits
-//!   it first). When it finishes, its output and exit code reach the agent as
+//!   frontend offers to run it in the terminal on the user's click
+//!   ([`UserTerminal::run_suggestion`]). When it finishes, its output and exit code reach the agent as
 //!   a `[terminal]` notification, which starts a turn like a monitor event.
 //!
 //! The shell is started with integration hooks ([`shell`]) that mark every
@@ -139,7 +138,7 @@ impl UserTerminalHandle {
     }
 }
 
-/// A command the agent suggested that was put into the prompt.
+/// A command the agent suggested that the user started.
 #[derive(Debug, Clone)]
 struct Suggestion {
     tool_id: String,
@@ -358,10 +357,10 @@ impl UserTerminal {
         }
     }
 
-    /// Put a suggested command into the prompt, without running it: the
-    /// user presses Enter. When the next command finishes, it is reported as
-    /// this suggestion's result (also when the user edited it first).
-    pub fn insert_suggestion(&self, tool_id: &str, command: &str) -> Result<()> {
+    /// Run a suggested command at the prompt, replacing what is typed there.
+    /// When the next command finishes, it is reported as this suggestion's
+    /// result.
+    pub fn run_suggestion(&self, tool_id: &str, command: &str) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         if state.exited.is_some() {
             return Err(anyhow!("The terminal's shell has exited"));
@@ -382,17 +381,14 @@ impl UserTerminal {
             bytes.extend_from_slice(b"\x05\x15");
         }
         if state.scanner.bracketed_paste() {
+            // Pasted, a multi-line command stays one command line.
             bytes.extend_from_slice(b"\x1b[200~");
             bytes.extend_from_slice(command.as_bytes());
             bytes.extend_from_slice(b"\x1b[201~");
-        } else if command.contains('\n') {
-            // Without bracketed paste, each line would run at once.
-            return Err(anyhow!(
-                "This shell cannot take a multi-line command without running it; copy it instead"
-            ));
         } else {
             bytes.extend_from_slice(command.as_bytes());
         }
+        bytes.push(b'\r');
         self.process.write(&bytes)?;
         state.suggestion = Some(Suggestion {
             tool_id: tool_id.to_string(),
@@ -626,8 +622,8 @@ mod tests {
         assert!(limited.starts_with("xxxxx\n… (80 characters omitted)\n"));
     }
 
-    /// The whole path with a real shell: a suggestion is put into the
-    /// prompt, the user presses Enter, the result arrives.
+    /// The whole path with a real shell: a suggestion runs, the result
+    /// arrives.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_suggested_command_reports_its_result() {
@@ -653,10 +649,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no prompt");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        terminal
-            .insert_suggestion("tool-1", "echo suggested")
-            .unwrap();
-        connection.handle.write(b"\r");
+        terminal.run_suggestion("tool-1", "echo suggested").unwrap();
         let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
             .expect("no result")

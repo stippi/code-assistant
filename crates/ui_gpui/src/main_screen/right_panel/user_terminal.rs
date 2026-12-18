@@ -65,8 +65,8 @@ struct SessionTerminal {
     exited: Option<Option<i32>>,
     /// Commands the user runs on their own reach the agent.
     sharing: bool,
-    /// A suggested command to put into the prompt once connected.
-    pending_insert: Option<(String, String)>,
+    /// A suggested command to run once connected.
+    pending_run: Option<(String, String)>,
     /// Pixel scroll not yet worth a line.
     scroll_remainder: f32,
     /// Receives the shell's output; dropping it disconnects.
@@ -104,9 +104,9 @@ impl UserTerminalPanel {
         cx.notify();
     }
 
-    /// Put a command the agent suggested into the prompt of the current
-    /// session's terminal (starting it if needed), and focus it.
-    pub fn insert_suggestion(
+    /// Run a command the agent suggested in the current session's terminal
+    /// (starting it if needed), and focus it.
+    pub fn run_suggestion(
         &mut self,
         tool_id: String,
         command: String,
@@ -127,7 +127,7 @@ impl UserTerminalPanel {
             if entry.connected {
                 send_suggestion(session_id, tool_id, command, cx);
             } else {
-                entry.pending_insert = Some((tool_id, command));
+                entry.pending_run = Some((tool_id, command));
             }
         }
         self.focus_handle.focus(window, cx);
@@ -193,7 +193,7 @@ impl UserTerminalPanel {
                     cx.notify();
                     let entry = this.terminals.get_mut(&pump_session)?;
                     entry.connected = true;
-                    entry.pending_insert.take()
+                    entry.pending_run.take()
                 })
                 .ok()
                 .flatten();
@@ -241,7 +241,7 @@ impl UserTerminalPanel {
                 connected: false,
                 exited: None,
                 sharing: true,
-                pending_insert: None,
+                pending_run: None,
                 scroll_remainder: 0.0,
                 _pump: pump,
             },
@@ -691,7 +691,7 @@ fn send_suggestion(session_id: String, tool_id: String, command: String, cx: &mu
     let status = gpui.clone();
     gpui.dispatch(async move {
         if let Err(e) = service
-            .insert_suggested_command(session_id, tool_id, command)
+            .run_suggested_command(session_id, tool_id, command)
             .await
         {
             status.display_status(format!("{e:#}"));

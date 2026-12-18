@@ -205,10 +205,10 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   bash) report each command with output and exit code
 - Commands the user runs on their own reach the agent with the next message
   (injected `<user-terminal>` block); `suggest_command` (GPUI-only) shows a
-  card whose *Run in terminal* puts the command into the prompt, and its
+  card whose *Run in terminal* runs the command there, and its
   result arrives as a `[terminal]` notification that starts a turn
 - Service: `open_user_terminal` (replay + update channel + input handle),
-  `insert_suggested_command`; see `docs/user-terminal.md`
+  `run_suggested_command`; see `docs/user-terminal.md`
 
 ### Pull Requests
 - Layer-0 `github` crate: HTTP client for api.github.com (token from

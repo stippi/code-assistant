@@ -14,9 +14,9 @@ type there, but it sees what happens and can hand the user commands to run.
   The transcript does not show the block (`crate::injection`).
 - **Suggested commands**: the `suggest_command` tool shows a card with the
   command, why, and a *Run in terminal* button. The button opens the
-  terminal with the command in the prompt (bracketed paste, so it is
-  inserted, not run); the user presses Enter, or edits it first. When it
-  finishes, the agent gets a notification that starts a turn like a monitor
+  terminal and runs the command there (typed over whatever is at the
+  prompt; bracketed paste keeps a multi-line command one command line).
+  Nothing runs without the click. When it finishes, the agent gets a notification that starts a turn like a monitor
   event (queued while a turn runs):
 
   ```
@@ -75,7 +75,7 @@ finished commands (`CommandTracker`); the output is cleaned for the model
 - **Service**: `SessionService::open_user_terminal` (start or reconnect;
   returns a `UserTerminalConnection` with the replay, a channel of updates,
   and a handle for input and resizes that bypasses the command queue for
-  latency), `insert_suggested_command`, `set_user_terminal_sharing`,
+  latency), `run_suggested_command`, `set_user_terminal_sharing`,
   `close_user_terminal`. Finished suggestions are published as
   `UiEvent::SuggestedCommandFinished` and delivered with
   `inject_notification`.

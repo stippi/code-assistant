@@ -1108,10 +1108,10 @@ impl SessionService {
         .await
     }
 
-    /// Put a command the agent suggested (tool call `tool_id`) into the
-    /// prompt of the session's terminal, which must be open. The user runs
-    /// it; its result reaches the agent.
-    pub async fn insert_suggested_command(
+    /// Run a command the agent suggested (tool call `tool_id`) in the
+    /// session's terminal, which must be open, on the user's click; its
+    /// result reaches the agent.
+    pub async fn run_suggested_command(
         &self,
         session_id: String,
         tool_id: String,
@@ -1129,7 +1129,7 @@ impl SessionService {
             terminal
                 .wait_for_prompt(std::time::Duration::from_secs(5))
                 .await;
-            terminal.insert_suggestion(&tool_id, &command)
+            terminal.run_suggestion(&tool_id, &command)
         })
         .await
     }
@@ -4470,10 +4470,9 @@ mod tests {
         // A suggested command, run by the user: its result is a message.
         let mut subscription = service.subscribe();
         service
-            .insert_suggested_command(id.clone(), "tool-7".into(), "echo suggested".into())
+            .run_suggested_command(id.clone(), "tool-7".into(), "echo suggested".into())
             .await
             .unwrap();
-        connection.handle.write(b"\r");
         let finished = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let event = subscription.recv().await.unwrap();

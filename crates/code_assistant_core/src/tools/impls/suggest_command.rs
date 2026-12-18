@@ -1,6 +1,6 @@
 //! `suggest_command`: propose a command for the user to run in their own
-//! terminal. The frontend shows it with a button that puts it into the
-//! terminal's prompt; when the user has run it, the result reaches the
+//! terminal. The frontend shows it with a button that runs it there; when
+//! it has finished, the result reaches the
 //! agent as a `[terminal]` notification. See
 //! `crate::session::user_terminal` and `docs/user-terminal.md`.
 
@@ -59,8 +59,8 @@ impl Tool for SuggestCommandTool {
                 sandbox, or simply because they asked you for a command to run. Do not write \
                 such a command into your reply as a code block or inline code: call this tool \
                 instead, once per command (chain steps with `&&` when they belong together).\n\
-                The user sees the command with a button that puts it into the terminal's prompt; \
-                they press Enter, or edit it first. When it finishes, you receive a message \
+                The user sees the command with a button that runs it in that terminal, so it \
+                runs only if they click it. When it finishes, you receive a message \
                 starting with `[terminal]` with the command as run, its exit code and output: \
                 continue from there. Commands you can and should run yourself go through \
                 execute_command instead.\n\

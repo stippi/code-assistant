@@ -159,7 +159,7 @@ impl RightPanel {
 
     /// Show the terminal with `command` (suggested by tool call `tool_id`)
     /// in its prompt, for the user to run.
-    pub fn insert_suggested_command(
+    pub fn run_suggested_command(
         &mut self,
         tool_id: String,
         command: String,
@@ -168,7 +168,7 @@ impl RightPanel {
     ) {
         self.set_active_view(RightPanelView::Terminal, cx);
         self.terminal.update(cx, |terminal, cx| {
-            terminal.insert_suggestion(tool_id, command, window, cx)
+            terminal.run_suggestion(tool_id, command, window, cx)
         });
     }
 

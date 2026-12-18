@@ -1,4 +1,4 @@
-//! Requests to put a command the agent suggested into the user's terminal
+//! Requests to run a command the agent suggested in the user's terminal
 //! in the right panel, from a `suggest_command` card in the transcript.
 //!
 //! Like [`super::open_file`]: the card cannot reach the right panel, so it
@@ -7,8 +7,8 @@
 
 use gpui_kit::{App, Entity, EventEmitter, Global};
 
-/// Put `command`, suggested by tool call `tool_id`, into the prompt of the
-/// current session's terminal (opening it), for the user to run.
+/// Run `command`, suggested by tool call `tool_id`, in the current
+/// session's terminal (opening it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunInTerminalRequest {
     pub tool_id: String,
