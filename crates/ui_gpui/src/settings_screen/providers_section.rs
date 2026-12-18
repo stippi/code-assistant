@@ -10,6 +10,18 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use tracing::{debug, warn};
 
+fn provider_row<E: Styled>(row: E, expanded: bool, cx: &App) -> E {
+    let edge = if expanded {
+        cx.theme().primary
+    } else {
+        cx.theme().border
+    };
+    row.border_color(edge)
+        .rounded_lg()
+        .border_1()
+        .bg(cx.theme().background)
+}
+
 /// A single provider entry loaded from providers.json.
 #[derive(Clone, Debug)]
 pub struct ProviderEntry {
@@ -17,9 +29,20 @@ pub struct ProviderEntry {
     pub label: String,
     pub provider_type: String,
     pub base_url: Option<String>,
-    pub has_api_key: bool,
     /// The raw config object from providers.json (for populating provider-specific forms)
     pub raw_config: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl ProviderEntry {
+    fn credential_label(&self) -> Option<&'static str> {
+        let config = self.raw_config.as_ref()?;
+        [("api_key", "API key set"), ("client_id", "Client ID set")]
+            .into_iter()
+            .find_map(|(key, label)| {
+                let value = config.get(key)?.as_str()?;
+                (!value.trim().is_empty()).then_some(label)
+            })
+    }
 }
 
 /// State of the "Add Provider" form.
@@ -195,10 +218,6 @@ impl ProvidersSection {
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string())
                     });
-                let has_api_key = value
-                    .get("config")
-                    .and_then(|c| c.get("api_key").or_else(|| c.get("client_id")))
-                    .is_some();
                 let raw_config = value.get("config").and_then(|c| c.as_object()).cloned();
 
                 ProviderEntry {
@@ -206,7 +225,6 @@ impl ProvidersSection {
                     label,
                     provider_type,
                     base_url,
-                    has_api_key,
                     raw_config,
                 }
             })
@@ -282,14 +300,7 @@ impl ProvidersSection {
             .id(SharedString::from(format!("provider-{}", entry.key)))
             .flex()
             .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(if is_expanded {
-                cx.theme().primary
-            } else {
-                cx.theme().border
-            })
-            .bg(cx.theme().secondary)
+            .map(|el| provider_row(el, is_expanded, cx))
             .overflow_hidden()
             // Header row (always visible)
             .child(
@@ -299,9 +310,9 @@ impl ProvidersSection {
                     .items_center()
                     .gap_3()
                     .px_4()
-                    .py_3()
+                    .py(px(14.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().muted.opacity(0.5)))
+                    .hover(|s| s.bg(cx.theme().primary.opacity(0.06)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.form_mode == FormMode::Editing(key_for_click.clone()) {
                             this.form_mode = FormMode::Hidden;
@@ -350,18 +361,18 @@ impl ProvidersSection {
                                     .child(SharedString::from(subtitle)),
                             ),
                     )
-                    // Status dot + chevron
+                    // A configured field does not imply a verified connection.
                     .child(
                         div()
                             .flex_none()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().size(px(8.)).rounded_full().bg(if entry.has_api_key {
-                                gpui_kit::hsla(142.0 / 360.0, 0.7, 0.45, 1.0)
-                            } else {
-                                gpui_kit::hsla(0.0, 0.0, 0.6, 1.0)
-                            }))
+                            .when_some(entry.credential_label(), |row, label| {
+                                row.child(
+                                    div().text_xs().text_color(cx.theme().success).child(label),
+                                )
+                            })
                             .child(
                                 Icon::default()
                                     .path(SharedString::from(if is_expanded {
@@ -820,6 +831,7 @@ impl ProvidersSection {
             .flex()
             .flex_col()
             .gap_3()
+            .pt_4()
             // Header
             .child(
                 div()
@@ -832,25 +844,20 @@ impl ProvidersSection {
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(cx.theme().foreground)
-                            .child("Quick Setup"),
+                            .child("Quick setup"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Choose a provider to get started quickly, or use \"+ Add\" above for manual configuration."),
+                            .child("Choose a preset below or use Add for a custom configuration."),
                     ),
             )
             // Suggestion cards
-            .children(
-                self.suggestions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, suggestion)| {
-                        self.render_suggestion_card(i, suggestion, cx)
-                            .into_any_element()
-                    }),
-            )
+            .children(self.suggestions.iter().enumerate().map(|(i, suggestion)| {
+                self.render_suggestion_card(i, suggestion, cx)
+                    .into_any_element()
+            }))
     }
 
     /// Render a single suggestion card.
@@ -866,14 +873,7 @@ impl ProvidersSection {
             .id(SharedString::from(suggestion.id.to_string()))
             .flex()
             .flex_col()
-            .rounded_lg()
-            .border_1()
-            .border_color(if is_expanded {
-                cx.theme().primary
-            } else {
-                cx.theme().border
-            })
-            .bg(cx.theme().secondary)
+            .map(|el| provider_row(el, is_expanded, cx))
             .overflow_hidden()
             // Header (clickable to expand)
             .child(
@@ -883,9 +883,9 @@ impl ProvidersSection {
                     .items_center()
                     .gap_3()
                     .px_4()
-                    .py_3()
+                    .py(px(14.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().muted.opacity(0.5)))
+                    .hover(|s| s.bg(cx.theme().primary.opacity(0.06)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.active_suggestion == Some(index) {
                             this.active_suggestion = None;
@@ -1072,7 +1072,7 @@ impl Render for ProvidersSection {
                     .flex_col()
                     .gap_3()
                     .w_full()
-                    .max_w(px(700.))
+                    .max_w(super::CONTENT_WIDTH)
                     .mx_auto()
                     // Header
                     .child(
@@ -1080,13 +1080,7 @@ impl Render for ProvidersSection {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("PROVIDERS"),
-                            )
+                            .child(super::heading("Providers", cx))
                             .child(self.render_add_button(cx)),
                     )
                     // Provider cards (form is inline inside the expanded card)

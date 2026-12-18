@@ -1,3 +1,4 @@
+pub(crate) mod appearance;
 pub mod assets;
 pub mod collapse_animation;
 pub mod context_breakdown;

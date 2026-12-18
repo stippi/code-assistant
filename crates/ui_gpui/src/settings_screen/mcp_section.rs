@@ -1022,7 +1022,7 @@ impl Render for McpSection {
             .flex_col()
             .gap_4()
             .w_full()
-            .max_w(px(700.))
+            .max_w(super::CONTENT_WIDTH)
             .mx_auto()
             // Header row with Add button
             .child(
@@ -1030,13 +1030,7 @@ impl Render for McpSection {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().muted_foreground)
-                            .child("MCP SERVERS"),
-                    )
+                    .child(super::heading("MCP servers", cx))
                     .child(
                         div()
                             .id("mcp-add-btn")

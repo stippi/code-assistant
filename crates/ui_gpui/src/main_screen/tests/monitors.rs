@@ -8,7 +8,7 @@ use code_assistant_core::session::monitor::{
     ActiveMonitorInfo, job_exited_message, monitor_event_message,
 };
 use code_assistant_core::ui::UiEvent;
-use gpui_kit::TestAppContext;
+use gpui_kit::{TestAppContext, px, size};
 use llm::Message;
 
 fn metadata(session_id: &str) -> code_assistant_core::persistence::ChatMetadata {
@@ -120,7 +120,7 @@ fn notifications_show_as_notifications(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_long_notification_stays_within_the_window(cx: &mut TestAppContext) {
+fn a_long_notification_stays_aligned_with_the_composer_as_panels_close(cx: &mut TestAppContext) {
     let core = TestCore::new(MockLLMProvider::new(Vec::new()).into_factory());
     let session_id = core.create_session();
     let job = job_exited_message(12345, &"docker pull postgres ".repeat(40), Some(0));
@@ -137,9 +137,28 @@ fn a_long_notification_stays_within_the_window(cx: &mut TestAppContext) {
         test.shows("notification-label")
     });
 
-    let label = test.cx.debug_bounds("notification-label").unwrap();
-    // The widest a message gets.
-    assert!(label.size.width <= gpui_kit::px(720.), "{label:?}");
-    // One line, not wrapped.
-    assert!(label.size.height < gpui_kit::px(30.), "{label:?}");
+    for (width, left_open, right_open, expected) in [
+        (1400., true, true, 668.),
+        (1400., true, false, 942.),
+        (1400., false, false, 1190.),
+        (1800., false, false, 1200.),
+        (700., false, false, 700.),
+    ] {
+        test.cx.simulate_resize(size(px(width), px(900.)));
+        test.main_screen.update(&mut test.cx, |screen, cx| {
+            screen.sidebar_collapsed = !left_open;
+            screen.right_sidebar_collapsed = !right_open;
+            cx.notify();
+        });
+        test.settle();
+        let row = test.cx.debug_bounds("transcript-column").unwrap();
+        let composer = test.cx.debug_bounds("composer-column").unwrap();
+        assert_eq!(row.size.width, px(expected), "window width {width}");
+        assert_eq!(row.left(), composer.left());
+        assert_eq!(row.right(), composer.right());
+
+        let label = test.cx.debug_bounds("notification-label").unwrap();
+        assert!(label.left() >= row.left() && label.right() <= row.right());
+        assert!(label.size.height < px(30.));
+    }
 }

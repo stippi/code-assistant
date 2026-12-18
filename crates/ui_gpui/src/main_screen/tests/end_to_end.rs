@@ -101,11 +101,18 @@ fn a_message_sent_while_the_agent_works_waits_for_it(cx: &mut TestAppContext) {
 fn escape_stops_the_working_agent(cx: &mut TestAppContext) {
     let mut test = MainScreenTest::with_core(cx, waiting_for_the_model());
     test.open_new_session();
+    assert!(test.shows("send-btn"));
+    assert!(!test.shows("cancel-btn"));
     test.send("work on this");
-    test.wait_until("the agent works", |test| test.agent_is_running());
+    test.wait_until("the agent works", |test| {
+        test.agent_is_running() && test.shows("cancel-btn")
+    });
+    assert!(test.shows("send-btn"));
 
     test.cx.simulate_keystrokes("escape");
-    test.wait_until("the agent stopped", |test| !test.agent_is_running());
+    test.wait_until("the agent stopped", |test| {
+        !test.agent_is_running() && !test.shows("cancel-btn")
+    });
 }
 
 #[gpui_kit::test]

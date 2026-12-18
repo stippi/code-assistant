@@ -10,10 +10,12 @@ mod skills_section;
 mod tools_section;
 mod voice_section;
 
+use crate::shared::appearance;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, Size};
 use gpui_kit::{
-    App, ClickEvent, Context, Entity, FocusHandle, Focusable, SharedString, div, prelude::*, px,
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, SharedString, div,
+    prelude::*, px, rems,
 };
 use tracing::debug;
 
@@ -27,6 +29,37 @@ pub enum SettingsSection {
     Tools,
     McpServers,
     Voice,
+}
+
+impl SettingsSection {
+    const GROUPS: &[(&str, &[Self])] = &[
+        ("Application", &[Self::General, Self::Voice]),
+        ("AI services", &[Self::Providers, Self::Models]),
+        ("Agent", &[Self::Skills, Self::Tools, Self::McpServers]),
+    ];
+
+    fn nav(self) -> (&'static str, &'static str) {
+        match self {
+            Self::General => ("General", "icons/settings_alt.svg"),
+            Self::Voice => ("Voice", "icons/mic.svg"),
+            Self::Providers => ("Providers", "icons/layers.svg"),
+            Self::Models => ("Models", "icons/brain.svg"),
+            Self::Skills => ("Skills", "icons/library.svg"),
+            Self::Tools => ("Tools", "icons/code.svg"),
+            Self::McpServers => ("MCP Servers", "icons/braces.svg"),
+        }
+    }
+}
+
+const CONTENT_WIDTH: gpui_kit::Rems = rems(47.);
+
+fn heading(label: &'static str, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .text_color(cx.theme().foreground)
+        .text_2xl()
+        .font_weight(FontWeight::SEMIBOLD)
+        .pb_1()
+        .child(label)
 }
 
 /// Events emitted by the settings screen.
@@ -125,45 +158,76 @@ impl SettingsScreen {
     fn render_nav_item(
         &self,
         section: SettingsSection,
-        label: &str,
-        icon_path: &str,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let is_active = self.active_section == section;
+    ) -> gpui_kit::AnyElement {
+        let active = self.active_section == section;
+        let (label, icon) = section.nav();
+        let color = if active {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        };
         div()
-            .id(SharedString::from(format!("nav-{:?}", section)))
+            .id(SharedString::from(format!("nav-{section:?}")))
+            .flex_none()
             .flex()
             .items_center()
             .gap_2()
             .px_3()
             .py_2()
-            .rounded_md()
             .cursor_pointer()
-            .when(is_active, |s| s.bg(cx.theme().muted))
-            .hover(|s| s.bg(cx.theme().muted))
+            .text_sm()
+            .text_color(color)
+            .rounded_lg()
+            .when(active, |row| {
+                row.font_weight(FontWeight::SEMIBOLD)
+                    .bg(color.opacity(0.13))
+            })
+            .hover(|row| row.bg(cx.theme().primary.opacity(0.08)))
             .child(
                 Icon::default()
-                    .path(SharedString::from(icon_path.to_string()))
+                    .path(icon)
                     .with_size(Size::Small)
-                    .text_color(if is_active {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().muted_foreground
-                    }),
+                    .text_color(color),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(if is_active {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .child(SharedString::from(label.to_string())),
-            )
+            .child(label)
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.on_section_clicked(section, window, cx);
             }))
+            .into_any_element()
+    }
+
+    fn navigation(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut nav = div()
+            .id("settings-navigation")
+            .flex_none()
+            .flex()
+            .gap_1()
+            .h_full()
+            .w(rems(14.))
+            .flex_col()
+            .p_3()
+            .overflow_y_scroll()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border);
+        for &(label, sections) in SettingsSection::GROUPS {
+            nav = nav.child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .pt_4()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            );
+            for &section in sections {
+                nav = nav.child(self.render_nav_item(section, cx));
+            }
+        }
+        nav
     }
 }
 
@@ -204,13 +268,18 @@ impl Render for SettingsScreen {
                     .pr(px(16.))
                     // Left side - title
                     .child(
-                        div().flex().items_center().gap_2().child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(cx.theme().foreground)
-                                .child("Settings"),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(appearance::menu())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Settings"),
+                            ),
                     )
                     // Right side - Done button
                     .child(
@@ -240,83 +309,22 @@ impl Render for SettingsScreen {
                             .on_click(cx.listener(Self::on_back_clicked)),
                     ),
             )
-            // Main content: sidebar + content area
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
-                    .flex_row()
                     .overflow_hidden()
-                    // Left navigation sidebar
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(220.))
-                            .h_full()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().background)
-                            .flex()
-                            .flex_col()
-                            .child(
-                                // Nav items
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .p_3()
-                                    .child(self.render_nav_item(
-                                        SettingsSection::General,
-                                        "General",
-                                        "icons/settings_alt.svg",
-                                        cx,
-                                    ))
-                                    .child(self.render_nav_item(
-                                        SettingsSection::Providers,
-                                        "Providers",
-                                        "icons/ai_anthropic.svg",
-                                        cx,
-                                    ))
-                                    .child(self.render_nav_item(
-                                        SettingsSection::Models,
-                                        "Models",
-                                        "icons/brain.svg",
-                                        cx,
-                                    ))
-                                    .child(self.render_nav_item(
-                                        SettingsSection::Skills,
-                                        "Skills",
-                                        "icons/library.svg",
-                                        cx,
-                                    ))
-                                    .child(self.render_nav_item(
-                                        SettingsSection::Tools,
-                                        "Tools",
-                                        "icons/code.svg",
-                                        cx,
-                                    ))
-                                    .child(self.render_nav_item(
-                                        SettingsSection::McpServers,
-                                        "MCP Servers",
-                                        "icons/braces.svg",
-                                        cx,
-                                    ))
-                                    .child(self.render_nav_item(
-                                        SettingsSection::Voice,
-                                        "Voice",
-                                        "icons/mic.svg",
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    // Right content area (scrollable)
+                    .bg(cx.theme().popover)
+                    .child(self.navigation(cx))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h_full()
+                            .min_h_0()
                             .overflow_y_scrollbar()
                             .p_6()
+                            .pt_8()
                             .child(match self.active_section {
                                 SettingsSection::General => {
                                     self.general_section.clone().into_any_element()
