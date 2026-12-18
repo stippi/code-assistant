@@ -24,6 +24,7 @@
 
 use crate::session::SessionService;
 use crate::session::sleep_inhibitor::SleepInhibitor;
+use crate::session::user_terminal::TERMINAL_FRAME;
 use agent_core::SerializedToolExecution;
 use pty_session::{PtySession, PtySessionManager, TerminalOutputSink};
 use std::collections::{HashMap, VecDeque};
@@ -133,6 +134,9 @@ pub enum NotificationKind {
     MonitorEnded { id: u64 },
     /// Background job `id` (its `write_stdin` session id) exited.
     JobExited { id: u32 },
+    /// A command the agent suggested ran in the user's terminal
+    /// (`crate::session::user_terminal`).
+    TerminalCommand,
 }
 
 /// An injected notification message, parsed.
@@ -145,8 +149,8 @@ pub struct ParsedNotification<'a> {
     pub body: &'a str,
 }
 
-/// Parse an injected monitor or background-job message; `None` for any
-/// other message.
+/// Parse an injected monitor, background-job or terminal message; `None`
+/// for any other message.
 pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_>> {
     let (header, body) = message.split_once('\n').unwrap_or((message, ""));
     let (kind, title) = if let Some(rest) = header.strip_prefix(MONITOR_FRAME) {
@@ -160,6 +164,8 @@ pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_
             },
         };
         (kind, title)
+    } else if let Some(title) = header.strip_prefix(TERMINAL_FRAME) {
+        (NotificationKind::TerminalCommand, title)
     } else {
         let (tag, title) = header.strip_prefix(JOB_FRAME)?.split_once("] ")?;
         let id = tag.strip_suffix(" exited")?.parse().ok()?;
@@ -176,7 +182,11 @@ pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_
 /// arrive in one message when they were queued while a turn ran. `None` when
 /// any of it is something else.
 pub fn parse_notification_messages(message: &str) -> Option<Vec<ParsedNotification<'_>>> {
-    let is_header = |line: &str| line.starts_with(MONITOR_FRAME) || line.starts_with(JOB_FRAME);
+    let is_header = |line: &str| {
+        line.starts_with(MONITOR_FRAME)
+            || line.starts_with(JOB_FRAME)
+            || line.starts_with(TERMINAL_FRAME)
+    };
     let mut starts = Vec::new();
     let mut offset = 0;
     for line in message.split_inclusive('\n') {

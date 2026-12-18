@@ -1027,6 +1027,134 @@ impl SessionService {
         .await
     }
 
+    // ========================================================================
+    // The user's terminal
+    // ========================================================================
+
+    /// Connect to the user's terminal of `session_id`, starting the shell in
+    /// the session's project directory when none runs (or the last one
+    /// exited). `size` is the grid's (`cols`, `rows`). Finished commands the
+    /// agent suggested are delivered to the session as notifications. See
+    /// [`crate::session::user_terminal`].
+    pub async fn open_user_terminal(
+        &self,
+        session_id: String,
+        size: Option<(u16, u16)>,
+    ) -> Result<crate::session::user_terminal::UserTerminalConnection> {
+        self.open_user_terminal_with(session_id, size, None, Vec::new())
+            .await
+    }
+
+    /// [`Self::open_user_terminal`] with a given shell and extra environment
+    /// (tests run a shell without the user's configuration).
+    async fn open_user_terminal_with(
+        &self,
+        session_id: String,
+        size: Option<(u16, u16)>,
+        shell: Option<String>,
+        env: Vec<(String, String)>,
+    ) -> Result<crate::session::user_terminal::UserTerminalConnection> {
+        use crate::session::user_terminal::{
+            UserTerminal, UserTerminalOptions, suggestion_result_message,
+        };
+        let service = self.clone();
+        self.call_session(session_id.clone(), move |ctx| async move {
+            let mut manager = ctx.manager.lock().await;
+            manager.ensure_session_loaded(&session_id)?;
+            if let Some(terminal) = manager.user_terminal(&session_id) {
+                return Ok(terminal.connect());
+            }
+            let working_dir = manager
+                .get_session(&session_id)
+                .and_then(|instance| instance.session.config.effective_project_path().cloned());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let terminal = UserTerminal::spawn(
+                UserTerminalOptions {
+                    working_dir,
+                    shell,
+                    size,
+                    env,
+                },
+                tx,
+            )?;
+            let connection = terminal.connect();
+            manager.set_user_terminal(&session_id, terminal);
+            drop(manager);
+            // Ends with the terminal (its output sink holds the sender).
+            let target = session_id.clone();
+            tokio::spawn(async move {
+                while let Some(result) = rx.recv().await {
+                    debug!(
+                        "Suggested command {} finished in session {target}",
+                        result.tool_id
+                    );
+                    service.events.publish_ui(
+                        &target,
+                        UiEvent::SuggestedCommandFinished {
+                            tool_id: result.tool_id.clone(),
+                            exit_code: result.finished.exit_code,
+                        },
+                    );
+                    crate::session::monitor::MonitorSink::deliver(
+                        &service,
+                        &target,
+                        &suggestion_result_message(&result),
+                    )
+                    .await;
+                }
+            });
+            Ok(connection)
+        })
+        .await
+    }
+
+    /// Put a command the agent suggested (tool call `tool_id`) into the
+    /// prompt of the session's terminal, which must be open. The user runs
+    /// it; its result reaches the agent.
+    pub async fn insert_suggested_command(
+        &self,
+        session_id: String,
+        tool_id: String,
+        command: String,
+    ) -> Result<()> {
+        // On its own: it may wait for a starting shell's prompt.
+        self.call_io(move |ctx| async move {
+            let terminal = ctx
+                .manager
+                .lock()
+                .await
+                .user_terminal(&session_id)
+                .ok_or_else(|| anyhow!("The terminal is not open"))?;
+            // A shell that was just started may not show its prompt yet.
+            terminal
+                .wait_for_prompt(std::time::Duration::from_secs(5))
+                .await;
+            terminal.insert_suggestion(&tool_id, &command)
+        })
+        .await
+    }
+
+    /// Whether commands the user runs on their own in the session's terminal
+    /// reach the agent (with their next message).
+    pub async fn set_user_terminal_sharing(&self, session_id: String, sharing: bool) -> Result<()> {
+        self.call_control(move |ctx| async move {
+            if let Some(terminal) = ctx.manager.lock().await.user_terminal(&session_id) {
+                terminal.set_sharing(sharing);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Stop the shell of the session's terminal.
+    pub async fn close_user_terminal(&self, session_id: String) -> Result<()> {
+        self.call_control(move |ctx| async move {
+            ctx.manager.lock().await.close_user_terminal(&session_id);
+            Ok(())
+        })
+        .await
+    }
+
     /// Stop a monitor of `session_id` without a notification (the user's
     /// stop button). Returns whether it was still running.
     pub async fn stop_monitor(&self, session_id: String, monitor_id: u64) -> Result<bool> {
@@ -2101,6 +2229,15 @@ async fn user_message_blocks(
         )
     };
     let mut blocks = content_blocks_from(message, attachments, project_root.as_deref());
+    // What the user ran in their own terminal meanwhile comes along.
+    if let Some(activity) = ctx
+        .manager
+        .lock()
+        .await
+        .take_user_terminal_activity(session_id)
+    {
+        blocks.push(llm::ContentBlock::new_text(activity));
+    }
     let pm = (ctx.runtime.project_manager_factory)();
     let Some(payload) =
         resolve_skill_trigger(pm.as_ref(), &project_name, &SkillsConfig::load(), message)
@@ -4269,6 +4406,113 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// The user's terminal end to end, with a bash that reads no user
+    /// configuration: what the user runs on their own comes along with the
+    /// next message; a suggested command's result starts a turn.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn user_terminal_reports_commands_to_the_agent() {
+        use std::time::Duration;
+        if !std::path::Path::new("/bin/bash").exists() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (service, manager) = test_service_with_llm(tmp.path(), scripted_turn("done"));
+        let id = service.create_session(None, None).await.unwrap();
+        let connection = service
+            .open_user_terminal_with(
+                id.clone(),
+                Some((80, 24)),
+                Some("/bin/bash".into()),
+                vec![("HOME".into(), home.path().to_string_lossy().into_owned())],
+            )
+            .await
+            .unwrap();
+        let terminal = manager.lock().await.user_terminal(&id).unwrap();
+        terminal.wait_for_prompt(Duration::from_secs(10)).await;
+
+        // A command of the user's own: nothing starts, it waits for the next
+        // message.
+        connection.handle.write(b"echo on-my-own\r");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !terminal.has_unseen_commands() {
+            assert!(std::time::Instant::now() < deadline, "command not seen");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        service
+            .send_user_message(id.clone(), "what did I do?".into(), vec![], None)
+            .await
+            .unwrap();
+        let texts = first_user_texts(&manager, &id).await;
+        assert_eq!(texts[0], "what did I do?");
+        assert!(crate::injection::is_injection(&texts[1]), "{texts:?}");
+        assert!(
+            texts[1].contains("$ echo on-my-own\n(exit code 0"),
+            "{texts:?}"
+        );
+        // The turn the message started ends.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !manager
+            .lock()
+            .await
+            .get_session(&id)
+            .unwrap()
+            .get_activity_state()
+            .is_terminal()
+        {
+            assert!(std::time::Instant::now() < deadline, "the turn did not end");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // A suggested command, run by the user: its result is a message.
+        let mut subscription = service.subscribe();
+        service
+            .insert_suggested_command(id.clone(), "tool-7".into(), "echo suggested".into())
+            .await
+            .unwrap();
+        connection.handle.write(b"\r");
+        let finished = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = subscription.recv().await.unwrap();
+                if let crate::session::event_stream::EventPayload::Ui(
+                    UiEvent::SuggestedCommandFinished { tool_id, exit_code },
+                ) = event.payload
+                {
+                    break (tool_id, exit_code);
+                }
+            }
+        })
+        .await
+        .expect("no SuggestedCommandFinished");
+        assert_eq!(finished, ("tool-7".to_string(), Some(0)));
+        let message = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = subscription.recv().await.unwrap();
+                if let crate::session::event_stream::EventPayload::Ui(UiEvent::DisplayUserInput {
+                    content,
+                    ..
+                }) = event.payload
+                {
+                    break content;
+                }
+            }
+        })
+        .await
+        .expect("no notification message");
+        assert!(
+            message
+                .starts_with("[terminal] echo suggested\nThe user ran the command you suggested"),
+            "{message}"
+        );
+        assert!(message.ends_with("\nsuggested"), "{message}");
+
+        drop(terminal);
+        service.close_user_terminal(id.clone()).await.unwrap();
+        assert!(manager.lock().await.user_terminal(&id).is_none());
+        assert!(!connection.handle.is_open());
     }
 
     #[tokio::test(flavor = "multi_thread")]

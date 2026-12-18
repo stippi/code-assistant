@@ -118,7 +118,7 @@ fn with_dim(color: Hsla) -> Hsla {
 
 /// Theme colors used for terminal ANSI color mapping.
 /// The consumer is responsible for populating these from their theme system.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerminalThemeColors {
     pub foreground: Hsla,
     pub background: Hsla,

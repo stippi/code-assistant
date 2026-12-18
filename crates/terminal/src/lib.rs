@@ -22,6 +22,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub mod keys;
+
 use alacritty_terminal::event::{Event as AlacTermEvent, EventListener, Notify, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::grid::Dimensions;
@@ -247,8 +249,23 @@ enum InternalEvent {
 // ---------------------------------------------------------------------------
 
 enum TerminalType {
-    Pty { pty_tx: Notifier },
+    Pty {
+        pty_tx: Notifier,
+    },
     DisplayOnly,
+    /// The PTY lives elsewhere (e.g. in another process or layer): output is
+    /// injected with [`Terminal::write_raw_output`], input and size changes
+    /// go to the [`RemotePty`].
+    Remote(Arc<dyn RemotePty>),
+}
+
+/// The far end of a terminal whose PTY is owned by someone else.
+pub trait RemotePty: Send + Sync + 'static {
+    /// Bytes for the PTY: typed keys, pasted text, the emulator's replies
+    /// to queries (cursor position, colors).
+    fn write(&self, bytes: &[u8]);
+    /// The grid changed size.
+    fn resize(&self, cols: u16, rows: u16);
 }
 
 /// A terminal backed by the Alacritty terminal emulator.
@@ -509,9 +526,50 @@ impl Terminal {
 
     /// Write bytes to the PTY (no-op in display-only mode).
     pub fn write_to_pty(&self, input: impl Into<std::borrow::Cow<'static, [u8]>>) {
-        if let TerminalType::Pty { pty_tx, .. } = &self.terminal_type {
-            pty_tx.notify(input.into());
+        match &self.terminal_type {
+            TerminalType::Pty { pty_tx, .. } => pty_tx.notify(input.into()),
+            TerminalType::Remote(remote) => remote.write(&input.into()),
+            TerminalType::DisplayOnly => {}
         }
+    }
+
+    /// Feed output from a PTY owned elsewhere, exactly as it came (no
+    /// line-ending conversion: the PTY already did it, and a program in raw
+    /// mode means a bare LF).
+    pub fn write_raw_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        {
+            let mut term = self.term.lock();
+            self.display_processor.advance(&mut *term, bytes);
+        }
+        cx.emit(Event::Wakeup);
+        cx.notify();
+    }
+
+    /// The terminal's modes (application cursor keys, bracketed paste,
+    /// alternate screen, ...), as the program set them.
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock_unfair().mode()
+    }
+
+    /// Scroll the view by `lines` (positive: up, into the history).
+    pub fn scroll_lines(&mut self, lines: i32) {
+        if lines != 0 {
+            self.events.push_back(InternalEvent::Scroll(
+                alacritty_terminal::grid::Scroll::Delta(lines),
+            ));
+        }
+    }
+
+    /// Scroll back to the bottom, where the cursor is.
+    pub fn scroll_to_bottom(&mut self) {
+        self.events.push_back(InternalEvent::Scroll(
+            alacritty_terminal::grid::Scroll::Bottom,
+        ));
+    }
+
+    /// How far the view is scrolled up into the history, in lines.
+    pub fn display_offset(&self) -> usize {
+        self.last_content.display_offset
     }
 
     /// Inject output directly into the terminal emulator (display-only mode).
@@ -622,8 +680,19 @@ impl Terminal {
 
                 self.last_content.terminal_bounds = bounds;
 
-                if let TerminalType::Pty { pty_tx, .. } = &self.terminal_type {
-                    pty_tx.0.send(Msg::Resize(bounds.into())).ok();
+                match &self.terminal_type {
+                    TerminalType::Pty { pty_tx, .. } => {
+                        pty_tx.0.send(Msg::Resize(bounds.into())).ok();
+                    }
+                    TerminalType::Remote(remote) => {
+                        let size: WindowSize = bounds.into();
+                        if (size.num_cols as usize, size.num_lines as usize)
+                            != (term.columns(), term.screen_lines())
+                        {
+                            remote.resize(size.num_cols, size.num_lines);
+                        }
+                    }
+                    TerminalType::DisplayOnly => {}
                 }
 
                 term.resize(bounds);
@@ -768,6 +837,15 @@ impl TerminalBuilder {
             terminal,
             events_rx,
         })
+    }
+
+    /// Create a terminal for a PTY owned elsewhere: output is injected via
+    /// [`Terminal::write_raw_output`]; typed input, the emulator's replies
+    /// and size changes go to `remote`.
+    pub fn new_remote(scroll_history: Option<usize>, remote: Arc<dyn RemotePty>) -> Self {
+        let mut builder = Self::new_display_only(scroll_history);
+        builder.terminal.terminal_type = TerminalType::Remote(remote);
+        builder
     }
 
     /// Create a display-only terminal (no PTY). Output is injected via

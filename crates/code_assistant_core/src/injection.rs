@@ -1,6 +1,7 @@
 //! Instructions the core appends to a user message as extra text blocks: the
 //! body of an invoked skill (`<skill>`), the request to write a handoff
-//! (`<handoff-request>`). The model reads them together with what the user
+//! (`<handoff-request>`), what the user ran in their own terminal
+//! (`<user-terminal>`). The model reads them together with what the user
 //! typed; transcripts, the edit context and pending-message summaries show
 //! only the typed text.
 
@@ -8,7 +9,7 @@ use llm::{ContentBlock, Message, MessageContent, MessageRole};
 use std::borrow::Cow;
 
 /// The tags an injected block is wrapped in.
-const TAGS: &[&str] = &["skill", "handoff-request"];
+const TAGS: &[&str] = &["skill", "handoff-request", "user-terminal"];
 
 /// Wrap `body` as an injected block tagged `tag` (one of [`TAGS`]).
 pub(crate) fn wrap(tag: &str, body: &str) -> String {

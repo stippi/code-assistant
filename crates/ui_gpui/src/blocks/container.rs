@@ -295,6 +295,7 @@ impl MessageContainer {
                         NotificationKind::MonitorEvent { id } => format!("Monitor #{id}"),
                         NotificationKind::MonitorEnded { id } => format!("Monitor #{id} ended"),
                         NotificationKind::JobExited { .. } => "Background job finished".into(),
+                        NotificationKind::TerminalCommand => "Your terminal".into(),
                     };
                     NotificationMessage {
                         label: format!("{label} · {}", notification.title),
@@ -429,6 +430,22 @@ impl MessageContainer {
             }
         }
         WakeupLink::NotHere
+    }
+
+    /// Draw the block of tool call `tool_id` again, if this message has it
+    /// (its state lives outside the block, e.g. a suggested command's
+    /// result).
+    pub fn refresh_tool_block(&self, tool_id: &str, cx: &mut Context<Self>) {
+        for element in self.elements() {
+            if element
+                .read(cx)
+                .block
+                .as_tool()
+                .is_some_and(|tool| tool.id == tool_id)
+            {
+                element.update(cx, |_, cx| cx.notify());
+            }
+        }
     }
 
     pub fn is_user_message(&self) -> bool {

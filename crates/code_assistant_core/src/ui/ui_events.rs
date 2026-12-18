@@ -302,6 +302,12 @@ pub enum UiEvent {
         session_id: String,
         monitors: Vec<crate::session::monitor::ActiveMonitorInfo>,
     },
+    /// A command the agent suggested (`suggest_command`, tool call `tool_id`)
+    /// ran in the user's terminal and finished. Session-scoped.
+    SuggestedCommandFinished {
+        tool_id: String,
+        exit_code: Option<i32>,
+    },
     /// The sub-agents running in a session changed (oldest first),
     /// foreground and background ones.
     UpdateRunningSubAgents {

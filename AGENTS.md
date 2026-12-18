@@ -198,6 +198,18 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
 - Continuation lives only while the app is open: no crash recovery or
   adoption of in-flight claims; see ROADMAP.md
 
+### User Terminal
+- A Terminal view in the right panel runs a shell per session that the user
+  types into (`code_assistant_core::session::user_terminal`, GPUI
+  `right_panel/user_terminal.rs`); shell hooks (OSC 133/633 markers, zsh and
+  bash) report each command with output and exit code
+- Commands the user runs on their own reach the agent with the next message
+  (injected `<user-terminal>` block); `suggest_command` (GPUI-only) shows a
+  card whose *Run in terminal* puts the command into the prompt, and its
+  result arrives as a `[terminal]` notification that starts a turn
+- Service: `open_user_terminal` (replay + update channel + input handle),
+  `insert_suggested_command`; see `docs/user-terminal.md`
+
 ### Pull Requests
 - Layer-0 `github` crate: HTTP client for api.github.com (token from
   `GH_TOKEN` / `gh auth token`), typed model, every PR read and write;
