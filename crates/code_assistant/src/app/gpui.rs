@@ -38,6 +38,10 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
     // Clone persistence before it is moved into SessionManager so the
     // filesystem watcher can use it to resolve the sessions directory.
     let persistence_for_watcher = persistence.clone();
+    // What runs in the background of the sessions is recorded, so the next
+    // start of the app can continue it (docs/session-restore.md).
+    let session_restore =
+        code_assistant_core::session::SessionRestore::open(persistence.restore_dir());
 
     let events = EventStream::new();
     // Rebuilds the tool registry from the current configuration at the start
@@ -53,6 +57,7 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
         events.clone(),
     );
     session_manager.set_tool_registry_provider(registry_provider.as_provider());
+    session_manager.set_session_restore(session_restore.clone());
     registry_provider.set_event_stream(events.clone());
     session_manager.set_mcp_server_control(registry_provider.as_mcp_server_control());
     if !config.model_pinned {
@@ -134,9 +139,10 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
         runtime.block_on(async {
             // Wakeup scheduler: lets agents arm timed continuations of their
             // session (schedule_wakeup tool).
-            let wakeup_handle = code_assistant_core::session::spawn_wakeup_scheduler(
+            let wakeup_handle = code_assistant_core::session::spawn_restoring_wakeup_scheduler(
                 service.clone(),
                 Some(manager_for_mcp.lock().await.sleep_inhibitor()),
+                Some(session_restore.clone()),
             );
             manager_for_mcp
                 .lock()
@@ -153,7 +159,8 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
             let monitor_handle = code_assistant_core::session::MonitorHandle::new(
                 service.clone(),
                 Some(manager_for_mcp.lock().await.sleep_inhibitor()),
-            );
+            )
+            .with_restore(Some(session_restore.clone()));
             manager_for_mcp
                 .lock()
                 .await
@@ -238,6 +245,11 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
             });
 
             startup(&service, &gui_for_thread, task).await;
+
+            // Continue what the previous run of the app left in the
+            // background of its sessions: wakeups, monitors, interrupted
+            // turns, and tell the agents what the restart stopped.
+            code_assistant_core::session::restore::spawn_restore(service.clone(), &session_restore);
 
             // Start the filesystem watcher for cross-instance awareness.
             // The watcher runs in the background and emits UI events when
