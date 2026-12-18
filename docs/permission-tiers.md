@@ -1,15 +1,18 @@
 # Permission Tiers
 
 Permission tiers decide **when the agent asks the user before running a
-tool**. They are orthogonal to the sandbox: the sandbox constrains what a
-command can touch once it runs, the tier decides whether a tool call runs at
-all without confirmation.
+tool**, and whether a tool may reach files outside the project without
+asking. They are the only control in the frontends: shell commands run
+without a sandbox. A sandbox for commands (macOS seatbelt) is available
+only through the command line (`--sandbox-mode`, see
+[configuration](configuration.md)); it applies to every session of that
+app instance, whatever the tier.
 
 ## Tiers
 
 | Tier (serde id) | Behavior |
 |---|---|
-| `bypass-all` (default) | Never ask; every tool call runs without prompting. |
+| `bypass-all` (default) | Never ask; every tool call runs without prompting, also when it reaches outside the project. |
 | `outward-tools` | Ask before any tool tagged `outward` — tools whose effects leave the machine and are visible to third parties (sending a message, calling a remote service). The tag wins over `read_only`: reading via an outward service still leaks the request. Local writes run without prompting. Embedders tag their outward tools (e.g. per MCP server via the extra-capabilities hook). |
 | `write-tools` | Ask before any tool **not** tagged `read_only` — file edits, command execution, and untagged tools (e.g. MCP tools without a read-only hint) count as writes. |
 | `all-tools` | Ask before every tool call. |
@@ -39,12 +42,14 @@ without review, unless they are also `outward`. Every other call goes to a
 
 Session grants (*Always (session)*) skip the review for that tool too.
 
-A call the reviewer allowed also has its own escalations answered: the
-reviewer saw the parameters, so `execute_command`'s `ask_user_approval`
-(run outside the sandbox) is granted without a second prompt
-(`tools_core::ReviewedCallMediator`, installed per invocation when
-`ToolPermissions::check` returns `Clearance::Reviewed`). Other questions a
-tool asks still go to the user.
+Files outside the project: reads run without asking. A write (or delete)
+outside the project goes to the reviewer when the tool asks to leave the
+project, with the whole call and the user's messages, like any reviewed
+call; what it blocks goes to the user as the ordinary outside-project
+prompt. A call the reviewer allowed before it ran is not reviewed again:
+that review saw its paths. This is `tools_core::AutoModeMediator`, which
+the runtime installs per invocation under `auto`. Other questions a tool
+asks still go to the user.
 
 The reviewer sees the user's messages on the active path (text only, no
 tool results — text the agent merely read must not authorize anything; a
@@ -92,14 +97,13 @@ parent gave them.
     or a new run starts.
   - **ACP**: `AcpPermissionMediator` uses the protocol's
     `session/request_permission` RPC.
-- **Escalations stay separate**: `execute_command`'s explicit
-  `ask_user_approval` (sandbox bypass) keeps using the mediator directly,
-  independent of the tier — except under `auto`, where a call the reviewer
-  allowed gets its escalation granted (see above).
 - **Files outside the project**: the file tools ask before reaching a
-  path that leads out of the project (absolute, `..`, or a symlink), in
-  every tier including `bypass-all` — one prompt per call for all such
-  paths (`PermissionRequestReason::OutsideProject`, shared helper
+  path that leads out of the project (absolute, `..`, or a symlink), one
+  prompt per call for all such paths. The tier decides first
+  (`PermissionTier::grants_escalation`): `bypass-all` grants every such
+  access without asking, `auto` grants reads and reviews writes (see
+  [Auto mode](#auto-mode)), the other tiers ask
+  (`PermissionRequestReason::OutsideProject`, shared helper
   `tools::impls::outside_project`). Reading (`read_files`, `list_files`,
   `search_files`, `glob_files`, `view_images`, `view_documents`) and
   writing (`write_file`, `edit`, `replace_in_file`, `delete_files`) are

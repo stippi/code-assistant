@@ -29,7 +29,6 @@ use gpui_kit::{
 };
 pub use messages::MessagesView;
 pub use root::RootView;
-use sandbox::SandboxPolicy;
 use shared::assets::Assets;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -171,9 +170,6 @@ pub struct Gpui {
     current_model: Arc<Mutex<Option<String>>>,
     current_effort: Arc<Mutex<code_assistant_core::session::effort::EffortChoice>>,
     allowed_models: Arc<Mutex<Option<Vec<String>>>>,
-
-    // Current sandbox selection.
-    current_sandbox_policy: Arc<Mutex<Option<SandboxPolicy>>>,
 
     // Current permission tier selection.
     current_permission_tier: Arc<Mutex<Option<tools_core::PermissionTier>>>,
@@ -486,7 +482,6 @@ impl Gpui {
         *self.current_model.lock().unwrap() = None;
         *self.current_effort.lock().unwrap() = Default::default();
         *self.allowed_models.lock().unwrap() = None;
-        *self.current_sandbox_policy.lock().unwrap() = None;
         *self.current_permission_tier.lock().unwrap() = None;
         self.current_mcp_servers.lock().unwrap().clear();
         self.current_builtin_tools.lock().unwrap().clear();
@@ -579,9 +574,6 @@ impl Gpui {
             current_model: Arc::new(Mutex::new(None)),
             current_effort: Arc::default(),
             allowed_models: Arc::new(Mutex::new(None)),
-            // Current sandbox selection.
-            current_sandbox_policy: Arc::new(Mutex::new(None)),
-
             // Current permission tier selection + open permission prompts
             current_permission_tier: Arc::new(Mutex::new(None)),
             current_mcp_servers: Arc::new(Mutex::new(Vec::new())),
@@ -960,10 +952,6 @@ impl Gpui {
 
     pub fn get_plan_state(&self) -> Option<PlanState> {
         self.plan_state.lock().unwrap().clone()
-    }
-
-    pub fn get_current_sandbox_policy(&self) -> Option<SandboxPolicy> {
-        self.current_sandbox_policy.lock().unwrap().clone()
     }
 
     pub fn get_current_permission_tier(&self) -> Option<tools_core::PermissionTier> {

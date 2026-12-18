@@ -31,8 +31,6 @@ pub struct MonitorInput {
     pub working_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ask_user_approval: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,11 +113,6 @@ impl Tool for MonitorTool {
                         "minimum": 1,
                         "maximum": MAX_TIMEOUT_SECONDS,
                         "description": "Stop the monitor after this many seconds (default 3600)"
-                    },
-                    "ask_user_approval": {
-                        "type": "boolean",
-                        "description": "Set to true if this command should request user approval to run outside the sandbox (e.g. for network access)",
-                        "default": false
                     }
                 },
                 "required": ["project", "command_line", "description"]
@@ -165,15 +158,7 @@ impl Tool for MonitorTool {
         let PreparedCommand {
             effective_working_dir,
             sandbox_request,
-        } = prepare_command(
-            context,
-            "monitor",
-            &input.project,
-            input.working_dir.as_deref(),
-            &input.command_line,
-            input.ask_user_approval,
-        )
-        .await?;
+        } = prepare_command(context, &input.project, input.working_dir.as_deref())?;
 
         let spec = context.command_executor.prepare_pty_spawn(
             &input.command_line,

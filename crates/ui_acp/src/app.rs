@@ -60,7 +60,6 @@ pub async fn run(verbose: bool, config: AgentRunConfig) -> Result<()> {
         initial_project: String::new(),
         tool_syntax: config.tool_syntax,
         use_diff_blocks: config.use_diff_format,
-        sandbox_policy: config.sandbox_policy.clone(),
         ..SessionConfig::default()
     };
 
@@ -84,6 +83,7 @@ pub async fn run(verbose: bool, config: AgentRunConfig) -> Result<()> {
         events.clone(),
     );
     manager.set_tool_registry_provider(registry_provider.as_provider());
+    manager.set_sandbox_policy(config.sandbox_policy.clone());
     if !config.model_pinned {
         manager.follow_configured_default_model();
     }

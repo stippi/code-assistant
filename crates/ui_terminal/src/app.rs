@@ -1322,7 +1322,6 @@ impl TerminalTuiApp {
                 .to_string(),
             tool_syntax: config.tool_syntax,
             use_diff_blocks: config.use_diff_format,
-            sandbox_policy: config.sandbox_policy.clone(),
             ..SessionConfig::default()
         };
 
@@ -1340,6 +1339,7 @@ impl TerminalTuiApp {
             events.clone(),
         );
         session_manager.set_tool_registry_provider(registry_provider.as_provider());
+        session_manager.set_sandbox_policy(config.sandbox_policy.clone());
         if !config.model_pinned {
             session_manager.follow_configured_default_model();
         }

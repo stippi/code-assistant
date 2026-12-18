@@ -250,8 +250,8 @@ impl AgentRuntime {
     /// text of user messages without tool results. A compaction summary is
     /// kept (marked as such) since it carries the earlier requests.
     fn user_messages_for_review(&self) -> Vec<String> {
-        self.message_history()
-            .into_iter()
+        self.conversation
+            .active_messages()
             .filter(|message| message.role == MessageRole::User)
             .filter_map(|message| {
                 let text = match &message.content {
@@ -270,6 +270,41 @@ impl AgentRuntime {
                 }
             })
             .collect()
+    }
+
+    /// The mediator a tool gets for escalations of its own. Under auto mode
+    /// the reviewer answers a request to write outside the project (see
+    /// [`tools_core::AutoModeMediator`]). The transcript for that review is
+    /// only collected for calls that may change state and were not reviewed
+    /// before they ran; a reviewed call's review already covers its paths.
+    fn escalation_mediator(
+        &self,
+        request: &ToolRequest,
+        clearance: tools_core::Clearance,
+    ) -> Option<Arc<dyn PermissionMediator>> {
+        let inner = self.permission_handler.clone()?;
+        if self.permissions.tier != tools_core::PermissionTier::Auto {
+            return Some(inner);
+        }
+        let Some(tool) = self.registry.get(&request.name) else {
+            return Some(inner);
+        };
+        let spec = tool.spec();
+        let reviewed = clearance == tools_core::Clearance::Reviewed;
+        let user_messages =
+            if reviewed || spec.has_capability(tools_core::spec::capabilities::READ_ONLY) {
+                Vec::new()
+            } else {
+                self.user_messages_for_review()
+            };
+        Some(Arc::new(tools_core::AutoModeMediator::new(
+            inner,
+            self.permissions.reviewer.clone(),
+            spec,
+            request.input.clone(),
+            user_messages,
+            reviewed,
+        )))
     }
 
     /// Outer errors are infrastructure failures and abort dispatch. A rejected
@@ -386,15 +421,7 @@ impl AgentRuntime {
             request: request.clone(),
             registry: self.registry.clone(),
             command_executor: self.command_executor.clone(),
-            // An auto-mode reviewer that allowed the call also answers the
-            // escalations its parameters ask for.
-            permission_handler: match clearance {
-                tools_core::Clearance::Reviewed => self.permission_handler.clone().map(|inner| {
-                    Arc::new(tools_core::ReviewedCallMediator::new(inner))
-                        as Arc<dyn PermissionMediator>
-                }),
-                tools_core::Clearance::Allowed => self.permission_handler.clone(),
-            },
+            permission_handler: self.escalation_mediator(request, clearance),
             permissions: self.permissions.clone(),
             cancellation: self.cancellation.clone(),
             session_id: self.session_id.clone(),

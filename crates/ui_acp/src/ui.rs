@@ -984,7 +984,6 @@ impl UserInterface for ACPUserUI {
             | UiEvent::ClearError
             | UiEvent::UpdateCurrentModel { .. }
             | UiEvent::UpdateEffort { .. }
-            | UiEvent::UpdateSandboxPolicy { .. }
             | UiEvent::UpdatePermissionTier { .. }
             | UiEvent::UpdateMcpServers { .. }
             | UiEvent::McpServerStatusChanged { .. }

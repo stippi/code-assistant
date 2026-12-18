@@ -255,8 +255,11 @@ sending real requests or dropping the recording.
 - `--tui` — terminal interface
 - `--continue-task` — resume from previous session state
 - `--use-diff-format` — alternative diff format for file editing
-- `--sandbox-mode <danger-full-access|read-only|workspace-write>` — command
-  execution sandbox policy (default `danger-full-access`)
+- `--sandbox-mode <danger-full-access|read-only|workspace-write>` — run
+  shell commands in a sandbox (macOS only; default `danger-full-access`, no
+  sandbox). Applies to every session of this app instance and is not
+  offered in the app itself; the permission tier decides what runs without
+  asking. A command the sandbox blocks fails; the agent cannot lift it.
 - `--sandbox-network` — with `--sandbox-mode workspace-write`, allow outbound
   network access inside the sandbox
 - `--verbose` / `-v` — detailed logging (repeat for more)

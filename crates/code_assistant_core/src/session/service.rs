@@ -35,7 +35,6 @@ use command_executor::CommandExecutor;
 use llm::capabilities::Effort;
 use llm::factory::create_llm_client_from_model;
 use llm::provider_config::ConfigurationSystem;
-use sandbox::SandboxPolicy;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -1185,23 +1184,6 @@ impl SessionService {
                 .await
                 .rename_session(&session_id, &name)?;
             info!("User renamed session {session_id}");
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn change_sandbox_policy(
-        &self,
-        session_id: String,
-        policy: SandboxPolicy,
-    ) -> Result<()> {
-        self.call_session(session_id.clone(), move |ctx| async move {
-            {
-                let mut manager = ctx.manager.lock().await;
-                manager.set_session_sandbox_policy(&session_id, policy.clone())?;
-            }
-            // Fan out the change so every view of this session updates.
-            ctx.notify_session(&session_id, UiEvent::UpdateSandboxPolicy { policy });
             Ok(())
         })
         .await
@@ -3294,10 +3276,6 @@ mod tests {
             .change_permission_tier(id.clone(), tools_core::PermissionTier::AllTools)
             .await
             .unwrap();
-        service
-            .change_sandbox_policy(id.clone(), SandboxPolicy::ReadOnly)
-            .await
-            .unwrap();
         let TurnDispatch::Started(handle) = service
             .start_turn_if_idle(id.clone(), TurnRequest::text("task"))
             .await
@@ -3315,7 +3293,6 @@ mod tests {
         let new = service.load_session(fresh, None).await.unwrap();
         assert!(new.messages.is_empty());
         assert_eq!(new.permission_tier, tools_core::PermissionTier::AllTools);
-        assert_eq!(new.sandbox_policy, SandboxPolicy::ReadOnly);
         assert_eq!(new.current_model, old.current_model);
     }
 

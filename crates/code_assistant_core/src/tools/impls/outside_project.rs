@@ -186,7 +186,7 @@ pub(crate) mod tests {
     use crate::mocks::ToolTestFixture;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
-    use tools_core::{PermissionDecision, PermissionMediator, PermissionRequest};
+    use tools_core::{PermissionDecision, PermissionMediator, PermissionRequest, PermissionTier};
 
     /// Answers every request with one decision and records the paths asked
     /// about.
@@ -391,6 +391,24 @@ pub(crate) mod tests {
         assert!(mediator.asked.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn bypass_and_auto_read_outside_the_project_without_asking() {
+        for tier in [PermissionTier::BypassAll, PermissionTier::Auto] {
+            for (tool, params, expected) in outside_calls() {
+                let (_dir, fixture) = outside_setup();
+                let mediator = OutsideAccessMediator::new(PermissionDecision::Denied);
+                let mut fixture = fixture
+                    .with_permission_handler(mediator.clone())
+                    .with_permission_tier(tier);
+
+                let output = invoke(&mut fixture, tool, params).await.unwrap();
+
+                assert!(output.contains(expected), "{tier:?} {tool}: {output}");
+                assert!(mediator.asked.lock().unwrap().is_empty(), "{tier:?} {tool}");
+            }
+        }
+    }
+
     /// One call per writing tool, each changing something in `other`, with
     /// a check of the result on disk.
     #[allow(clippy::type_complexity)]
@@ -483,6 +501,22 @@ pub(crate) mod tests {
                 "{tool}: {error}"
             );
             assert!(!written(&dir.path().join("other")), "{tool} wrote anyway");
+        }
+    }
+
+    #[tokio::test]
+    async fn bypass_writes_outside_the_project_without_asking() {
+        for (tool, params, written) in outside_writes() {
+            let (dir, fixture) = outside_setup();
+            let mediator = OutsideAccessMediator::new(PermissionDecision::Denied);
+            let mut fixture = fixture
+                .with_permission_handler(mediator.clone())
+                .with_permission_tier(PermissionTier::BypassAll);
+
+            invoke(&mut fixture, tool, params).await.unwrap();
+
+            assert!(written(&dir.path().join("other")), "{tool} did not write");
+            assert!(mediator.accesses.lock().unwrap().is_empty(), "{tool}");
         }
     }
 

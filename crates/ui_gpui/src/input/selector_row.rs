@@ -1,5 +1,5 @@
 //! The selector row below the composer: model | effort | worktree |
-//! sandbox | permissions | MCP | context ring.
+//! permissions | MCP | context ring.
 //!
 //! When the row is too narrow for all of them (a wide right panel), the
 //! secondary selectors collapse behind a "⋯" button and only the model
@@ -21,7 +21,7 @@ const MODEL_SELECTOR_MIN_WIDTH: Pixels = px(200.);
 /// Room for the "⋯" button, the context ring and the gaps between them.
 const SELECTOR_ROW_CHROME_WIDTH: Pixels = px(48.);
 /// Assumed width of the secondary selectors until they were measured once.
-pub(super) const DEFAULT_SECONDARY_SELECTORS_WIDTH: Pixels = px(560.);
+pub(super) const DEFAULT_SECONDARY_SELECTORS_WIDTH: Pixels = px(420.);
 
 impl InputArea {
     pub(super) fn render_selector_row(
@@ -85,19 +85,14 @@ impl InputArea {
             .child(self.render_context_indicator(cx))
     }
 
-    /// Worktree, sandbox, permissions and MCP selectors, each in a
-    /// non-shrinking wrapper.
-    fn secondary_selectors(&self) -> [AnyElement; 4] {
+    /// Worktree, permissions and MCP selectors, each in a non-shrinking
+    /// wrapper.
+    fn secondary_selectors(&self) -> [AnyElement; 3] {
         [
             div()
                 .flex_none()
                 .flex()
                 .child(self.worktree_selector.clone())
-                .into_any_element(),
-            div()
-                .flex_none()
-                .flex()
-                .child(self.sandbox_selector.clone())
                 .into_any_element(),
             div()
                 .flex_none()

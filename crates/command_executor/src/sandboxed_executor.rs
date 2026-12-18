@@ -51,13 +51,6 @@ impl CommandExecutor for SandboxedCommandExecutor {
         working_dir: Option<&PathBuf>,
         sandbox_request: Option<&SandboxCommandRequest>,
     ) -> Result<CommandOutput> {
-        if self.should_bypass(sandbox_request) {
-            return self
-                .inner
-                .execute(command_line, working_dir, sandbox_request)
-                .await;
-        }
-
         if !self.policy.requires_restrictions() {
             return self
                 .inner
@@ -93,13 +86,6 @@ impl CommandExecutor for SandboxedCommandExecutor {
         callback: Option<&dyn StreamingCallback>,
         sandbox_request: Option<&SandboxCommandRequest>,
     ) -> Result<CommandOutput> {
-        if self.should_bypass(sandbox_request) {
-            return self
-                .inner
-                .execute_streaming(command_line, working_dir, callback, sandbox_request)
-                .await;
-        }
-
         if !self.policy.requires_restrictions() {
             return self
                 .inner
@@ -137,7 +123,7 @@ impl CommandExecutor for SandboxedCommandExecutor {
         working_dir: &std::path::Path,
         sandbox_request: Option<&SandboxCommandRequest>,
     ) -> Result<crate::PtySpawnSpec> {
-        if self.should_bypass(sandbox_request) || !self.policy.requires_restrictions() {
+        if !self.policy.requires_restrictions() {
             return self
                 .inner
                 .prepare_pty_spawn(command_line, working_dir, sandbox_request);
@@ -180,10 +166,6 @@ impl CommandExecutor for SandboxedCommandExecutor {
 }
 
 impl SandboxedCommandExecutor {
-    fn should_bypass(&self, request: Option<&SandboxCommandRequest>) -> bool {
-        request.is_some_and(|req| req.bypass_sandbox)
-    }
-
     fn effective_policy(&self, request: Option<&SandboxCommandRequest>) -> SandboxPolicy {
         let mut policy = if request.is_some_and(|req| req.read_only) {
             SandboxPolicy::ReadOnly

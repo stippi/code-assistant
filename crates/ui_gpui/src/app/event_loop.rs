@@ -940,11 +940,6 @@ impl Gpui {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 cx.refresh();
             }
-            UiEvent::UpdateSandboxPolicy { policy } => {
-                debug!("UI: UpdateSandboxPolicy event with policy: {:?}", policy);
-                *self.current_sandbox_policy.lock().unwrap() = Some(policy.clone());
-                cx.refresh();
-            }
             UiEvent::UpdatePermissionTier { tier } => {
                 debug!("UI: UpdatePermissionTier event with tier: {:?}", tier);
                 *self.current_permission_tier.lock().unwrap() = Some(tier);

@@ -4,7 +4,6 @@ pub mod effort_selector;
 pub mod mcp_selector;
 pub mod model_selector;
 pub mod permission_selector;
-pub mod sandbox_selector;
 mod selector_row;
 pub mod skill_completion;
 pub mod worktree_selector;
@@ -33,8 +32,6 @@ use llm::capabilities::Effort;
 use mcp_selector::{McpSelector, McpSelectorEvent};
 use model_selector::{ModelSelector, ModelSelectorEvent};
 use permission_selector::{PermissionSelector, PermissionSelectorEvent};
-use sandbox::SandboxPolicy;
-use sandbox_selector::{SandboxSelector, SandboxSelectorEvent};
 use selector_row::DEFAULT_SECONDARY_SELECTORS_WIDTH;
 use skill_completion::SlashMenuItem;
 use std::cell::Cell;
@@ -71,8 +68,6 @@ pub enum InputAreaEvent {
     ModelChanged { model_name: String },
     /// Reasoning effort changed
     EffortChanged { effort: Effort },
-    /// Sandbox mode changed
-    SandboxChanged { policy: SandboxPolicy },
     /// Permission tier changed
     PermissionTierChanged { tier: PermissionTier },
     /// An MCP server was toggled on/off for the session.
@@ -120,12 +115,10 @@ pub struct InputArea {
     slash_menu_dismissed: bool,
     model_selector: Entity<ModelSelector>,
     effort_selector: Entity<EffortSelector>,
-    sandbox_selector: Entity<SandboxSelector>,
     permission_selector: Entity<PermissionSelector>,
     worktree_selector: Entity<WorktreeSelector>,
     mcp_selector: Entity<McpSelector>,
     current_model: Option<String>,
-    current_sandbox_policy: SandboxPolicy,
     current_permission_tier: PermissionTier,
     attachments: Vec<DraftAttachment>,
     attachment_views: Vec<Entity<AttachmentView>>,
@@ -161,7 +154,6 @@ pub struct InputArea {
     _input_subscription: Subscription,
     _model_selector_subscription: Subscription,
     _effort_selector_subscription: Subscription,
-    _sandbox_selector_subscription: Subscription,
     _permission_selector_subscription: Subscription,
     _worktree_selector_subscription: Subscription,
     _mcp_selector_subscription: Subscription,
@@ -182,7 +174,6 @@ impl InputArea {
         // Create the model selector
         let model_selector = cx.new(|cx| ModelSelector::new(window, cx));
         let effort_selector = cx.new(|cx| EffortSelector::new(window, cx));
-        let sandbox_selector = cx.new(|cx| SandboxSelector::new(window, cx));
         let permission_selector = cx.new(|cx| PermissionSelector::new(window, cx));
         let worktree_selector = cx.new(|cx| WorktreeSelector::new(window, cx));
         let mcp_selector = cx.new(|cx| McpSelector::new(window, cx));
@@ -192,8 +183,6 @@ impl InputArea {
             cx.subscribe_in(&model_selector, window, Self::on_model_selector_event);
         let effort_selector_subscription =
             cx.subscribe_in(&effort_selector, window, Self::on_effort_selector_event);
-        let sandbox_selector_subscription =
-            cx.subscribe_in(&sandbox_selector, window, Self::on_sandbox_selector_event);
         let permission_selector_subscription = cx.subscribe_in(
             &permission_selector,
             window,
@@ -210,12 +199,10 @@ impl InputArea {
             slash_menu_dismissed: false,
             model_selector,
             effort_selector,
-            sandbox_selector,
             permission_selector,
             worktree_selector,
             mcp_selector,
             current_model: None,
-            current_sandbox_policy: SandboxPolicy::DangerFullAccess,
             current_permission_tier: PermissionTier::default(),
             attachments: Vec::new(),
             attachment_views: Vec::new(),
@@ -239,7 +226,6 @@ impl InputArea {
             _input_subscription: input_subscription,
             _model_selector_subscription: model_selector_subscription,
             _effort_selector_subscription: effort_selector_subscription,
-            _sandbox_selector_subscription: sandbox_selector_subscription,
             _permission_selector_subscription: permission_selector_subscription,
             _worktree_selector_subscription: worktree_selector_subscription,
             _mcp_selector_subscription: mcp_selector_subscription,
@@ -349,22 +335,6 @@ impl InputArea {
 
     pub fn effort_choice<'a>(&self, cx: &'a gpui_kit::App) -> &'a EffortChoice {
         self.effort_selector.read(cx).choice()
-    }
-
-    pub fn set_current_sandbox_policy(
-        &mut self,
-        policy: SandboxPolicy,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.current_sandbox_policy = policy.clone();
-        self.sandbox_selector.update(cx, |selector, cx| {
-            selector.set_policy(policy, window, cx);
-        });
-    }
-
-    pub fn current_sandbox_policy(&self) -> SandboxPolicy {
-        self.current_sandbox_policy.clone()
     }
 
     pub fn set_current_permission_tier(
@@ -901,24 +871,6 @@ impl InputArea {
         match event {
             EffortSelectorEvent::EffortChanged { effort } => {
                 cx.emit(InputAreaEvent::EffortChanged { effort: *effort });
-            }
-        }
-    }
-
-    fn on_sandbox_selector_event(
-        &mut self,
-        _selector: &Entity<SandboxSelector>,
-        event: &SandboxSelectorEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            SandboxSelectorEvent::PolicyChanged { policy } => {
-                self.current_sandbox_policy = policy.clone();
-                self.selectors_menu_open = false;
-                cx.emit(InputAreaEvent::SandboxChanged {
-                    policy: policy.clone(),
-                });
             }
         }
     }

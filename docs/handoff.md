@@ -56,7 +56,7 @@ with the generation, so the user does not wait twice.
   a prompt was given, the agent starts on it; otherwise the next message the
   user sends is the first message of the new context.
 - **New session**: a session with the old session's config (project,
-  worktree, model, sandbox, permission tier — `start_fresh_session`) is
+  worktree, model, permission tier — `start_fresh_session`) is
   created. The prompt becomes its first user message, shown as if the user
   had typed it, and the agent starts on it. The old session is left
   untouched. `UiEvent::SessionHandedOff { from, to }` lets a frontend viewing
