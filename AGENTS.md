@@ -175,8 +175,10 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
 - Background `execute_command` jobs (session mode) announce their exit with
   `[background job <id> exited] …` unless `write_stdin` saw it first
 - `code_assistant_core::session::monitor` (`MonitorHandle`, installed with
-  `SessionManager::set_monitor_handle`; `UiEvent::UpdateActiveMonitors`);
-  see `docs/background-monitors.md`
+  `SessionManager::set_monitor_handle`; `UiEvent::UpdateActiveMonitors`,
+  activity throttled to once a second; recent output through
+  `SessionService::monitor_output`); GPUI shows them in a panel above the
+  input and with an eye in the sidebar; see `docs/background-monitors.md`
 
 ### Goals (`/goal`)
 - A user sets a durable goal for a session with `/goal <completion criteria>`

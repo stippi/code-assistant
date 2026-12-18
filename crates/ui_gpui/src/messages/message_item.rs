@@ -253,7 +253,8 @@ fn render_wakeup_message(prompt: &str, cx: &Context<MessagesView>) -> gpui_kit::
         .into_any_element()
 }
 
-/// A monitor or background-job notification: laid out like a wakeup message.
+/// A monitor or background-job notification: laid out like a wakeup message,
+/// labelled with the monitor's number and description.
 fn render_notification(
     notification: &super::super::blocks::NotificationMessage,
     cx: &Context<MessagesView>,
@@ -273,8 +274,13 @@ fn render_notification(
                 .gap_1p5()
                 .py_1p5()
                 .px_3()
+                // A monitor's events carry its eye, as in the monitors
+                // panel and the sidebar; a job's exit the terminal.
                 .child(file_icons::render_icon_container(
-                    &file_icons::get().get_type_icon(file_icons::TOOL_EXECUTE_COMMAND),
+                    &match notification.monitor_id {
+                        Some(_) => Some(gpui_kit::SharedString::from("icons/eye.svg")),
+                        None => file_icons::get().get_type_icon(file_icons::TOOL_EXECUTE_COMMAND),
+                    },
                     14.0,
                     theme.muted_foreground,
                     ">",

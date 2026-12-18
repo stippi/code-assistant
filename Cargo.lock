@@ -12349,6 +12349,7 @@ dependencies = [
  "open",
  "percent-encoding",
  "process_env",
+ "pty_session",
  "rust-embed",
  "sandbox",
  "serde",
