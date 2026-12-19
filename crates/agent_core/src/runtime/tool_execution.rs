@@ -68,6 +68,7 @@ impl Invocation {
                 permission_handler: self.permission_handler.as_deref(),
                 permissions: Some(&self.permissions),
                 extensions: Some(self.services.as_mut()),
+                cancellation: Some(self.cancellation.clone()),
             };
             // The registry is immutable for this run and was checked in prepare.
             let tool = self
@@ -181,8 +182,10 @@ impl AgentRuntime {
             }
             // Consume completion order, not request order. A slow sibling must
             // never keep a completed side effect out of the durable checkpoint.
-            // A stop gives active tools `STOP_GRACE` to finish or to stop on
-            // their own; a tool still running after that is abandoned.
+            // Running tools see the stop through the run's token in their
+            // context: tools that wait long end the wait and return what they
+            // have. A tool still running after `STOP_GRACE` is abandoned.
+            // Every result is committed before the loop ends the stopped run.
             while let Some((i, completed)) = pending.next().await {
                 blocks[i] = Some(self.commit_completion(completed).await?);
             }

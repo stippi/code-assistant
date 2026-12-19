@@ -472,6 +472,30 @@ impl PtySession {
         self.collect_output_with(yield_time, |_| {}).await
     }
 
+    /// Like [`collect_output`](Self::collect_output), but also returns
+    /// early, with what arrived so far, once `stop` resolves. The process
+    /// keeps running.
+    pub async fn collect_output_until(
+        &self,
+        yield_time: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> CollectedOutput {
+        self.collect_output_with_until(yield_time, |_| {}, stop)
+            .await
+    }
+
+    /// [`collect_output_with`](Self::collect_output_with) that also returns
+    /// early once `stop` resolves, like
+    /// [`collect_output_until`](Self::collect_output_until).
+    pub async fn collect_output_with_until(
+        &self,
+        yield_time: Duration,
+        on_chunk: impl FnMut(&[u8]),
+        stop: impl Future<Output = ()>,
+    ) -> CollectedOutput {
+        self.collect(yield_time, on_chunk, stop).await
+    }
+
     /// Like [`collect_output`](Self::collect_output), but additionally
     /// forwards each raw output chunk — ANSI escape sequences included — to
     /// `on_chunk` as it arrives, so a terminal renderer can display the
@@ -480,8 +504,19 @@ impl PtySession {
     pub async fn collect_output_with(
         &self,
         yield_time: Duration,
-        mut on_chunk: impl FnMut(&[u8]),
+        on_chunk: impl FnMut(&[u8]),
     ) -> CollectedOutput {
+        self.collect(yield_time, on_chunk, std::future::pending())
+            .await
+    }
+
+    async fn collect(
+        &self,
+        yield_time: Duration,
+        mut on_chunk: impl FnMut(&[u8]),
+        stop: impl Future<Output = ()>,
+    ) -> CollectedOutput {
+        let mut stop = std::pin::pin!(stop);
         let deadline = tokio::time::Instant::now() + yield_time;
         let mut exit_rx = self.exit_rx.clone();
         // Chunks drained during the window re-accumulate here so the
@@ -513,6 +548,10 @@ impl PtySession {
                     // Loop re-checks the exit state and applies the grace.
                 }
                 _ = tokio::time::sleep_until(deadline) => {
+                    self.drain_chunk(&mut window, &mut omitted_bytes, &mut on_chunk);
+                    break;
+                }
+                _ = &mut stop => {
                     self.drain_chunk(&mut window, &mut omitted_bytes, &mut on_chunk);
                     break;
                 }
