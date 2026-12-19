@@ -86,7 +86,8 @@ poll.
   *Stop* button (`SessionService::stop_monitor`). Notification messages
   render as compact lines (`parse_notification_messages`) instead of user
   bubbles.
-- Wiring: frontends install `MonitorHandle::new(service, inhibitor)` via
-  `SessionManager::set_monitor_handle` next to the wakeup scheduler; without
-  it the monitor tools report themselves unavailable and job exits are not
-  announced.
+- Wiring: `backend::SessionBackend::start` installs
+  `MonitorHandle::new(service, inhibitor)` via
+  `SessionManager::set_monitor_handle` next to the wakeup scheduler (GPUI and
+  the terminal; ACP runs without it); without it the monitor tools are not
+  offered and job exits are not announced.

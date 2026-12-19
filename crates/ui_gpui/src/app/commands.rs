@@ -327,16 +327,11 @@ impl Gpui {
     pub(crate) fn cmd_goal_command(&self, session_id: String, args: String) {
         let gpui = self.clone();
         self.dispatch(async move {
-            let message = code_assistant_core::goal_commands::GoalCommand::parse(&args)
-                .and_then(|command| {
-                    code_assistant_core::goal_commands::run_goal_command_now(
-                        &code_assistant_core::goals::default_goals_path(),
-                        &session_id,
-                        &command,
-                    )
-                })
-                .unwrap_or_else(|error| format!("/goal: {error:#}"));
-            gpui.display_status(message);
+            gpui.display_status(code_assistant_core::goal_commands::goal_command_reply(
+                &code_assistant_core::goals::default_goals_path(),
+                &session_id,
+                &args,
+            ));
         });
     }
 

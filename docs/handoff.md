@@ -156,9 +156,9 @@ so it never starts with consecutive user messages.
   the core configuration so GPUI and the terminal share it; GPUI edits it in
   Settings → General.
 
-The timers live in the core (`session/idle_handoff.rs`, installed by the
-wiring layers like the wakeup scheduler), so several frontends on one
-session never prepare twice.
+The timers live in the core (`session/idle_handoff.rs`, installed by
+`backend::SessionBackend::start` like the wakeup scheduler), so several
+frontends on one session never prepare twice.
 
 ## Frontends
 

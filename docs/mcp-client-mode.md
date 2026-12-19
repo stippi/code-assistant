@@ -157,7 +157,7 @@ shows and preserves.
   (`Cow`) for runtime-discovered tools.
 - **code-assistant binding** (`code_assistant_core::tools::mcp`):
   `<config_dir>/mcp-servers.json` with `${ENV_VAR}` substitution in `env`
-  values. The wiring layers install `tools::ConfigToolRegistry` as the
+  values. `backend::session_manager` installs `tools::ConfigToolRegistry` as the
   session manager's `ToolRegistryProvider`; it builds registries with
   `tools::registry_with_mcp_statuses(local_mcp_dir, pool, interactive)`
   (`tools::mcp::register_configured_mcp_tools_in` →
