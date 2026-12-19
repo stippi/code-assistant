@@ -233,6 +233,7 @@ impl MessageHandler {
                 permission_handler: None,
                 permissions: None,
                 extensions: Some(&mut services),
+                cancellation: None,
             };
 
             // Invoke the tool

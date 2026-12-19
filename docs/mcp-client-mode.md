@@ -281,6 +281,14 @@ server share one browser login, which runs to completion even if the tool
 call that started it is cancelled. With the switch off, the tool call fails
 with a hint to log in from the settings or with `code-assistant mcp-login`.
 
+### Stopping a call
+
+A call in flight when the user stops the run is abandoned at once: `McpTool`
+races the request against the run's token (`ToolContext::cancelled`) and
+drops it, which makes rmcp send the server `notifications/cancelled` for the
+request. The tool result says the call was stopped by the user and may or may
+not have taken effect on the server.
+
 ### Resources
 
 MCP servers can also expose *resources* (spec: `resources/list`,

@@ -293,7 +293,8 @@ in an idle session.
 Stopping must not wait for a stuck tool, or the queued message would wait with
 it. So a stop does two things to tools that are still running:
 
-- Blocking `execute_command` calls are interrupted, like with the terminal
+- Running tools see the stop through the run's token (`ToolContext::cancellation`).
+  Blocking `execute_command` calls are interrupted, like with the terminal
   card's stop button, and return their output so far.
 - Any tool still running 3 seconds after the stop (`STOP_GRACE` in
   `agent_core`) is abandoned. Its result tells the model that the outcome is

@@ -72,6 +72,14 @@ impl McpToolOutput {
             images: Vec::new(),
         }
     }
+
+    /// The user stopped the run while the call was in flight; the server
+    /// was told to cancel it, whether it did is unknown.
+    pub fn stopped(tool: &str) -> Self {
+        Self::transport_error(format!(
+            "The call of '{tool}' was stopped by the user before the server answered; it may or may not have taken effect on the server."
+        ))
+    }
 }
 
 /// Text and images collected from MCP content blocks.
