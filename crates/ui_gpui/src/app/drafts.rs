@@ -6,9 +6,70 @@
 
 use super::super::Gpui;
 use code_assistant_core::persistence::{DraftAttachment, MessageEdit, SessionDraft};
+use code_assistant_core::ui::UiEvent;
 use tracing::warn;
 
+/// `returned` in front of `typed`, with a blank line between them.
+pub(crate) fn join_drafts(returned: &str, typed: &str) -> String {
+    match (returned.trim().is_empty(), typed.trim().is_empty()) {
+        (_, true) => returned.to_string(),
+        (true, false) => typed.to_string(),
+        (false, false) => format!("{returned}\n\n{typed}"),
+    }
+}
+
 impl Gpui {
+    /// Give a message the session did not take back to its composer, in
+    /// front of what the user has typed since, so it is not lost (see
+    /// [`UiEvent::DraftReturned`]). The viewed session's composer picks it
+    /// up when it next renders; another session finds it in its draft.
+    pub(crate) fn return_draft(
+        &self,
+        session_id: &str,
+        text: String,
+        attachments: Vec<DraftAttachment>,
+    ) {
+        if self.is_current_session(session_id) {
+            {
+                let mut returned = self.returned_draft.lock().unwrap();
+                match returned.as_mut() {
+                    Some((id, earlier, earlier_attachments)) if id == session_id => {
+                        *earlier = join_drafts(earlier, &text);
+                        earlier_attachments.extend(attachments.iter().cloned());
+                    }
+                    _ => {
+                        *returned =
+                            Some((session_id.to_string(), text.clone(), attachments.clone()))
+                    }
+                }
+            }
+            // Wakes the main screen to pick it up.
+            self.push_event(UiEvent::DraftReturned { text, attachments });
+            return;
+        }
+        let (typed, typed_attachments, editing) = self
+            .load_draft_for_session(session_id)
+            .map(|draft| (draft.message, draft.attachments, draft.editing))
+            .unwrap_or_default();
+        let mut all = attachments;
+        all.extend(typed_attachments);
+        self.save_draft_for_session(session_id, &join_drafts(&text, &typed), &all, editing);
+    }
+
+    /// Take the message given back to `session_id`'s composer, if any.
+    pub(crate) fn take_returned_draft(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, Vec<DraftAttachment>)> {
+        let mut returned = self.returned_draft.lock().unwrap();
+        if returned.as_ref().is_some_and(|(id, _, _)| id == session_id) {
+            return returned
+                .take()
+                .map(|(_, text, attachments)| (text, attachments));
+        }
+        None
+    }
+
     /// Save draft text, attachments and edit state for a session.
     ///
     /// `editing` is `Some(_)` when the user is editing an existing message.

@@ -284,6 +284,12 @@ A queued message normally waits until the agent's run ends. The pending card's
    of its first step, as it does during a run. If the run answered the message
    before it stopped, nothing is queued anymore and no new run starts.
 
+A waiting `/new` or `/handoff` (see `docs/handoff.md`) is taken out of its
+slot before the stop, so the stopped run does not give it back to the
+composer, and queued again afterwards: it waits for the run answering the
+queued message, or for a run that did not stop in time, and starts at once
+in an idle session.
+
 Stopping must not wait for a stuck tool, or the queued message would wait with
 it. So a stop does two things to tools that are still running:
 

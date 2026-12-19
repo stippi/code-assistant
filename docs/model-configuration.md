@@ -27,7 +27,9 @@ how a session's reasoning effort reaches the provider. User-facing setup is in
 2. The selection entry's overrides: `context_token_limit`, `edit_format`,
    `default_effort` (moved to the closest supported level), `name`.
 
-Context limits for compaction and the context ring, the edit format a new
+Context limits for compaction and the context ring
+(`ConfigurationSystem::context_limit`: the override, else the window capped
+at `capabilities::context_budget`), the edit format a new
 session locks in, and the effort levels a selector offers all come from here.
 
 ## From effort to request

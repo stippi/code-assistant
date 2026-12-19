@@ -79,7 +79,11 @@ An entry only holds what you override:
 - `name` — display name (default: the catalog's or provider's name)
 - `behaves_like` — catalog model to take capabilities from, for IDs the catalog
   does not know (e.g. a proxy's name for a known model)
-- `context_token_limit`, `edit_format` (`simple`/`diff`) — overrides
+- `context_token_limit` — the context the agent works with; compaction
+  starts at 80% of it. Without it, the model's context window is used up to
+  a budget (272k tokens for GPT models, 300k for Opus and Fable, 200k for
+  all others); `0` turns automatic compaction off
+- `edit_format` (`simple`/`diff`) — overrides the catalog
 - `default_effort` — effort for sessions that did not choose one
 - `config` — extra request fields, merged into every request as a JSON Merge
   Patch (objects merge, `null` removes a field the client sends)

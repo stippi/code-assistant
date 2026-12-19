@@ -608,6 +608,15 @@ impl TerminalUI {
                     .clone()
                     .map(|session_id| (session_id, format!("/new {prompt}")));
             }
+            UiEvent::DraftReturned { text, .. } => {
+                // Only the current session's events get here. Attachments
+                // are not restored: the terminal composer shows them as
+                // placeholders of pasted content only.
+                let mut state = self.app_state.lock().await;
+                if let Some(session_id) = state.current_session_id.clone() {
+                    state.returned_drafts.push((session_id, text));
+                }
+            }
             // Handled by the event bridge, which can switch sessions.
             UiEvent::SessionHandedOff { .. } => {}
             UiEvent::AnswerCutOff { message } => {
