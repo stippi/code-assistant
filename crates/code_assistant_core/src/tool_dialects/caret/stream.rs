@@ -1,7 +1,7 @@
 //! Caret-style tool invocation processor for streaming responses
 use crate::tool_dialects::tool_gate::ToolGate;
 use crate::tools::core::ToolRegistry;
-use agent_core::fragments::{self, HiddenToolFilter, LeadingWhitespace, TextSegment};
+use agent_core::fragments::{self, LeadingWhitespace, TextSegment};
 use agent_core::ui::{AgentUi, DisplayFragment, HiddenTools, StreamProcessorTrait, UIError};
 use llm::{Message, StreamingChunk};
 use regex::Regex;
@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 /// The line that opens a tool block: `^^^tool_name`
 static TOOL_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\^\^\^([a-zA-Z0-9_]+)$").unwrap());
-/// The line that opens a multi-line parameter: `name ---`
+/// The line that opens a multi-line parameter: `name ---`, also indented
 static MULTILINE_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([a-zA-Z0-9_]+)\s+---$").unwrap());
 /// The line that closes a multi-line parameter: `--- name`
@@ -36,7 +36,6 @@ pub struct CaretStreamProcessor {
     text: CaretText,
     ui: Arc<dyn AgentUi>,
     hidden_tools: HiddenTools,
-    hidden: HiddenToolFilter,
     gate: ToolGate,
 }
 
@@ -50,9 +49,8 @@ impl CaretStreamProcessor {
         Self {
             text: CaretText::new(request_id),
             ui,
-            hidden: HiddenToolFilter::new(hidden_tools.clone()),
+            gate: ToolGate::new(registry, hidden_tools.clone()),
             hidden_tools,
-            gate: ToolGate::new(registry),
         }
     }
 }
@@ -107,10 +105,7 @@ impl CaretStreamProcessor {
     /// Show `fragment` unless it belongs to a hidden tool, as far as the
     /// tool blocks before it allow
     fn emit_fragment(&mut self, fragment: DisplayFragment) -> Result<(), UIError> {
-        match self.hidden.apply(fragment) {
-            Some(fragment) => self.gate.emit(self.ui.as_ref(), fragment),
-            None => Ok(()),
-        }
+        self.gate.emit(self.ui.as_ref(), fragment)
     }
 
     fn emit_all(&mut self, fragments: Vec<DisplayFragment>) -> Result<(), UIError> {
@@ -316,7 +311,7 @@ impl CaretText {
             });
             self.state = ParserState::OutsideTool;
             self.line_start = true;
-        } else if let Some(captures) = MULTILINE_START.captures(line) {
+        } else if let Some(captures) = MULTILINE_START.captures(line.trim_start()) {
             self.state = ParserState::CollectingMultiline {
                 param_name: captures[1].to_string(),
                 first_line: true,

@@ -564,3 +564,139 @@ fn test_original_caret_issue_reproduction() -> Result<()> {
 
     Ok(())
 }
+
+/// The tool requests and the stored answer the caret dialect makes of `text`.
+fn extract(text: &str) -> Result<(Vec<crate::tools::ToolRequest>, String)> {
+    let response = LLMResponse {
+        content: vec![ContentBlock::new_text(text)],
+        usage: Usage::zero(),
+        rate_limit_info: None,
+        stop_reason: None,
+    };
+    let (requests, stored) = crate::tool_dialects::dialect_for(ToolSyntax::Caret)
+        .extract_requests(&response, 123, 0, &crate::tools::test_registry())?;
+    let stored = stored
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    Ok((requests, stored))
+}
+
+#[test]
+fn a_fence_line_inside_a_multiline_parameter_is_content() -> Result<()> {
+    let text = concat!(
+        "Writing the doc:\n",
+        "^^^write_file\n",
+        "project: test\n",
+        "path: syntax.md\n",
+        "content ---\n",
+        "A block:\n",
+        "^^^read_files\n",
+        "paths: [\n",
+        "a\n",
+        "]\n",
+        "^^^\n",
+        "The end.\n",
+        "--- content\n",
+        "^^^\n",
+    );
+    let (requests, stored) = extract(text)?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].name, "write_file");
+    assert_eq!(
+        requests[0].input["content"],
+        "A block:\n^^^read_files\npaths: [\na\n]\n^^^\nThe end."
+    );
+    assert_eq!(stored, text.trim_end());
+    Ok(())
+}
+
+#[test]
+fn fences_with_trailing_whitespace_open_and_close_a_block() -> Result<()> {
+    let text = "^^^read_files  \nproject: test\npaths: [\na.rs\n]\n^^^ \t\nAfter.";
+    let (requests, stored) = extract(text)?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].name, "read_files");
+    assert_eq!(requests[0].input["paths"], serde_json::json!(["a.rs"]));
+    // Text after the last block is cut off as after any read
+    assert_eq!(stored, text.strip_suffix("\nAfter.").unwrap());
+    Ok(())
+}
+
+/// A multi-line value never closed is ambiguous: the model may have
+/// forgotten its closing line, or meant the fence as content. Nothing runs,
+/// and the error names what is missing.
+#[test]
+fn an_unclosed_multiline_parameter_is_a_parse_error() {
+    let text = concat!(
+        "^^^write_file\n",
+        "project: test\n",
+        "path: a.txt\n",
+        "content ---\n",
+        "hello\n",
+        "^^^\n",
+        "More text.",
+    );
+    let error = extract(text).unwrap_err().to_string();
+    assert!(error.contains("'content'"), "{error}");
+    assert!(error.contains("'--- content'"), "{error}");
+}
+
+/// As in the XML syntax, the error stands for the whole answer: a complete
+/// block before it does not run either.
+#[test]
+fn an_unclosed_array_is_a_parse_error() {
+    let text = concat!(
+        "^^^read_files\nproject: test\npaths: [\na\n]\n^^^\n",
+        "^^^list_files\nproject: test\npaths: [\nsrc\n^^^\n",
+    );
+    let error = extract(text).unwrap_err().to_string();
+    assert!(error.contains("'paths'"), "{error}");
+    assert!(error.contains("']'"), "{error}");
+}
+
+/// Only the closing fence missing, all values complete: the block runs.
+#[test]
+fn a_block_without_its_closing_fence_runs() -> Result<()> {
+    let (requests, _) =
+        extract("^^^write_file\nproject: test\npath: a.txt\ncontent ---\nhi\n--- content\n")?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].input["content"], "hi");
+    Ok(())
+}
+
+/// At the output limit an open value is where the answer was cut off: the
+/// block is returned, and the agent records it as cut off, not run.
+#[test]
+fn an_open_value_at_the_output_limit_is_a_cut_off_block() -> Result<()> {
+    let response = LLMResponse {
+        content: vec![ContentBlock::new_text(
+            "^^^write_file\nproject: test\npath: a.txt\ncontent ---\nhal",
+        )],
+        usage: Usage::zero(),
+        rate_limit_info: None,
+        stop_reason: Some(llm::StopReason::OutputLimit),
+    };
+    let (requests, _) = crate::tool_dialects::dialect_for(ToolSyntax::Caret).extract_requests(
+        &response,
+        123,
+        0,
+        &crate::tools::test_registry(),
+    )?;
+    assert_eq!(requests.len(), 1);
+    Ok(())
+}
+
+/// A multi-line value keeps the blank lines it starts with.
+#[test]
+fn leading_blank_lines_of_a_multiline_parameter_are_kept() -> Result<()> {
+    let (requests, _) = extract(
+        "^^^write_file\nproject: test\npath: a.txt\ncontent ---\n\n\nbody\n--- content\n^^^\n",
+    )?;
+    assert_eq!(requests[0].input["content"], "\n\nbody");
+    Ok(())
+}

@@ -1761,6 +1761,7 @@ dependencies = [
  "glob",
  "ignore",
  "image",
+ "indexmap 2.14.0",
  "keepawake",
  "libc",
  "llm",

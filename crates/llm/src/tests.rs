@@ -1,3 +1,4 @@
+mod history_wire;
 mod responses_wire;
 
 use super::*;

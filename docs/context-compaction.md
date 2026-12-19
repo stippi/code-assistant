@@ -34,6 +34,20 @@ described in `docs/handoff.md`.
   (the smaller of the setting and the number the error names; none when it
   names none) and leaves the newest out, so its prefix still hits the
   prompt cache. A second rejection in a row fails the turn.
+- A model that takes no images at all does not compact:
+  OpenAI's "image_url is only supported by certain models", OpenRouter's
+  "No endpoints found that support image input", vLLM's "… is not a
+  multimodal model" / "At most 0 image(s) …", Ollama's "… does not support
+  image input" are `RecoveryAction::NoImageInput`. The same request goes
+  again with "[Image omitted: this model does not take images]" in place of
+  each image, and later images of the run (a screenshot, `view_images`, a
+  queued attachment) are left out right away, compaction and handoff
+  requests included. It is a projection of the request: the history keeps
+  the images. The user sees a transient status saying the images were left
+  out. A run remembers it only until it ends, so the next run tries images
+  again (also after a switch to a model that takes them). Rejected again
+  although the request carried no image, the turn fails with the
+  provider's error.
 - The check runs at the top of every loop iteration in
   `AgentRuntime::run_until_complete` (`crates/agent_core/src/runtime.rs`),
   **before** a pending user message is appended. A request that arrives

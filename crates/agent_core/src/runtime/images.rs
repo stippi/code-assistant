@@ -6,6 +6,8 @@ use llm::{ContentBlock, Message, MessageContent, ToolResultContent};
 
 /// Stands in for an image left out of a request.
 const OMITTED_IMAGE_NOTE: &str = "[Image omitted: the request reached the model's image limit]";
+/// Stands in for an image left out for a model that takes none.
+const NO_IMAGE_INPUT_NOTE: &str = "[Image omitted: this model does not take images]";
 
 /// Images in user attachments and tool results.
 pub(super) fn count_in_blocks(blocks: &[ContentBlock]) -> usize {
@@ -33,6 +35,16 @@ pub(super) fn count(messages: &[Message]) -> usize {
 /// Dropping from the end leaves the request's prefix, and with it the
 /// provider's prompt cache, untouched. Returns how many were dropped.
 pub(super) fn keep_first(messages: &mut [Message], keep: usize) -> usize {
+    replace_after(messages, keep, omitted_note)
+}
+
+/// Replaces every image with a note for a model that takes no images.
+/// Returns how many were left out.
+pub(super) fn leave_out_all(messages: &mut [Message]) -> usize {
+    replace_after(messages, 0, no_image_input_note)
+}
+
+fn replace_after(messages: &mut [Message], keep: usize, note: fn(usize) -> String) -> usize {
     let mut seen = 0;
     let mut dropped = 0;
     for message in messages {
@@ -44,7 +56,7 @@ pub(super) fn keep_first(messages: &mut [Message], keep: usize) -> usize {
                 ContentBlock::Image { .. } => {
                     seen += 1;
                     if seen > keep {
-                        *block = ContentBlock::new_text(OMITTED_IMAGE_NOTE);
+                        *block = ContentBlock::new_text(note(1));
                         dropped += 1;
                     }
                 }
@@ -54,7 +66,7 @@ pub(super) fn keep_first(messages: &mut [Message], keep: usize) -> usize {
                     seen += images.len();
                     if images.len() > available {
                         let omitted = images.len() - available;
-                        let text = format!("{}\n{}", content.text_content(), omitted_note(omitted));
+                        let text = format!("{}\n{}", content.text_content(), note(omitted));
                         *content =
                             ToolResultContent::with_images(text, images[..available].to_vec());
                         dropped += omitted;
@@ -72,6 +84,14 @@ fn omitted_note(count: usize) -> String {
         OMITTED_IMAGE_NOTE.to_string()
     } else {
         format!("[{count} images omitted: the request reached the model's image limit]")
+    }
+}
+
+fn no_image_input_note(count: usize) -> String {
+    if count == 1 {
+        NO_IMAGE_INPUT_NOTE.to_string()
+    } else {
+        format!("[{count} images omitted: this model does not take images]")
     }
 }
 
