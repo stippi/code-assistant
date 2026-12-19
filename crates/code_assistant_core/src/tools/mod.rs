@@ -16,6 +16,9 @@ pub mod mcp_auth;
 // Which MCP servers a session has on, and what a project's next session gets
 pub mod mcp_selection;
 
+// Each MCP server's connection, health and login state
+mod mcp_server_state;
+
 // The same for the built-in tool groups (browser, web, terminal, …)
 pub mod builtin_selection;
 
