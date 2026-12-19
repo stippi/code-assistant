@@ -41,7 +41,11 @@ interacting through the `write_stdin` tool. The design follows Codex's
   child a process-group leader so terminate/interrupt reap descendants.
   Output accumulates between reads in a `HeadTailBuffer` (1 MiB cap,
   keeps head + tail, counts omitted middle bytes). `collect_output`
-  waits for the yield window (early return + drain grace on exit).
+  waits for the yield window (early return + drain grace on exit); a
+  character, CRLF or escape sequence cut by a window's end is decoded with
+  the next window (`pty_session::decode`). `read_output` hands out the raw
+  bytes instead, for the blocking driver, and `kill_process_group` also
+  ends children a leader left behind.
 - **`PtySessionManager`**: id-keyed registry (random ids, LRU cap of 32,
   prefers evicting exited sessions). One per `SessionInstance`, handed
   to tools via `ToolServices`; dropping the manager terminates all
@@ -74,10 +78,10 @@ round-trip, a recurring source of stalls, is gone):
 - Alongside the live raw stream, the polling tools emit one sanitized
   plain `ToolOutput` chunk per window (the model result and what text
   frontends render). Text frontends (TUI, ACP) ignore the raw variant.
-- `PtySession::collect_output_with` (used by the classic blocking
-  `PtyCommandExecutor`) forwards raw chunks per poll window instead; the
-  returned result text is always sanitized (escapes stripped, CR/CRLF
-  normalized) for the LLM.
+- A blocking command streams the same way through its callback
+  (`StreamingCallback::on_terminal_output_chunk` for the raw bytes,
+  `on_output_chunk` for plain text every 200 ms); the returned result text
+  is always sanitized (escapes stripped, CR/CRLF normalized) for the LLM.
 - GPUI feeds the raw bytes into a display-only alacritty terminal in the
   `TerminalPool` (keyed by tool_id); the terminal card picks it up and
   renders live colored output. `Terminal::write_output` keeps a
@@ -85,19 +89,14 @@ round-trip, a recurring source of stalls, is gone):
   correctly. A cap (32) evicts the oldest display terminals into the
   styled-output cache, which the card uses for static colored rendering.
 - Classic blocking commands in GPUI run through
-  `command_executor::PtyCommandExecutor` (backend PTY, 5-minute
-  timeout), streaming the same way via
-  `StreamingCallback::on_terminal_output_chunk`. Since blocking commands
-  can never receive input, pagers are disabled for them
+  `command_executor::PtyCommandExecutor` on a backend PTY. Since blocking
+  commands can never receive input, pagers are disabled for them
   (`PAGER=cat`/`GIT_PAGER=cat`) so PTY-detecting tools like git don't
   hang waiting for a keypress; interactive sessions keep pagers enabled.
 - **Sandboxed blocking commands are no special case**: when restrictions
-  apply, `SandboxedCommandExecutor::execute_streaming` prepares its
-  seatbelt spec via `prepare_pty_spawn` and runs it through the same
-  shared `run_pty_streaming` path — identical streaming, terminal
-  lifecycle, and cancellation behavior as unsandboxed commands. (Only the
-  non-streaming `execute`, used by format-on-save, keeps a plain seatbelt
-  subprocess.)
+  apply, `SandboxedCommandExecutor` prepares its seatbelt spec via
+  `prepare_pty_spawn` and runs it through the same driver (see below):
+  on a PTY with a callback, on pipes without one (format-on-save).
 - The display terminal for a card is created **eagerly at spawn**, not on
   first output: both the blocking runner (via
   `StreamingCallback::on_terminal_attached`) and session mode emit a
@@ -131,19 +130,41 @@ round-trip, a recurring source of stalls, is gone):
 - The user's **Stop** of the whole run reaches a blocking command the same
   way: `should_continue` also turns false once the run's token
   (`ToolContext::cancellation`) is cancelled, and the streamer's
-  `StreamingCallback::stop_signal` wakes the executor mid-window, so it
-  interrupts the process at once (then drains output for up to 0.5 s) and
-  returns what it printed. The card's flag is still polled between the
-  2-second output windows. The result is marked `stopped` and tells the model the user
-  stopped the command. Only executors that poll `should_continue` can be
-  interrupted this way: the backend PTY executor and the sandboxed one on
-  macOS. `DefaultCommandExecutor` and the ACP terminal executor do not react,
-  so the agent loop abandons such a call 3 seconds after the stop
-  (`STOP_GRACE`).
+  `StreamingCallback::stop_signal` wakes the executor at once. The card's
+  flag is polled every 200 ms. The result is marked `stopped` and tells
+  the model the user stopped the command; `output` is what it printed
+  until then.
 - A `write_stdin` wait (up to 5 minutes for a poll) ends at the run's
   Stop with the output that arrived so far
   (`PtySession::collect_output_until`); the result says the user stopped
   the wait. The session itself keeps running — it is a background process
   by design, and only the terminal card's stop button (or a Ctrl-C sent by
   the agent) interrupts it. Session mode's initial 5-second wait in
-  `execute_command` does not watch the Stop.
+  `execute_command` ends at the Stop the same way: the process goes to
+  the background at once, and the result carries its `session_id`.
+
+## Commands that run to their end (blocking mode)
+
+Every executor behind blocking `execute_command` (and format-on-save, which
+calls `CommandExecutor::execute`) ends a command the same way:
+
+| | Local executors (`PtyCommandExecutor`, `DefaultCommandExecutor`, `SandboxedCommandExecutor`) | ACP client terminals (`ACPTerminalCommandExecutor`) |
+|---|---|---|
+| Runs on | `PtySession`: a PTY (with a callback for terminal cards) or plain pipes, stdin closed, its own process group | the client's terminal (`terminal/create`) |
+| Timeout | 5 minutes (`command_executor::DEFAULT_TIMEOUT`) | the same |
+| Timeout or Stop | Ctrl-C, up to 1 s to exit, then SIGKILL to the process group (also children that outlived the shell), up to 0.5 s for the last output | `terminal/kill`, `terminal/output`, `terminal/release` (each request limited to 1 s) |
+| Result | output so far, `CommandOutput::interruption` = `Timeout` / `Stop`; `execute_command` renders "Timed out after N s" / "Stopped by the user" | the same |
+| Call dropped | process group killed | `terminal/release` sent, which kills the command |
+| Exit by itself | result with exit code; background children it started keep running | the same; the terminal is released |
+| Output kept | first and last 8 MiB (`MAX_OUTPUT_BYTES`), a note `[... N bytes omitted ...]` in between; streaming to the card is complete | what the client keeps (1 MiB, the end), noted when it cut the start |
+| Decoding | a character split between reads stays whole, invalid bytes become U+FFFD | decoded by the client |
+
+The local executors share one loop, `command_executor::driver::run_to_end`;
+they differ only in the argv (seatbelt or not) and PTY vs pipes. The ACP
+executor cannot use it (the process lives in the client, which offers no
+interrupt and keeps the output itself) and shares the decision when to end
+a command, `command_executor::wait_for_interruption`. A stopped command
+returns well within the 3 seconds after which the agent loop abandons a
+tool (`STOP_GRACE` in `agent_core`). Sub-agents run commands through
+`DefaultCommandExecutor` (sandboxed when the policy asks for it) with the
+same callback, so the parent's Stop and the timeout reach them too.
