@@ -205,8 +205,13 @@ impl InputArea {
             .comments()
             .iter()
             .map(|c| {
-                let first_line = c
-                    .excerpt
+                // The selected words, else the first selected line.
+                let quoted = if c.quote.trim().is_empty() {
+                    &c.excerpt
+                } else {
+                    &c.quote
+                };
+                let first_line = quoted
                     .lines()
                     .map(str::trim)
                     .find(|l| !l.is_empty())
@@ -324,6 +329,7 @@ mod tests {
             on_message: false,
             on_file: false,
             excerpt: "x".into(),
+            quote: String::new(),
             text: text.into(),
         }
     }

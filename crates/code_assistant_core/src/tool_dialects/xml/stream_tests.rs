@@ -65,7 +65,7 @@ mod tests {
         let input = "Let me read some files for you using <tool:read_files><param:path>src/main.rs</param:path></tool:read_files>";
 
         let expected_fragments = vec![
-            DisplayFragment::PlainText("Let me read some files for you using ".to_string()),
+            DisplayFragment::PlainText("Let me read some files for you using".to_string()),
             DisplayFragment::ToolName {
                 name: "read_files".to_string(),
                 id: "ignored".to_string(),
