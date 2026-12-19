@@ -12,9 +12,14 @@ described in `docs/handoff.md`.
   with which prompt. The domain implementation is `TokenRatioCompaction`
   (`crates/code_assistant_core/src/plugins/compaction.rs`): it compacts once
   the last assistant turn's usage (input + cache write + cache read +
-  output) reaches 80% of the model's context window (catalog, provider
-  listing or the `context_token_limit` override; see the configuration
-  guide). An unknown limit disables compaction for the run.
+  output) reaches 80% of the model's context limit
+  (`ConfigurationSystem::context_limit`). That is the `context_token_limit`
+  override if the user set one, otherwise the model's context window
+  (catalog or provider listing) capped at a budget: 272k tokens for GPT
+  models, which charge more for input beyond that, 300k for Opus and Fable,
+  200k for all others. A model whose window is unknown gets its budget. A
+  model the configuration does not know at all (playback, injected test
+  providers) runs without compaction.
 - It also compacts once the next request would carry 90% of the image
   limit (prompt plus queued messages). Some providers reject requests with
   more images than that, wherever they sit in the history (Azure OpenAI:

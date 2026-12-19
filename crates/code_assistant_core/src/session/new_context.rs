@@ -89,6 +89,68 @@ impl NewContextCommand {
     }
 }
 
+/// A `/new` or `/handoff` message sent while the agent was running. It
+/// cannot join the queued message, which the running agent reads as part of
+/// its turn; it waits in a slot of its own until the run ends. Then it
+/// starts like a command sent to the idle session, or, if the run was
+/// stopped or failed, goes back to the composer.
+pub(crate) struct WaitingCommand {
+    message: String,
+    attachments: Vec<crate::persistence::DraftAttachment>,
+    run_ended: oneshot::Sender<EndedRun>,
+}
+
+/// A [`WaitingCommand`] whose run has ended.
+#[derive(Debug)]
+pub(crate) struct EndedRun {
+    pub(crate) message: String,
+    pub(crate) attachments: Vec<crate::persistence::DraftAttachment>,
+    /// Whether the run ended normally: neither stopped nor failed.
+    pub(crate) finished: bool,
+}
+
+impl WaitingCommand {
+    /// The command with the receiver that learns how the run ended. Dropping
+    /// the command unsettled (taken back for editing, session deleted)
+    /// closes the receiver.
+    pub(crate) fn new(
+        message: String,
+        attachments: Vec<crate::persistence::DraftAttachment>,
+    ) -> (Self, oneshot::Receiver<EndedRun>) {
+        let (run_ended, receiver) = oneshot::channel();
+        let command = Self {
+            message,
+            attachments,
+            run_ended,
+        };
+        (command, receiver)
+    }
+
+    /// The typed text, for the pending-message summary.
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Taken out of its slot by a caller that starts it itself; the
+    /// receiver closes.
+    pub(crate) fn into_ended(self, finished: bool) -> EndedRun {
+        EndedRun {
+            message: self.message,
+            attachments: self.attachments,
+            finished,
+        }
+    }
+
+    /// The run ended; `finished` says whether it ended normally.
+    pub(crate) fn settle(self, finished: bool) {
+        let _ = self.run_ended.send(EndedRun {
+            message: self.message,
+            attachments: self.attachments,
+            finished,
+        });
+    }
+}
+
 /// The hidden block appended to a `/handoff` message: the request to write
 /// the handoff prompt (see [`crate::injection`]).
 pub(crate) fn handoff_request() -> String {
