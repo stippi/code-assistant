@@ -187,7 +187,8 @@ The left column of a row shows the status glyph while the agent is busy or block
 (shield: approval, alert: failed, spinner: working, lock: elsewhere) and
 otherwise the git glyph: pull request open (green), draft (grey), merged
 (violet), closed (red), or a plain branch (violet). Clicking a pull request
-glyph opens it. The subtitle names the project, then the status, or the
+glyph opens it. The title wraps onto up to two lines and ends in an
+ellipsis after that. The subtitle names the project, then the status, or the
 branch with its pull request number and what the pull request waits for
 (checks failing, changes requested, approved). An unread row shows a dot
 before the date.
