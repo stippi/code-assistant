@@ -1,3 +1,5 @@
+mod responses_wire;
+
 use super::*;
 use crate::types::ToolDefinition;
 use crate::{AnthropicClient, LLMProvider, OpenAIClient};
@@ -48,6 +50,7 @@ impl TestCase {
                     cache_read_input_tokens: 0,
                 },
                 rate_limit_info: None,
+                stop_reason: None,
             },
         }
     }
@@ -98,6 +101,7 @@ impl TestCase {
                     cache_read_input_tokens: 0,
                 },
                 rate_limit_info: None,
+                stop_reason: None,
             },
         }
     }
@@ -1462,6 +1466,35 @@ async fn test_openai_content_filter_rejection_is_a_refusal_without_retry() -> Re
 async fn create_scripted_sse_server(
     replies: Vec<Vec<serde_json::Value>>,
 ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    create_scripted_server(replies, |event| match event["type"].as_str() {
+        Some(event_type) => format!("event: {event_type}\ndata: {event}\n\n"),
+        None => format!("data: {event}\n\n"),
+    })
+    .await
+}
+
+/// An endpoint that answers the n-th request with `replies[n]`, each event
+/// framed by `frame`, and records every request body.
+async fn create_scripted_server(
+    replies: Vec<Vec<serde_json::Value>>,
+    frame: fn(&serde_json::Value) -> String,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    create_scripted_server_with_body(replies, frame, axum::body::Body::from).await
+}
+
+/// A body that sends `text` and then neither ends nor sends anything else,
+/// like a model that is still writing.
+fn unending_body(text: String) -> axum::body::Body {
+    use futures_util::StreamExt;
+    let sent = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(text)]);
+    axum::body::Body::from_stream(sent.chain(futures_util::stream::pending()))
+}
+
+async fn create_scripted_server_with_body(
+    replies: Vec<Vec<serde_json::Value>>,
+    frame: fn(&serde_json::Value) -> String,
+    body: fn(String) -> axum::body::Body,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
     let replies = Arc::new(replies);
@@ -1480,17 +1513,12 @@ async fn create_scripted_sse_server(
                     .get(index)
                     .into_iter()
                     .flatten()
-                    .map(|event| {
-                        format!(
-                            "event: {}\ndata: {event}\n\n",
-                            event["type"].as_str().unwrap()
-                        )
-                    })
+                    .map(frame)
                     .collect();
                 axum::response::Response::builder()
                     .status(axum::http::StatusCode::OK)
                     .header("content-type", "text/event-stream")
-                    .body(axum::body::Body::from(sse))
+                    .body(body(sse))
                     .unwrap()
             }
         }),
@@ -1612,5 +1640,453 @@ async fn test_anthropic_failure_after_output_is_handed_over() -> Result<()> {
         .send_message(hello_request(), Some(&ignore_chunks()))
         .await?;
     assert_eq!(requests.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+fn chat_chunk(delta: serde_json::Value, finish_reason: Option<&str>) -> serde_json::Value {
+    json!({"object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]})
+}
+
+fn chat_answer(text: &str) -> Vec<serde_json::Value> {
+    vec![
+        chat_chunk(json!({"role": "assistant", "content": text}), None),
+        chat_chunk(json!({}), Some("stop")),
+    ]
+}
+
+/// An error object in a Chat Completions stream is a provider error: retried
+/// before output, handed to the agent loop after it.
+#[tokio::test]
+async fn test_chat_completions_stream_error_is_retried_like_an_http_error() -> Result<()> {
+    let failure = json!({"error": {"message": "The server had an error",
+        "type": "server_error", "param": null, "code": null}});
+    let (url, requests) = create_scripted_sse_server(vec![
+        vec![
+            chat_chunk(json!({"role": "assistant", "content": "Hel"}), None),
+            failure.clone(),
+        ],
+        chat_answer("Hello"),
+    ])
+    .await;
+    let mut client = crate::OpenAIClient::new("sk-test".into(), "gpt-4o".into(), url);
+    client.set_retry_policy(quick_retries());
+    let error = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await
+        .expect_err("left to the caller");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(error.is::<crate::retry::FailedAfterOutput>(), "{error:#}");
+    assert!(
+        matches!(
+            error.downcast_ref::<ApiError>(),
+            Some(ApiError::ServiceError(_))
+        ),
+        "{error:#}"
+    );
+
+    let (url, requests) =
+        create_scripted_sse_server(vec![vec![failure], chat_answer("Hello")]).await;
+    let mut client = crate::OpenAIClient::new("sk-test".into(), "gpt-4o".into(), url);
+    client.set_retry_policy(quick_retries());
+    let response = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await?;
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert!(matches!(&response.content[..], [ContentBlock::Text { text, .. }] if text == "Hello"));
+    Ok(())
+}
+
+fn vertex_chunk(text: &str) -> serde_json::Value {
+    json!({"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}]})
+}
+
+#[tokio::test]
+async fn test_vertex_stream_error_is_retried_like_an_http_error() -> Result<()> {
+    let failure = json!({"error": {"code": 503, "message": "The model is overloaded.",
+        "status": "UNAVAILABLE"}});
+    let (url, requests) = create_scripted_sse_server(vec![
+        vec![vertex_chunk("Hel"), failure.clone()],
+        vec![vertex_chunk("Hello")],
+    ])
+    .await;
+    let mut client = crate::VertexClient::new("key".into(), "gemini-test".into(), url);
+    client.set_retry_policy(quick_retries());
+    let error = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await
+        .expect_err("left to the caller");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(error.is::<crate::retry::FailedAfterOutput>(), "{error:#}");
+
+    let (url, requests) =
+        create_scripted_sse_server(vec![vec![failure], vec![vertex_chunk("Hello")]]).await;
+    let mut client = crate::VertexClient::new("key".into(), "gemini-test".into(), url);
+    client.set_retry_policy(quick_retries());
+    client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await?;
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+/// Ollama never retries; the error it streams arrives typed.
+#[tokio::test]
+async fn test_ollama_stream_error_is_a_provider_error() {
+    let (url, _) = create_scripted_server(
+        vec![vec![
+            json!({"message": {"role": "assistant", "content": "Hel"}, "done": false}),
+            json!({"error": "model runner has unexpectedly stopped"}),
+        ]],
+        |event| format!("{event}\n"),
+    )
+    .await;
+    let mut client = crate::OllamaClient::new("llama-test".into(), url);
+    let error = client
+        .send_message(hello_request(), Some(&ignore_chunks()))
+        .await
+        .expect_err("a stream error");
+    assert!(
+        matches!(error.downcast_ref::<ApiError>(), Some(ApiError::ServiceError(m)) if m.contains("unexpectedly stopped")),
+        "{error:#}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A callback that stops the stream keeps the answer so far
+// ---------------------------------------------------------------------------
+
+/// A callback that ends the stream once the text has said "STOP", like a
+/// text tool dialect after a complete tool block, and the text it saw.
+fn stopping_callback() -> (StreamingCallback, Arc<Mutex<String>>) {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let callback: StreamingCallback = Box::new({
+        let seen = seen.clone();
+        move |chunk: &StreamingChunk| {
+            if let StreamingChunk::Text(text) = chunk {
+                let mut seen = seen.lock().unwrap();
+                if seen.contains("STOP") {
+                    return Err(crate::StopStreaming::new("text after the tool block").into());
+                }
+                seen.push_str(text);
+            }
+            Ok(())
+        }
+    });
+    (callback, seen)
+}
+
+/// The text blocks of `response`, joined.
+fn response_text(response: &LLMResponse) -> String {
+    response
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every client ends the request when the callback says so, though the model
+/// is still writing, and returns what streamed until then (the refused chunk included, as the clients keep a
+/// chunk before they hand it on), without sending the request again.
+#[tokio::test]
+async fn test_every_client_stops_where_the_callback_says() -> Result<()> {
+    type Client = fn(String) -> Box<dyn LLMProvider>;
+    let anthropic = vec![
+        message_start(),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello STOP"}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " refused"}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " never"}}),
+    ];
+    let chat = vec![
+        chat_chunk(json!({"role": "assistant", "content": "Hello STOP"}), None),
+        chat_chunk(json!({"content": " refused"}), None),
+        chat_chunk(json!({"content": " never"}), None),
+    ];
+    let vertex = vec![
+        vertex_chunk("Hello STOP"),
+        vertex_chunk(" refused"),
+        vertex_chunk(" never"),
+    ];
+    let responses = vec![
+        json!({"type": "response.created", "response": {"id": "resp_1"}}),
+        json!({"type": "response.output_item.added",
+            "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hello STOP"}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": " refused"}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": " never"}),
+    ];
+    let ollama = vec![
+        json!({"message": {"role": "assistant", "content": "Hello STOP"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": " refused"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": " never"}, "done": false}),
+    ];
+
+    let cases: Vec<(&str, Vec<serde_json::Value>, Client)> = vec![
+        ("anthropic", anthropic, |url| {
+            Box::new(AnthropicClient::new("sk".into(), "claude-test".into(), url))
+        }),
+        ("chat completions", chat, |url| {
+            Box::new(crate::OpenAIClient::new("sk".into(), "gpt-4o".into(), url))
+        }),
+        ("vertex", vertex, |url| {
+            Box::new(crate::VertexClient::new(
+                "key".into(),
+                "gemini-test".into(),
+                url,
+            ))
+        }),
+        ("responses", responses, |url| {
+            Box::new(crate::OpenAIResponsesClient::new(
+                "sk".into(),
+                "gpt-5".into(),
+                url,
+            ))
+        }),
+    ];
+    for (name, events, client) in cases {
+        let (url, requests) = create_scripted_server_with_body(
+            vec![events.clone(), events],
+            |event| format!("data: {event}\n\n"),
+            unending_body,
+        )
+        .await;
+        let (callback, seen) = stopping_callback();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client(url).send_message(hello_request(), Some(&callback)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{name} reads on after the stop"))?;
+        assert_eq!(response_text(&response), "Hello STOP refused", "{name}");
+        assert_eq!(*seen.lock().unwrap(), "Hello STOP", "{name}");
+        assert_eq!(requests.lock().unwrap().len(), 1, "{name}");
+        assert_eq!(
+            response.stop_reason,
+            Some(StopReason::StoppedByCallback),
+            "{name}"
+        );
+    }
+
+    let (url, requests) =
+        create_scripted_server_with_body(vec![ollama], |event| format!("{event}\n"), unending_body)
+            .await;
+    let (callback, seen) = stopping_callback();
+    let mut client = crate::OllamaClient::new("llama-test".into(), url);
+    let request = client.send_message(hello_request(), Some(&callback));
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+        .await
+        .expect("ollama reads on after the stop")?;
+    assert_eq!(response_text(&response), "Hello STOP refused", "ollama");
+    assert_eq!(*seen.lock().unwrap(), "Hello STOP", "ollama");
+    assert_eq!(requests.lock().unwrap().len(), 1, "ollama");
+    assert_eq!(response.stop_reason, Some(StopReason::StoppedByCallback));
+    Ok(())
+}
+
+/// The answer "Hello", cut off at the output limit, as each provider sends
+/// it: streamed events and the non-streamed body.
+struct CutOffAnswer {
+    name: &'static str,
+    client: fn(String) -> Box<dyn LLMProvider>,
+    events: Vec<serde_json::Value>,
+    body: serde_json::Value,
+    /// NDJSON instead of server-sent events.
+    ndjson: bool,
+}
+
+fn cut_off_answers() -> Vec<CutOffAnswer> {
+    vec![
+        CutOffAnswer {
+            name: "anthropic",
+            client: |url| Box::new(AnthropicClient::new("sk".into(), "claude-test".into(), url)),
+            events: vec![
+                message_start(),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}}),
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 5}}),
+                json!({"type": "message_stop"}),
+            ],
+            body: json!({"id": "msg_1", "type": "message", "role": "assistant",
+                "model": "claude-test", "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "max_tokens",
+                "usage": {"input_tokens": 10, "output_tokens": 5}}),
+            ndjson: false,
+        },
+        CutOffAnswer {
+            name: "chat completions",
+            client: |url| Box::new(crate::OpenAIClient::new("sk".into(), "gpt-4o".into(), url)),
+            events: vec![
+                chat_chunk(json!({"role": "assistant", "content": "Hello"}), None),
+                chat_chunk(json!({}), Some("length")),
+            ],
+            body: json!({"choices": [{"index": 0,
+                    "message": {"role": "assistant", "content": "Hello"},
+                    "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}),
+            ndjson: false,
+        },
+        CutOffAnswer {
+            name: "vertex",
+            client: |url| {
+                Box::new(crate::VertexClient::new(
+                    "key".into(),
+                    "gemini-test".into(),
+                    url,
+                ))
+            },
+            events: vec![
+                vertex_chunk("Hello"),
+                json!({"candidates": [{"content": {"role": "model", "parts": [{"text": ""}]},
+                        "finishReason": "MAX_TOKENS"}],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5,
+                        "totalTokenCount": 15}}),
+            ],
+            body: json!({"candidates": [{"content": {"role": "model",
+                    "parts": [{"text": "Hello"}]}, "finishReason": "MAX_TOKENS"}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5,
+                    "totalTokenCount": 15}}),
+            ndjson: false,
+        },
+        CutOffAnswer {
+            name: "responses",
+            client: |url| {
+                Box::new(crate::OpenAIResponsesClient::new(
+                    "sk".into(),
+                    "gpt-5".into(),
+                    url,
+                ))
+            },
+            events: vec![
+                json!({"type": "response.created", "response": {"id": "resp_1"}}),
+                json!({"type": "response.output_item.added",
+                    "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
+                json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hello"}),
+                json!({"type": "response.output_item.done",
+                    "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Hello"}]}}),
+                json!({"type": "response.incomplete",
+                    "response": {"id": "resp_1", "status": "incomplete",
+                        "incomplete_details": {"reason": "max_output_tokens"}, "output": [],
+                        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}}),
+            ],
+            body: json!({"id": "resp_1", "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [{"type": "message", "id": "msg_1", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Hello"}]}],
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}),
+            ndjson: false,
+        },
+        CutOffAnswer {
+            name: "ollama",
+            client: |url| Box::new(crate::OllamaClient::new("llama-test".into(), url)),
+            events: vec![
+                json!({"message": {"role": "assistant", "content": "Hello"}, "done": false}),
+                json!({"message": {"role": "assistant", "content": ""}, "done": true,
+                    "done_reason": "length", "prompt_eval_count": 10, "eval_count": 5}),
+            ],
+            body: json!({"message": {"role": "assistant", "content": "Hello"}, "done": true,
+                "done_reason": "length", "prompt_eval_count": 10, "eval_count": 5}),
+            ndjson: true,
+        },
+    ]
+}
+
+/// Every client tells its caller that an answer was cut off at the output
+/// limit, streamed or not, and keeps the answer.
+#[tokio::test]
+async fn test_every_client_reports_the_output_limit() -> Result<()> {
+    for case in cut_off_answers() {
+        let frame: fn(&serde_json::Value) -> String = if case.ndjson {
+            |event| format!("{event}\n")
+        } else {
+            |event| match event["type"].as_str() {
+                Some(event_type) => format!("event: {event_type}\ndata: {event}\n\n"),
+                None => format!("data: {event}\n\n"),
+            }
+        };
+        let (url, _) = create_scripted_server(vec![case.events], frame).await;
+        let response = (case.client)(url)
+            .send_message(hello_request(), Some(&ignore_chunks()))
+            .await?;
+        assert_eq!(response_text(&response), "Hello", "{} streaming", case.name);
+        assert_eq!(
+            response.stop_reason,
+            Some(StopReason::OutputLimit),
+            "{} streaming",
+            case.name
+        );
+
+        let (url, _) = create_scripted_server(vec![vec![case.body]], |body| body.to_string()).await;
+        let response = (case.client)(url)
+            .send_message(hello_request(), None)
+            .await?;
+        assert_eq!(
+            response_text(&response),
+            "Hello",
+            "{} non-streaming",
+            case.name
+        );
+        assert_eq!(
+            response.stop_reason,
+            Some(StopReason::OutputLimit),
+            "{} non-streaming",
+            case.name
+        );
+    }
+    Ok(())
+}
+
+/// The first value of `key` in `value`, depth first.
+fn first_value<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|value| first_value(value, key))),
+        serde_json::Value::Array(items) => items.iter().find_map(|item| first_value(item, key)),
+        _ => None,
+    }
+}
+
+/// A tool call whose arguments did not parse (it was cut off at the output
+/// limit) goes back in a form each API takes: as the text the model wrote
+/// where arguments are text, as an empty object where the input must be an
+/// object, since a session can carry the call over to another provider.
+#[tokio::test]
+async fn test_every_client_resends_a_call_whose_arguments_did_not_parse() -> Result<()> {
+    const CUT: &str = r#"{"path": "a.txt", "content": "hel"#;
+    let request = LLMRequest {
+        messages: vec![
+            Message::new_user("Hi"),
+            Message::new_assistant_content(vec![ContentBlock::new_tool_use(
+                "call_1",
+                "write_file",
+                serde_json::Value::String(CUT.into()),
+            )]),
+            Message::new_user_content(vec![ContentBlock::new_tool_result("call_1", "Not run.")]),
+        ],
+        ..LLMRequest::default()
+    };
+    let expected = [
+        ("anthropic", "input", json!({})),
+        ("chat completions", "arguments", json!(CUT)),
+        ("vertex", "args", json!({})),
+        ("responses", "arguments", json!(CUT)),
+        ("ollama", "arguments", json!({})),
+    ];
+    for (case, (name, key, input)) in cut_off_answers().into_iter().zip(expected) {
+        assert_eq!(case.name, name);
+        let (url, requests) =
+            create_scripted_server(vec![vec![case.body]], |body| body.to_string()).await;
+        (case.client)(url)
+            .send_message(request.clone(), None)
+            .await?;
+        let body = requests.lock().unwrap()[0].clone();
+        assert_eq!(first_value(&body, key), Some(&input), "{name}: {body}");
+    }
     Ok(())
 }

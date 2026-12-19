@@ -794,11 +794,12 @@ impl SessionService {
         message: String,
         attachments: Vec<DraftAttachment>,
     ) -> Result<()> {
-        // Not queued: they are only accepted by an idle session.
+        // Not part of the running turn: they wait for it to end.
         if let Some(command) = NewContextCommand::parse(&message) {
             return self
-                .start_new_context(session_id, message, command, attachments, None)
-                .await;
+                .queue_new_context(session_id, message, command, attachments)
+                .await
+                .map(|_| ());
         }
         self.call_session(session_id.clone(), move |ctx| async move {
             send_or_queue_user_message_impl(&ctx, &session_id, &message, &attachments).await
@@ -878,10 +879,11 @@ impl SessionService {
         attachments: Vec<DraftAttachment>,
     ) -> Result<Option<String>> {
         ensure_not_a_transcript(&session_id)?;
-        ensure!(
-            NewContextCommand::parse(&message).is_none(),
-            "/new and /handoff can't be queued; wait for the agent to finish or stop it"
-        );
+        if let Some(command) = NewContextCommand::parse(&message) {
+            return self
+                .queue_new_context(session_id, message, command, attachments)
+                .await;
+        }
         self.call_session(session_id.clone(), move |ctx| async move {
             let content_blocks =
                 user_message_blocks(&ctx, &session_id, &message, &attachments).await?;
@@ -913,7 +915,42 @@ impl SessionService {
     /// stop is abandoned after a grace period, so a stuck tool does not keep
     /// the message waiting. Nothing is sent twice: a message the run
     /// answered before it stopped is no longer queued.
+    ///
+    /// A waiting `/new` or `/handoff` is taken out of its slot first, or the
+    /// stopped run would give it back to the composer. Whatever happens
+    /// here, it is then queued again: it waits for a run still going (the
+    /// one answering the queued message, or one that did not stop in time)
+    /// and starts in an idle session.
     pub async fn send_queued_message_now(&self, session_id: String) -> Result<()> {
+        let id = session_id.clone();
+        let command = self
+            .call_session(session_id.clone(), move |ctx| async move {
+                let manager = ctx.manager.lock().await;
+                let instance = manager
+                    .get_session(&id)
+                    .ok_or_else(|| anyhow!("Session {id} not found"))?;
+                let command = instance.waiting_command.lock().unwrap().take();
+                if command.is_some() {
+                    ctx.notify_session(
+                        &id,
+                        UiEvent::UpdatePendingMessage {
+                            message: instance.pending_summary(),
+                        },
+                    );
+                }
+                Ok(command)
+            })
+            .await?;
+        let sent = self.stop_and_send_queued_message(session_id.clone()).await;
+        if let Some(command) = command {
+            self.start_waiting_command(session_id, command.into_ended(true))
+                .await;
+        }
+        sent
+    }
+
+    /// The stop, wait and restart of [`Self::send_queued_message_now`].
+    async fn stop_and_send_queued_message(&self, session_id: String) -> Result<()> {
         self.request_stop(session_id.clone()).await?;
         let ended = tokio::time::timeout(SEND_NOW_WAIT, async {
             while self.is_session_busy(session_id.clone()).await? {
@@ -2866,6 +2903,7 @@ mod tests {
                     cache_read_input_tokens: 0,
                 },
                 rate_limit_info: None,
+                stop_reason: None,
             };
             Ok(Box::new(
                 MockLLMProvider::new(vec![Ok(response)]).streaming(),

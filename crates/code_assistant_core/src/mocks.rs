@@ -162,6 +162,7 @@ pub fn create_test_response(
         ],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     }
 }
 
@@ -170,6 +171,7 @@ pub fn create_test_response_text(text: &str) -> LLMResponse {
         content: vec![ContentBlock::new_text(text)],
         usage: Usage::zero(),
         rate_limit_info: None,
+        stop_reason: None,
     }
 }
 
