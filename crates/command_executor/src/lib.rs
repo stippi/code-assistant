@@ -2,21 +2,38 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 mod default_executor;
+mod driver;
+#[cfg(test)]
+mod executor_tests;
 mod pty_executor;
 mod sandboxed_executor;
 mod shell;
 pub use default_executor::DefaultCommandExecutor;
+pub use driver::{DEFAULT_TIMEOUT, wait_for_interruption};
 pub use pty_executor::PtyCommandExecutor;
 pub use sandboxed_executor::SandboxedCommandExecutor;
 pub use shell::{Shell, ShellKind, shell};
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct CommandOutput {
     pub success: bool,
     /// The process's exit code; `None` when it was killed by a signal,
     /// interrupted, or the backend reports no code.
     pub exit_code: Option<i32>,
     pub output: String,
+    /// Set when the command did not end by itself: it was ended at its
+    /// timeout or at a stop request, and `output` is what it printed until
+    /// then.
+    pub interruption: Option<Interruption>,
+}
+
+/// Why a command was ended before it finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interruption {
+    /// It ran longer than this timeout.
+    Timeout(std::time::Duration),
+    /// The caller asked to stop it (`StreamingCallback::should_continue`).
+    Stop,
 }
 
 impl CommandOutput {
@@ -26,6 +43,22 @@ impl CommandOutput {
             success: exit_code == Some(0),
             exit_code,
             output: output.into(),
+            interruption: None,
+        }
+    }
+
+    /// A process that was ended for `interruption`; never a success.
+    /// `exit_code` is what it reported when it went, if anything.
+    pub fn interrupted(
+        interruption: Interruption,
+        exit_code: Option<i32>,
+        output: impl Into<String>,
+    ) -> Self {
+        Self {
+            success: false,
+            exit_code,
+            output: output.into(),
+            interruption: Some(interruption),
         }
     }
 
@@ -69,17 +102,18 @@ pub trait StreamingCallback: Send + Sync {
         None
     }
 
-    /// Whether the command should keep running. A streaming executor polls
-    /// this between output windows; returning `false` makes it interrupt the
-    /// process (used by the UI's terminal-card stop button). Default `true`.
+    /// Whether the command should keep running. Executors poll this (see
+    /// [`wait_for_interruption`]); returning `false` makes them end the
+    /// command and return its output so far with [`Interruption::Stop`]
+    /// (used by the UI's terminal-card stop button and the run's Stop).
+    /// Default `true`.
     fn should_continue(&self) -> bool {
         true
     }
 
     /// Resolves when `should_continue` may have turned `false`, so an
-    /// executor waiting for output can poll it at once instead of at the
-    /// end of its window. Default: never; `should_continue` is still polled
-    /// between windows.
+    /// executor checks it at once instead of at its next poll. Default:
+    /// never; `should_continue` is still polled.
     fn stop_signal(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(std::future::pending())
     }

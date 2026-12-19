@@ -1830,9 +1830,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "libc",
  "process_env",
  "pty_session",
  "sandbox",
+ "tempfile",
  "tokio",
  "tracing",
 ]
