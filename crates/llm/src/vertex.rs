@@ -1110,6 +1110,8 @@ impl VertexClient {
         });
 
         let parts = match &message.content {
+            // An empty text part is no valid part (see below)
+            MessageContent::Text(text) if text.is_empty() => Vec::new(),
             MessageContent::Text(text) => vec![VertexPart {
                 text: Some(text.clone()),
                 inline_data: None,
@@ -1121,6 +1123,14 @@ impl VertexClient {
             MessageContent::Structured(blocks) => blocks
                 .iter()
                 .filter_map(|block| match block {
+                    // Reasoning without text or signature carries nothing
+                    // (interrupted streams, other providers) and is an empty
+                    // text part like the ones below
+                    ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                        ..
+                    } if thinking.is_empty() && signature.is_empty() => None,
                     ContentBlock::Thinking {
                         thinking,
                         signature,
@@ -1225,6 +1235,19 @@ impl VertexClient {
         };
 
         VertexMessage { role, parts }
+    }
+
+    /// The contents for `messages`. A message left without parts is left
+    /// out: the API rejects contents without parts.
+    fn convert_messages(
+        messages: &[Message],
+        tool_names: &std::collections::HashMap<String, String>,
+    ) -> Vec<VertexMessage> {
+        messages
+            .iter()
+            .map(|message| Self::convert_message(message, tool_names))
+            .filter(|message| !message.parts.is_empty())
+            .collect()
     }
 
     async fn send_with_retry(
@@ -1608,12 +1631,7 @@ impl LLMProvider for VertexClient {
             .collect();
 
         // Convert messages
-        contents.extend(
-            request
-                .messages
-                .iter()
-                .map(|message| Self::convert_message(message, &tool_names)),
-        );
+        contents.extend(Self::convert_messages(&request.messages, &tool_names));
 
         let vertex_request = VertexRequest {
             system_instruction: Some(SystemInstruction {
@@ -1627,28 +1645,32 @@ impl LLMProvider for VertexClient {
                 max_output_tokens: 65536,
                 response_mime_type: "text/plain".to_string(),
             }),
-            tools: request.tools.map(|tools| {
-                // The HAI/Hyperspace proxy accepts an intentionally mixed
-                // shape (empirically verified against gemini-3.5-flash):
-                //   - top-level request fields in snake_case
-                //     (`system_instruction`, `generation_config`)
-                //   - but the tool key in camelCase: `functionDeclarations`
-                // With snake_case `function_declarations` the proxy leaves the
-                // tool's `tool_type` oneof empty and the upstream rejects it
-                // ("tools[0].tool_type: required one_of ... must have one
-                // initialized field"). Google's own endpoint and the AI Core
-                // Vertex passthrough accept camelCase here too, so this is safe
-                // for every path.
-                vec![json!({
-                    "functionDeclarations": tools.into_iter().map(|tool| {
-                        json!({
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": sanitize_google_schema(&tool.parameters),
-                        })
-                    }).collect::<Vec<_>>()
-                })]
-            }),
+            // A request without tools names none
+            tools: request
+                .tools
+                .filter(|tools| !tools.is_empty())
+                .map(|tools| {
+                    // The HAI/Hyperspace proxy accepts an intentionally mixed
+                    // shape (empirically verified against gemini-3.5-flash):
+                    //   - top-level request fields in snake_case
+                    //     (`system_instruction`, `generation_config`)
+                    //   - but the tool key in camelCase: `functionDeclarations`
+                    // With snake_case `function_declarations` the proxy leaves the
+                    // tool's `tool_type` oneof empty and the upstream rejects it
+                    // ("tools[0].tool_type: required one_of ... must have one
+                    // initialized field"). Google's own endpoint and the AI Core
+                    // Vertex passthrough accept camelCase here too, so this is safe
+                    // for every path.
+                    vec![json!({
+                        "functionDeclarations": tools.into_iter().map(|tool| {
+                            json!({
+                                "name": tool.name,
+                                "description": tool.description,
+                                "parameters": sanitize_google_schema(&tool.parameters),
+                            })
+                        }).collect::<Vec<_>>()
+                    })]
+                }),
             tool_config: None,
         };
 

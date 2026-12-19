@@ -39,7 +39,7 @@ fn preserves_key_order() -> bool {
 /// Compare a request body with the expected one: byte for byte when key order
 /// is preserved (as in the app), else as JSON values.
 #[track_caller]
-fn assert_body(actual: &str, expected: &str) {
+pub(super) fn assert_body(actual: &str, expected: &str) {
     if preserves_key_order() {
         assert_eq!(actual, expected);
     } else {
@@ -64,7 +64,9 @@ fn answer_events() -> Vec<serde_json::Value> {
 
 /// An SSE endpoint that answers every request with `events` and keeps the
 /// raw request bodies.
-async fn sse_server(events: Vec<serde_json::Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+pub(super) async fn sse_server(
+    events: Vec<serde_json::Value>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let recorded = bodies.clone();
     let events = Arc::new(events);

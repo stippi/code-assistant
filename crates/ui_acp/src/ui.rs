@@ -1002,6 +1002,7 @@ impl UserInterface for ACPUserUI {
             | UiEvent::UserQuestionsResolved { .. }
             | UiEvent::SessionHandedOff { .. }
             | UiEvent::HandoffPrepared { .. }
+            | UiEvent::DraftReturned { .. }
             | UiEvent::HiddenToolCompleted
             | UiEvent::MessageEditReady { .. }
             | UiEvent::UpdateBranchInfo { .. }

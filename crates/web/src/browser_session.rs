@@ -12,8 +12,9 @@
 //!   agent session.
 
 use crate::browser::LaunchedBrowser;
-use crate::tab::{BrowserTimeouts, Tab};
+use crate::tab::{BrowserTimeout, BrowserTimeouts, Tab};
 use anyhow::Result;
+use chromiumoxide::cdp::browser_protocol::browser::GetVersionParams;
 use chromiumoxide::cdp::browser_protocol::network::CookieParam;
 use chromiumoxide::cdp::browser_protocol::target::{
     EventTargetCreated, EventTargetDestroyed, EventTargetInfoChanged, GetTargetsParams, TargetId,
@@ -23,9 +24,16 @@ use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task::JoinHandle;
+
+/// How often the heartbeat asks the browser whether it still answers.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// How long the browser may take to answer one heartbeat.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+/// Heartbeats in a row the browser may miss before it counts as stuck.
+const HEARTBEAT_MISSES: u32 = 2;
 
 /// A tab as listed for the model and shown in a browser panel.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -75,10 +83,56 @@ struct Shared {
     /// Tabs adopted but not yet returned by [`BrowserSession::sync_tabs`],
     /// whoever adopted them.
     unreported: Mutex<Vec<String>>,
+    /// Set once the connection to the browser is gone.
+    disconnected: Arc<AtomicBool>,
+    /// The browser stopped answering: it missed heartbeats, or a check
+    /// after a call that timed out.
+    unresponsive: AtomicBool,
 }
 
 impl Shared {
+    fn timeouts(&self) -> BrowserTimeouts {
+        *self.timeouts.lock().unwrap()
+    }
+
+    /// Run one call to the browser, giving up after `limit`. Waiting for
+    /// the browser handle counts too: a call stuck while holding it must
+    /// not stall the calls behind it.
+    async fn bounded<T>(
+        &self,
+        what: &'static str,
+        limit: Duration,
+        call: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        match tokio::time::timeout(limit, call).await {
+            Ok(result) => result,
+            Err(_) => Err(BrowserTimeout { what, after: limit }.into()),
+        }
+    }
+
+    /// Whether the browser answers a request for its version in time.
+    async fn ping(&self) -> bool {
+        if self.disconnected.load(Ordering::Relaxed) {
+            return false;
+        }
+        let ping = async {
+            let launched = self.launched.lock().await;
+            launched.browser.execute(GetVersionParams::default()).await
+        };
+        matches!(tokio::time::timeout(PING_TIMEOUT, ping).await, Ok(Ok(_)))
+    }
+
     async fn create_tab(&self, foreground: bool) -> Result<Arc<Tab>> {
+        let limit = self.timeouts().navigation;
+        self.bounded(
+            "opening a tab",
+            limit,
+            self.create_tab_unbounded(foreground),
+        )
+        .await
+    }
+
+    async fn create_tab_unbounded(&self, foreground: bool) -> Result<Arc<Tab>> {
         let page = self
             .launched
             .lock()
@@ -109,6 +163,12 @@ impl Shared {
     /// Adopt tabs the page opened and forget closed ones; adopted tabs are
     /// added to `unreported`.
     async fn sync_tabs(&self) -> Result<()> {
+        let limit = self.timeouts().command;
+        self.bounded("listing the tabs", limit, self.sync_tabs_unbounded())
+            .await
+    }
+
+    async fn sync_tabs_unbounded(&self) -> Result<()> {
         let _adopting = self.adopting.lock().await;
         let (pages, opened) = {
             let launched = self.launched.lock().await;
@@ -250,6 +310,20 @@ async fn track_tabs(shared: Arc<Shared>) -> Result<()> {
     Ok(())
 }
 
+/// Ask the browser every [`HEARTBEAT_INTERVAL`] whether it still answers,
+/// so a browser that crashed or hangs is noticed before the next call waits
+/// on it.
+async fn heartbeat(shared: Arc<Shared>) {
+    let mut misses = 0;
+    loop {
+        tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+        misses = if shared.ping().await { 0 } else { misses + 1 };
+        shared
+            .unresponsive
+            .store(misses >= HEARTBEAT_MISSES, Ordering::Relaxed);
+    }
+}
+
 /// One launched browser and its tabs, driven across many tool calls.
 pub struct BrowserSession {
     shared: Arc<Shared>,
@@ -265,6 +339,8 @@ pub struct BrowserSession {
     ephemeral: bool,
     /// Follows the tabs for [`watch_tabs`](Self::watch_tabs) (aborted on drop).
     tracker: JoinHandle<()>,
+    /// Checks that the browser still answers (aborted on drop).
+    heartbeat: JoinHandle<()>,
     /// The user has taken over; the agent keeps its hands off.
     user_control: AtomicBool,
     /// The user had control since the agent last asked.
@@ -274,6 +350,7 @@ pub struct BrowserSession {
 impl Drop for BrowserSession {
     fn drop(&mut self) {
         self.tracker.abort();
+        self.heartbeat.abort();
     }
 }
 
@@ -285,6 +362,7 @@ impl BrowserSession {
     ) -> Result<Self> {
         let ephemeral = matches!(config.profile, crate::browser::BrowserProfile::Ephemeral);
         let launched = LaunchedBrowser::launch(config).await?;
+        let disconnected = launched.disconnected();
         let shared = Arc::new(Shared {
             launched: AsyncMutex::new(launched),
             tabs: Mutex::new(Tabs::default()),
@@ -293,6 +371,8 @@ impl BrowserSession {
             changed: Arc::new(Notify::new()),
             adopting: AsyncMutex::new(()),
             unreported: Mutex::default(),
+            disconnected,
+            unresponsive: AtomicBool::new(false),
         });
         let tracker = tokio::spawn({
             let shared = shared.clone();
@@ -302,6 +382,7 @@ impl BrowserSession {
                 }
             }
         });
+        let heartbeat = tokio::spawn(heartbeat(shared.clone()));
         static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let session = Self {
             shared,
@@ -309,6 +390,7 @@ impl BrowserSession {
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             ephemeral,
             tracker,
+            heartbeat,
             user_control: AtomicBool::new(false),
             user_interlude: AtomicBool::new(false),
         };
@@ -336,12 +418,32 @@ impl BrowserSession {
         self.ephemeral
     }
 
-    /// Hand the browser to the user (`true`) or back to the agent.
-    pub fn set_user_control(&self, user: bool) {
-        self.user_control.store(user, Ordering::Relaxed);
+    /// Whether the browser still works: it is connected, and it answered
+    /// the last heartbeats.
+    pub fn is_responsive(&self) -> bool {
+        !self.shared.disconnected.load(Ordering::Relaxed)
+            && !self.shared.unresponsive.load(Ordering::Relaxed)
+    }
+
+    /// Ask the browser now whether it still answers, for a call that just
+    /// timed out: was the page slow, or is the whole browser stuck? A
+    /// browser that does not answer counts as unresponsive from now on.
+    pub async fn check_responsive(&self) -> bool {
+        let answered = self.shared.ping().await;
+        if !answered {
+            self.shared.unresponsive.store(true, Ordering::Relaxed);
+        }
+        answered
+    }
+
+    /// Hand the browser to the user (`true`) or back to the agent. Returns
+    /// whether control changed hands (`false` when it already was so).
+    pub fn set_user_control(&self, user: bool) -> bool {
+        let changed = self.user_control.swap(user, Ordering::Relaxed) != user;
         if user {
             self.user_interlude.store(true, Ordering::Relaxed);
         }
+        changed
     }
 
     /// Whether the user is controlling the browser right now.
@@ -417,8 +519,13 @@ impl BrowserSession {
             }
         }
         self.shared.changed.notify_one();
-        tab.page().clone().close().await?;
-        Ok(())
+        let limit = self.shared.timeouts().command;
+        self.shared
+            .bounded("closing a tab", limit, async {
+                tab.page().clone().close().await?;
+                Ok(())
+            })
+            .await
     }
 
     /// The open tabs with their location.
@@ -451,6 +558,7 @@ impl BrowserSession {
     /// still kills the process (via `kill_on_drop`) but skips the flush.
     pub async fn close(&self) {
         self.tracker.abort();
+        self.heartbeat.abort();
         self.shared.launched.lock().await.close().await;
     }
 }
@@ -710,5 +818,76 @@ impl BrowserSessionManager {
         for session in sessions {
             session.close().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BrowserLaunchConfig;
+
+    fn short_timeouts() -> BrowserTimeouts {
+        BrowserTimeouts {
+            command: Duration::from_secs(1),
+            navigation: Duration::from_secs(2),
+        }
+    }
+
+    #[cfg(unix)]
+    /// A frozen browser answers nothing. Listing its tabs gives up within
+    /// the limit instead of waiting forever, and the check that follows
+    /// finds the browser unresponsive.
+    #[tokio::test]
+    async fn a_frozen_browser_times_out_and_counts_as_unresponsive() {
+        let session = BrowserSession::open(BrowserLaunchConfig::default(), "test")
+            .await
+            .unwrap()
+            .with_timeouts(short_timeouts());
+        assert!(session.is_responsive());
+        assert!(session.check_responsive().await);
+        let pid = session
+            .shared
+            .launched
+            .lock()
+            .await
+            .browser
+            .get_mut_child()
+            .and_then(|child| child.inner.id())
+            .unwrap() as i32;
+
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        let start = Instant::now();
+        let error = session
+            .sync_tabs()
+            .await
+            .expect_err("the browser is frozen");
+        assert!(error.downcast_ref::<BrowserTimeout>().is_some(), "{error}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!session.check_responsive().await);
+        assert!(!session.is_responsive());
+
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+        session.close().await;
+    }
+
+    /// A browser that is gone counts as unresponsive without asking it.
+    #[tokio::test]
+    async fn a_closed_browser_counts_as_unresponsive() {
+        let session = BrowserSession::open(BrowserLaunchConfig::default(), "test")
+            .await
+            .unwrap();
+        session.close().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.is_responsive() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the lost connection is noticed");
+        assert!(!session.check_responsive().await);
     }
 }

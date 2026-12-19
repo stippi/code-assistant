@@ -73,10 +73,7 @@ impl ModelSelection {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)
+        atomic_file::write(path, serde_json::to_string_pretty(self)?.as_bytes())
             .with_context(|| format!("Failed to write {}", path.display()))
     }
 
@@ -298,5 +295,21 @@ mod tests {
             ModelSelection::load_from(&dir.path().join("missing.json")).unwrap(),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_replaces_the_file_instead_of_writing_into_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model-selection.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+
+        ModelSelection::default().save_to(&path).unwrap();
+
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), before);
+        assert!(ModelSelection::load_from(&path).unwrap().is_some());
     }
 }

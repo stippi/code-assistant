@@ -197,25 +197,29 @@ impl McpSection {
         .detach();
     }
 
-    /// Run the interactive OAuth login for `name` on a background thread, then
-    /// re-run tool discovery so its tools appear on success (or the error
-    /// shows on failure).
+    /// Run the interactive OAuth login for `name` through the core, which
+    /// joins a login already running for the server (e.g. a renewal waiting
+    /// in the browser), then re-run tool discovery so its tools appear on
+    /// success (or the error shows on failure).
     fn start_authentication(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(service) = cx
+            .try_global::<crate::Gpui>()
+            .and_then(|gpui| gpui.session_service())
+        else {
+            self.discovered.insert(
+                name,
+                DiscoveryState::Failed("Logging in is not available yet".to_string()),
+            );
+            cx.notify();
+            return;
+        };
         self.discovered
             .insert(name.clone(), DiscoveryState::Authenticating);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let server_name = name.clone();
             let result = cx
-                .background_spawn(async move {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    runtime.block_on(code_assistant_core::tools::mcp_auth::login_mcp_server(
-                        &server_name,
-                        None,
-                    ))
-                })
+                .background_spawn(async move { service.login_global_mcp_server(server_name).await })
                 .await;
             this.update(cx, |this, cx| match result {
                 // On success re-discover: the stored token now lets us list

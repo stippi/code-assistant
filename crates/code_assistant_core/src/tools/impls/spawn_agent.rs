@@ -121,80 +121,125 @@ impl ToolResult for SpawnAgentOutput {
 /// The spawn_agent tool launches a sub-agent with isolated context.
 pub struct SpawnAgentTool;
 
+/// `spawn_agent` without the `background` parameter, for a frontend that
+/// starts turns only on its client's prompt (ACP): there a background
+/// sub-agent's result could not start the turn that delivers it.
+pub struct ForegroundSpawnAgentTool;
+
+/// What the tool says about `background`, for frontends that offer it.
+const BACKGROUND_DESCRIPTION: &str = concat!(
+    "\n\nSet `background: true` to not wait for a sub-agent: the tool returns right away and the ",
+    "sub-agent's answer arrives later as a message starting with `[sub-agent #<id>]`. ",
+    "Meanwhile continue with other work, or end your turn if there is nothing else to do: ",
+    "the arriving result starts a new turn."
+);
+
+fn spawn_agent_spec(background: bool) -> ToolSpec {
+    let description = concat!(
+        "Spawns a sub-agent to execute a task with isolated context/history. ",
+        "The sub-agent runs independently and only the final answer is returned. ",
+        "Use this for exploratory or repetitive work that shouldn't pollute the main conversation history. ",
+        "Never use a sub-agent to just read files you already know you have to read and return their content verbatim, as this is both wasteful and expensive for the user. ",
+        "Instead read those files directly yourself. The most effective way of using sub-agents is when you are unsure which files to explore.\n\n",
+        "The sub-agent has the same tools as you: it can read, search, edit files and run commands. ",
+        "Multiple sub-agents spawned in one response run in parallel.\n\n",
+        "`workspace` decides where a sub-agent works:\n",
+        "- `shared` (default): in your working tree. Its edits land there right away. ",
+        "A file tool's change to a file that changed since that agent last read it fails, ",
+        "so no agent writes over changes it never saw; it reads the file again instead. ",
+        "Commands are not guarded: a formatter run over the project or a git command that resets files ",
+        "affects everyone in the tree. Fine for research and for writers you give separate parts of the code.\n",
+        "- `copy`: in a git project, in a worktree on a branch of its own, holding a copy of your working tree ",
+        "with your uncommitted work, build outputs and installed dependencies, so it can build and test right away ",
+        "without waiting for or disturbing your builds.\n",
+        "- `checkout`: like `copy`, but without files ignored by git. Use it when the copied build outputs ",
+        "or dependencies would get in the way, for example because they contain absolute paths to your tree.\n",
+        "With `copy` or `checkout`, nothing is applied to your working tree: the result names the branch holding ",
+        "the sub-agent's changes and the commands to review and apply them. Changes to ignored files stay in the worktree ",
+        "and are gone with it. Outside a git project there is no worktree: the sub-agent then works in your tree ",
+        "and the result says so."
+    );
+    let description = if background {
+        format!("{description}{BACKGROUND_DESCRIPTION}")
+    } else {
+        description.to_string()
+    };
+    let mut parameters_schema = json!({
+        "type": "object",
+        "properties": {
+            "instructions": {
+                "type": "string",
+                "description": "The instructions/task to give to the sub-agent"
+            },
+            "require_file_references": {
+                "type": "boolean",
+                "default": false,
+                "description": "If true, the sub-agent will be instructed to include exact file references with line ranges (e.g. `path/to/file.rs:10-20`)"
+            },
+            "background": {
+                "type": "boolean",
+                "default": false,
+                "description": "If true, don't wait for the sub-agent: its answer arrives later as a message."
+            },
+            "workspace": {
+                "type": "string",
+                "enum": ["shared", "copy", "checkout"],
+                "default": "shared",
+                "description": "Where the sub-agent works: `shared` in your working tree, `copy` in a worktree of its own holding a copy of your tree including ignored files, `checkout` in a worktree without ignored files."
+            }
+        },
+        "required": ["instructions"]
+    });
+    if !background && let Some(properties) = parameters_schema["properties"].as_object_mut() {
+        properties.remove("background");
+    }
+
+    ToolSpec {
+        name: "spawn_agent".into(),
+        description: description.into(),
+        parameters_schema,
+        annotations: None,
+        // Exclude sub-agent scopes to prevent nesting
+        capabilities: ToolSpec::capabilities(&[
+            capabilities::SCOPE_AGENT,
+            capabilities::SCOPE_AGENT_DIFF,
+        ]),
+        multiline_params: &[],
+        hidden: false,
+        title_template: Some("Running sub-agent"),
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for ForegroundSpawnAgentTool {
+    type Input = SpawnAgentInput;
+    type Output = SpawnAgentOutput;
+
+    fn spec(&self) -> ToolSpec {
+        spawn_agent_spec(false)
+    }
+
+    async fn execute<'a>(
+        &self,
+        context: &mut ToolContext<'a>,
+        input: &mut Self::Input,
+    ) -> Result<Self::Output> {
+        if input.background {
+            return Err(anyhow!(
+                "Background sub-agents are not available here; spawn it without `background`."
+            ));
+        }
+        SpawnAgentTool.execute(context, input).await
+    }
+}
+
 #[async_trait::async_trait]
 impl Tool for SpawnAgentTool {
     type Input = SpawnAgentInput;
     type Output = SpawnAgentOutput;
 
     fn spec(&self) -> ToolSpec {
-        let description = concat!(
-            "Spawns a sub-agent to execute a task with isolated context/history. ",
-            "The sub-agent runs independently and only the final answer is returned. ",
-            "Use this for exploratory or repetitive work that shouldn't pollute the main conversation history. ",
-            "Never use a sub-agent to just read files you already know you have to read and return their content verbatim, as this is both wasteful and expensive for the user. ",
-            "Instead read those files directly yourself. The most effective way of using sub-agents is when you are unsure which files to explore.\n\n",
-            "The sub-agent has the same tools as you: it can read, search, edit files and run commands. ",
-            "Multiple sub-agents spawned in one response run in parallel.\n\n",
-            "`workspace` decides where a sub-agent works:\n",
-            "- `shared` (default): in your working tree. Its edits land there right away. ",
-            "A file tool's change to a file that changed since that agent last read it fails, ",
-            "so no agent writes over changes it never saw; it reads the file again instead. ",
-            "Commands are not guarded: a formatter run over the project or a git command that resets files ",
-            "affects everyone in the tree. Fine for research and for writers you give separate parts of the code.\n",
-            "- `copy`: in a git project, in a worktree on a branch of its own, holding a copy of your working tree ",
-            "with your uncommitted work, build outputs and installed dependencies, so it can build and test right away ",
-            "without waiting for or disturbing your builds.\n",
-            "- `checkout`: like `copy`, but without files ignored by git. Use it when the copied build outputs ",
-            "or dependencies would get in the way, for example because they contain absolute paths to your tree.\n",
-            "With `copy` or `checkout`, nothing is applied to your working tree: the result names the branch holding ",
-            "the sub-agent's changes and the commands to review and apply them. Changes to ignored files stay in the worktree ",
-            "and are gone with it. Outside a git project there is no worktree: the sub-agent then works in your tree ",
-            "and the result says so.\n\n",
-            "Set `background: true` to not wait for a sub-agent: the tool returns right away and the ",
-            "sub-agent's answer arrives later as a message starting with `[sub-agent #<id>]`. ",
-            "Meanwhile continue with other work, or end your turn if there is nothing else to do: ",
-            "the arriving result starts a new turn."
-        );
-
-        ToolSpec {
-            name: "spawn_agent".into(),
-            description: description.into(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "instructions": {
-                        "type": "string",
-                        "description": "The instructions/task to give to the sub-agent"
-                    },
-                    "require_file_references": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "If true, the sub-agent will be instructed to include exact file references with line ranges (e.g. `path/to/file.rs:10-20`)"
-                    },
-                    "background": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "If true, don't wait for the sub-agent: its answer arrives later as a message."
-                    },
-                    "workspace": {
-                        "type": "string",
-                        "enum": ["shared", "copy", "checkout"],
-                        "default": "shared",
-                        "description": "Where the sub-agent works: `shared` in your working tree, `copy` in a worktree of its own holding a copy of your tree including ignored files, `checkout` in a worktree without ignored files."
-                    }
-                },
-                "required": ["instructions"]
-            }),
-            annotations: None,
-            // Exclude sub-agent scopes to prevent nesting
-            capabilities: ToolSpec::capabilities(&[
-                capabilities::SCOPE_AGENT,
-                capabilities::SCOPE_AGENT_DIFF,
-            ]),
-            multiline_params: &[],
-            hidden: false,
-            title_template: Some("Running sub-agent"),
-        }
+        spawn_agent_spec(true)
     }
 
     async fn execute<'a>(

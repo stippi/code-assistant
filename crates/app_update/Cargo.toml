@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+atomic_file = { path = "../atomic_file" }
 process_env = { path = "../process_env" }
 anyhow = "1.0"
 futures = "0.3"

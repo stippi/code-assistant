@@ -117,6 +117,8 @@
   later as a user message `[sub-agent #N] finished: …` (or `failed` / `cancelled`), which starts
   a turn when the session is idle and is queued otherwise (`SubAgentSink`,
   `SessionService::deliver_sub_agent_result`). Background agents end with the session.
+  ACP starts turns only on the client's prompt and has no sink, so there `spawn_agent` is
+  offered without `background` (`ForegroundSpawnAgentTool`, `FrontendTools::prompt_driven`).
 - [x] **Running sub-agents view**: `UiEvent::UpdateRunningSubAgents` lists the running agents
   (`#id`, title, activity, elapsed). GPUI shows them in a panel above the input, outside the
   scrolling conversation, with Open and Cancel (`main_screen/agents_panel.rs`); in the
@@ -187,7 +189,7 @@ Keep parameters intentionally small:
 - `instructions: string` (required)
 - `require_file_references: bool` (optional, default `false`)
   - If true, the implementation appends a static instruction suffix telling the sub-agent to include exact file references with line ranges.
-- `background: bool` (optional, default `false`): return right away, the answer arrives later.
+- `background: bool` (optional, default `false`, not offered under ACP): return right away, the answer arrives later.
 - `workspace: "shared" | "copy" | "checkout"` (optional, default `shared`): see phase 7.
 - The original `mode: "read_only" | "default"` is gone (phase 7).
 

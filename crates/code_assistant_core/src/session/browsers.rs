@@ -246,10 +246,26 @@ impl SessionBrowsers {
     }
 
     /// Hand the browser `key` to the user (`true`) or back to the agent.
-    pub fn set_user_control(&self, key: &BrowserKey, user: bool) -> Result<()> {
-        self.find(key)?.1.set_user_control(user);
+    /// Returns the notice that tells the agent, when control changed hands.
+    pub fn set_user_control(&self, key: &BrowserKey, user: bool) -> Result<Option<String>> {
+        use crate::session::monitor::{browser_handed_back_message, browser_taken_over_message};
+        let session = self.find(key)?.1;
+        let changed = session.set_user_control(user);
         self.changed.notify_one();
-        Ok(())
+        if !changed {
+            return Ok(None);
+        }
+        let notice = if user {
+            browser_taken_over_message(&key.profile)
+        } else {
+            let tabs = session.watch_tabs().borrow().clone();
+            let active = tabs.iter().find(|tab| tab.active);
+            browser_handed_back_message(
+                &key.profile,
+                active.map(|tab| (tab.id.as_str(), tab.url.as_str(), tab.title.as_str())),
+            )
+        };
+        Ok(Some(notice))
     }
 
     /// Watch tab `tab_id` (the active tab if `None`) of browser `key`, frames
@@ -504,10 +520,30 @@ mod tests {
             .unwrap();
         while !next().await[0].tabs[0].title.contains("Hello") {}
 
-        browsers
+        let notice = browsers
             .set_user_control(&agent_key("default"), true)
-            .unwrap();
+            .unwrap()
+            .expect("a notice when control changes hands");
+        assert!(
+            notice.starts_with("[browser taken over] default"),
+            "{notice}"
+        );
         while !next().await[0].user_control {}
+        assert_eq!(
+            browsers
+                .set_user_control(&agent_key("default"), true)
+                .unwrap(),
+            None,
+            "no notice when nothing changed"
+        );
+        let notice = browsers
+            .set_user_control(&agent_key("default"), false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            notice.starts_with("[browser handed back] default") && notice.contains("Hello"),
+            "the notice says what the tab shows: {notice}"
+        );
 
         browsers.agent().close_all().await;
         while !next().await.is_empty() {}

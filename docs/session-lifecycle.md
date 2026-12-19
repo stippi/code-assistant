@@ -65,9 +65,9 @@ session re-anchors at the top of the inbox.
 The rules are evaluated in two steps. `SessionManager::settle_inactive`
 applies what needs no lookup — inactivity, and a pull request already known
 to be merged — to every candidate in one write and asks the views to reload
-their list once. The wiring layers run it before the first listing, so a
-long-unused store does not paint a thousand rows that then settle one by
-one. `SessionService::sweep_lifecycle`, run by
+their list once. `backend::SessionBackend::start` runs it before the
+service handles its first command, so a long-unused store does not paint a
+thousand rows that then settle one by one. `SessionService::sweep_lifecycle`, run by
 `lifecycle::run_lifecycle_sweeper` at startup and every ten minutes while a
 frontend is open, calls it again and then handles the rest: it refreshes
 pull requests and runs the git merge checks outside the session lock and
@@ -143,9 +143,16 @@ are my sessions for project X" and is where settled sessions are found.
     project · feature/y
 ```
 
-**Inbox.** Every unsettled session, newest first by creation time,
-re-anchored only when a session is un-settled. Activity changes emphasis,
-not position. When nothing is left, a link leads to the projects view.
+**Inbox.** Every unsettled session. A session enters at the top, newest
+first by creation time; one the user un-settles enters at the top again.
+After that only the user moves a session, by dragging its row onto
+another; a line above or below the target shows where it lands. The order
+persists in `ui-settings.json` (`sidebar.inbox_order`,
+`sidebar/session_order.rs`); a session that leaves the inbox leaves the
+stored order. Until the first complete session listing has arrived (the
+session loaded at startup can come first), no session leaves it. Activity
+changes emphasis, not position. When nothing is
+left, a link leads to the projects view.
 
 **Projects.** A folder per project, holding all its sessions, settled ones
 receding, most recently updated first; five show before "Show more".
@@ -180,14 +187,15 @@ The left column of a row shows the status glyph while the agent is busy or block
 (shield: approval, alert: failed, spinner: working, lock: elsewhere) and
 otherwise the git glyph: pull request open (green), draft (grey), merged
 (violet), closed (red), or a plain branch (violet). Clicking a pull request
-glyph opens it. The subtitle names the project, then the status, or the
+glyph opens it. The title wraps onto up to two lines and ends in an
+ellipsis after that. The subtitle names the project, then the status, or the
 branch with its pull request number and what the pull request waits for
 (checks failing, changes requested, approved). An unread row shows a dot
 before the date.
 
 ## Deferred
 
-- Snooze, pinning and manual reordering of sessions.
+- Snooze and pinning of sessions.
 - Per-session opt-out from automatic settlement (un-settle covers the
   common case).
 - Only GitHub pull requests; GitLab and others show the branch alone.

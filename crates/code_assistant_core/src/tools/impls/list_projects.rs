@@ -33,8 +33,10 @@ impl Render for ListProjectsOutput {
             return "No projects available".to_string();
         }
 
+        let mut names: Vec<&String> = self.projects.keys().collect();
+        names.sort();
         let mut output = String::from("Available projects:\n");
-        for name in self.projects.keys() {
+        for name in names {
             output.push_str(&format!("- {name}\n"));
         }
 
@@ -120,5 +122,28 @@ mod tests {
         let rendered = output.render(&mut tracker);
         assert!(rendered.contains("Available projects:"));
         assert!(rendered.contains("- test-project"));
+    }
+
+    #[test]
+    fn projects_are_listed_by_name() {
+        let names = ["h", "a", "g", "b", "f", "c", "e", "d"];
+        let output = ListProjectsOutput {
+            projects: names
+                .iter()
+                .map(|name| {
+                    (
+                        name.to_string(),
+                        Project {
+                            path: std::path::PathBuf::from(name),
+                            format_on_save: None,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        assert_eq!(
+            output.render(&mut ResourcesTracker::new()),
+            "Available projects:\n- a\n- b\n- c\n- d\n- e\n- f\n- g\n- h\n"
+        );
     }
 }

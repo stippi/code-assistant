@@ -6,6 +6,7 @@ use super::super::PullRequestIntent;
 use super::super::avatar::avatar;
 use super::super::presentation::relative_time;
 use super::logic::ReviewOutcome;
+use crate::shared::tooltip::wrapping_tooltip;
 use chrono::{DateTime, Utc};
 use github::model::{Actor, ReviewState};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -197,7 +198,7 @@ pub fn review_badge(
             )
             .child(outcome.label())
             .when(stale, |el| {
-                el.tooltip(move |window, cx| Tooltip::new(stale_label.clone()).build(window, cx))
+                el.tooltip(move |window, cx| wrapping_tooltip(stale_label.clone(), window, cx))
             })
             .into_any_element(),
     )
