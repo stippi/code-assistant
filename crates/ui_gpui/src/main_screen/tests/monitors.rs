@@ -123,6 +123,8 @@ fn a_monitor_shows_while_the_agent_works(cx: &mut TestAppContext) {
     assert!(test.shows("monitors-panel-header"));
 }
 
+// The monitor's command is a POSIX shell line.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn the_panel_shows_events_and_recent_output_and_stops_a_monitor(cx: &mut TestAppContext) {
     let llm = MockLLMProvider::new(vec![Ok(create_test_response_text("Noted."))]);

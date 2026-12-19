@@ -135,9 +135,15 @@ impl MonitorsPanel {
                 };
                 match result {
                     Ok(Some(lines)) => {
+                        // Follow the output only while its end is in view:
+                        // someone reading further up stays there.
+                        let scroll = &panel.output_scroll;
+                        let at_end = scroll.offset().y <= -scroll.max_offset().y + px(1.);
+                        if output.lines.is_none() || at_end {
+                            scroll.scroll_to_bottom();
+                        }
                         output.lines = Some(lines);
                         output.fetched_at_lines = Some(lines_seen);
-                        panel.output_scroll.scroll_to_bottom();
                     }
                     // Ended meanwhile: the next update removes it.
                     Ok(None) => output.fetched_at_lines = Some(lines_seen),

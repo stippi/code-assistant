@@ -326,7 +326,8 @@ pub struct ActiveMonitorInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorEventSummary {
     pub at: chrono::DateTime<chrono::Utc>,
-    /// The message's last line: what the monitor printed most recently.
+    /// The last line the message carried; with lines left out, the monitor
+    /// printed more after it.
     pub text: String,
     /// How many lines the message carried (left-out ones included).
     pub lines: usize,
