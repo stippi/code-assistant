@@ -1388,8 +1388,11 @@ impl MainScreen {
                     .tooltip({
                         let description = option.description.clone();
                         move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(description.clone())
-                                .build(window, cx)
+                            crate::shared::tooltip::wrapping_tooltip(
+                                description.clone(),
+                                window,
+                                cx,
+                            )
                         }
                     })
                     .on_click(move |_, _, cx| {

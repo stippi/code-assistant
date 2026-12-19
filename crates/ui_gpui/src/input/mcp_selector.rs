@@ -15,6 +15,7 @@
 //! *Log in* button instead.
 
 use crate::shared::dismiss::{TriggerBounds, dismiss_layer};
+use crate::shared::tooltip::wrapping_tooltip;
 use code_assistant_core::ui::ui_events::{BuiltinToolToggle, McpServerHealth, McpServerToggle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, Size, switch::Switch};
@@ -327,7 +328,7 @@ impl Render for McpSelector {
                             .items_center()
                             .gap_1p5()
                             .tooltip(move |window, cx| {
-                                Tooltip::new(status_text.clone()).build(window, cx)
+                                wrapping_tooltip(status_text.clone(), window, cx)
                             })
                             .child(status_dot(dot_color))
                             .child(
