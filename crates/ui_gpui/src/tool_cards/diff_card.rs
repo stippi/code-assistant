@@ -158,7 +158,7 @@ impl ToolBlockRenderer for DiffCardRenderer {
             let diff_mode = card_ctx.write_file_diff_mode;
             let label: SharedString = if diff_mode { "diff" } else { "file" }.into();
             let btn_text_color = if diff_mode {
-                theme.accent
+                theme.primary
             } else {
                 header_text_color
             };
@@ -200,7 +200,7 @@ impl ToolBlockRenderer for DiffCardRenderer {
                     .hover(|s| s.bg(header_text_color.opacity(0.1)))
                     .text_size(rems(0.6875))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.accent)
+                    .text_color(theme.primary)
                     .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
                         view.copy_diff_selection(cx);
                         cx.stop_propagation();
