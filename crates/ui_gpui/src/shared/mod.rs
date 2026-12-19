@@ -2,6 +2,7 @@ pub mod assets;
 pub mod collapse_animation;
 pub mod context_breakdown;
 pub mod context_indicator;
+pub mod copied_tables;
 pub mod dismiss;
 pub mod dragged_file;
 pub mod file_icons;
