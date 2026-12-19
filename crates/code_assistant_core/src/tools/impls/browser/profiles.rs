@@ -354,7 +354,8 @@ fn record_login_in(root: &Path, profile: &str, url: &str) {
     };
     let _ = std::fs::create_dir_all(root);
     if let Ok(json) = serde_json::to_string_pretty(&meta) {
-        let _ = std::fs::write(meta_path_in(root, profile), json);
+        let _ =
+            crate::utils::file_utils::atomic_write(&meta_path_in(root, profile), json.as_bytes());
     }
 }
 

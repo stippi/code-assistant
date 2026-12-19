@@ -12,6 +12,7 @@ document-conversion = ["transmutation", "fs_explorer/document-conversion"]
 test-utils = []
 
 [dependencies]
+atomic_file = { path = "../atomic_file" }
 agent_core = { path = "../agent_core" }
 agent_orchestration = { path = "../agent_orchestration" }
 app_update = { path = "../app_update" }
@@ -46,6 +47,8 @@ notify = { version = "7", features = ["macos_fsevent"] }
 # explicitly instead of inheriting it by accident.
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+# Maps whose order reaches the model keep the order they were built in
+indexmap = { version = "2", features = ["serde"] }
 
 # YAML (de)serialization — used to parse SKILL.md frontmatter.
 # Maintained fork of the archived serde_yaml (see RUSTSEC-2025-0068).
@@ -103,12 +106,13 @@ axum = "0.7"
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 # The scripted GitHub transport pull request tests read through
 github = { path = "../github", features = ["test-utils"] }
-# An in-process MCP server for the `:mcp:<server>` scope tests
+# In-process MCP servers for the `:mcp:<server>` scope and registry tests
 rmcp = { version = "3.9", default-features = false, features = [
     "base64",
     "client",
     "server",
     "transport-child-process",
+    "transport-streamable-http-server",
 ] }
 # test-util enables the paused clock (`start_paused`) for timer tests
 tokio = { version = "1.48", features = ["full", "test-util"] }

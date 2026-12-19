@@ -321,8 +321,12 @@ fn a_comment_goes_to_the_agent_and_sits_below_its_line(cx: &mut TestAppContext) 
     arrive(&view, "a.rs", None, Some(&text(10, false)), cx);
     rows(&view, cx);
     view.update_in(cx, |view, window, cx| {
-        view.list.selection.begin("a.rs".into(), 2, false);
-        view.list.selection.extend(&"a.rs".into(), 4);
+        view.list
+            .selection
+            .begin("a.rs".into(), crate::diff::rows::TextPos::line(2), false);
+        view.list
+            .selection
+            .extend(&"a.rs".into(), crate::diff::rows::TextPos::line(4));
         view.list.selection.end();
         start_comment(view, window, cx);
     });
@@ -428,7 +432,9 @@ fn opening_the_comment_box_keeps_the_view_where_it_is(cx: &mut TestAppContext) {
     });
     rows(&view, cx);
     view.update_in(cx, |view, window, cx| {
-        view.list.selection.begin("a.rs".into(), 90, false);
+        view.list
+            .selection
+            .begin("a.rs".into(), crate::diff::rows::TextPos::line(90), false);
         view.list.selection.end();
         start_comment(view, window, cx);
     });
@@ -453,7 +459,9 @@ fn closing_the_comment_box_keeps_the_view_where_it_is(cx: &mut TestAppContext) {
     arrive(&view, "a.rs", None, Some(&text(200, false)), cx);
     rows(&view, cx);
     view.update_in(cx, |view, window, cx| {
-        view.list.selection.begin("a.rs".into(), 90, false);
+        view.list
+            .selection
+            .begin("a.rs".into(), crate::diff::rows::TextPos::line(90), false);
         view.list.selection.end();
         start_comment(view, window, cx);
     });

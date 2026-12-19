@@ -1700,9 +1700,10 @@ async fn the_user_can_take_control() {
         .unwrap();
     assert!(!session.user_in_control());
     assert!(!session.take_user_interlude());
-    session.set_user_control(true);
+    assert!(session.set_user_control(true), "changed hands");
     assert!(session.user_in_control());
-    session.set_user_control(false);
+    assert!(!session.set_user_control(true), "already the user's");
+    assert!(session.set_user_control(false));
     assert!(!session.user_in_control());
     assert!(session.take_user_interlude());
     assert!(!session.take_user_interlude(), "reported once");

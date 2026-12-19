@@ -804,12 +804,7 @@ impl GoalStore {
     }
 
     fn save_unlocked(&self, goals: &[Goal]) -> anyhow::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(goals)?)?;
-        std::fs::rename(&tmp, &self.path)?;
+        atomic_file::write(&self.path, serde_json::to_string_pretty(goals)?.as_bytes())?;
         Ok(())
     }
 

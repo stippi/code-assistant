@@ -489,9 +489,12 @@ impl Agent {
                 .insert(project_name, tree.to_string());
         }
 
-        // Load all available projects
+        // Load all available projects, in an order that does not change
+        // between runs (the list is part of the system prompt)
         let all_projects = self.project_manager.get_projects()?;
-        for project_name in all_projects.keys() {
+        let mut project_names: Vec<&String> = all_projects.keys().collect();
+        project_names.sort();
+        for project_name in project_names {
             if !self.app_state().available_projects.contains(project_name) {
                 self.app_state_mut()
                     .available_projects

@@ -20,12 +20,13 @@
 
 mod buffer;
 mod cursor_query;
+pub mod decode;
 mod manager;
 mod session;
 
 pub use buffer::{BufferedBytes, BufferedOutput, HeadTailBuffer};
 pub use manager::{DEFAULT_MAX_SESSIONS, PtySessionInfo, PtySessionManager};
 pub use session::{
-    CTRL_C, CollectedOutput, DEFAULT_MAX_BUFFER_BYTES, PtySession, PtySessionStatus,
+    CTRL_C, CollectedOutput, DEFAULT_MAX_BUFFER_BYTES, OutputRead, PtySession, PtySessionStatus,
     PtySpawnConfig, TerminalOutputSink, sanitize_terminal_output,
 };

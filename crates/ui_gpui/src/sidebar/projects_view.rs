@@ -9,6 +9,7 @@ use super::project_order;
 use super::project_picker::ProjectEntry;
 use super::session_item::Attention;
 use super::{SessionListItem, SessionSidebar, SessionSidebarEvent, render_hint};
+use crate::shared::tooltip::wrapping_tooltip;
 use code_assistant_core::persistence::ChatMetadata;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::tooltip::Tooltip;
@@ -398,7 +399,7 @@ impl SessionSidebar {
             .cursor_pointer()
             .when(visible, |el| {
                 el.hover(|s| s.bg(cx.theme().muted))
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .tooltip(move |window, cx| wrapping_tooltip(tooltip.clone(), window, cx))
             })
             .child(
                 gpui_kit::svg()

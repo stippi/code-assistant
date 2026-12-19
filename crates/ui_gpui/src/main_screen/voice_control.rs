@@ -3,6 +3,7 @@
 
 use super::MainScreen;
 use crate::Gpui;
+use crate::shared::tooltip::wrapping_tooltip;
 use code_assistant_core::voice::{TranscriptRole, VoiceActivity};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, Size};
@@ -78,7 +79,7 @@ impl MainScreen {
                     .text_xs()
                     .text_color(cx.theme().danger)
                     .child("Voice stopped")
-                    .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx)),
+                    .tooltip(move |window, cx| wrapping_tooltip(message.clone(), window, cx)),
             );
         }
         if active {
@@ -132,7 +133,7 @@ impl MainScreen {
                         )
                         .child(SharedString::from(label))
                         .tooltip(move |window, cx| {
-                            Tooltip::new(chip_tooltip.clone()).build(window, cx)
+                            wrapping_tooltip(chip_tooltip.clone(), window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.voice_transcript_open = !this.voice_transcript_open;

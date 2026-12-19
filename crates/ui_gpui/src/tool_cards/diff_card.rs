@@ -12,7 +12,7 @@ use super::diff_prepare::SectionLines;
 use super::{CardRenderContext, ToolBlockRenderer, ToolBlockStyle, animated_card_body};
 use crate::blocks::{BlockView, ToolUseBlock};
 use crate::diff::render::{added_row_colors, deleted_row_colors, diff_body_bg, render_diff_lines};
-use crate::diff::rows::{EndCallback, LineCallback, RowSelection};
+use crate::diff::rows::{EndCallback, PosCallback, RowSelection, Span};
 use crate::diff::syntax::DiffSyntax;
 use crate::shared::file_icons;
 use code_assistant_core::ui::ToolStatus;
@@ -270,7 +270,7 @@ impl ToolBlockRenderer for DiffCardRenderer {
             let selection = DiffCardSelection {
                 entity: cx.entity().downgrade(),
                 focus: card_ctx.diff_focus_handle.clone(),
-                range: card_ctx.diff_selection,
+                span: card_ctx.diff_selection.clone(),
                 color: theme.selection,
             };
 
@@ -367,8 +367,8 @@ impl ToolBlockRenderer for DiffCardRenderer {
 pub(crate) struct DiffCardSelection {
     entity: WeakEntity<BlockView>,
     focus: FocusHandle,
-    /// Inclusive flat-line range currently selected, if any.
-    range: Option<(usize, usize)>,
+    /// What is selected, in flat lines, if anything.
+    span: Option<Span>,
     color: Hsla,
 }
 
@@ -376,21 +376,33 @@ impl DiffCardSelection {
     /// The [`RowSelection`] for one section whose first row is flat line
     /// `base_line` and which has `row_count` rows.
     fn row_selection(&self, base_line: usize, row_count: usize) -> RowSelection {
+        // This section's part of the selection, in its own lines.
         let highlight = self
-            .range
-            .map(|(lo, hi)| {
-                let start = lo.max(base_line);
-                let end = hi.min(base_line + row_count.saturating_sub(1));
-                if row_count > 0 && start <= end {
-                    (start - base_line)..(end - base_line + 1)
-                } else {
-                    0..0
-                }
+            .span
+            .as_ref()
+            .and_then(|span| {
+                let start = span.lines.start.max(base_line);
+                let end = span.lines.end.min(base_line + row_count);
+                (start < end).then(|| Span {
+                    lines: start - base_line..end - base_line,
+                    // Columns belong to the first and last selected lines;
+                    // a section that holds neither shows its lines whole.
+                    columns: span.columns.map(|(first, last)| {
+                        (
+                            if start == span.lines.start { first } else { 0 },
+                            if end == span.lines.end {
+                                last
+                            } else {
+                                usize::MAX
+                            },
+                        )
+                    }),
+                })
             })
-            .unwrap_or(0..0);
+            .unwrap_or_default();
 
         let entity = self.entity.clone();
-        let on_start: LineCallback = {
+        let on_start: PosCallback = {
             let entity = entity.clone();
             let focus = self.focus.clone();
             Rc::new(move |line, window, cx: &mut App| {
@@ -400,7 +412,7 @@ impl DiffCardSelection {
                 }
             })
         };
-        let on_drag: LineCallback = {
+        let on_drag: PosCallback = {
             let entity = entity.clone();
             Rc::new(move |line, _window, cx| {
                 if let Some(view) = entity.upgrade() {

@@ -111,17 +111,79 @@ pub(crate) async fn open_browser(profile: &str, headful: bool) -> Result<Browser
         })
 }
 
+/// The browser for `profile`, when one is open and still works. A browser
+/// that crashed or stopped answering its heartbeat is closed and forgotten
+/// here, so the call does not wait on it; then the result is the notice
+/// that tells the model, once.
+pub(crate) async fn live_session(
+    manager: &BrowserSessionManager,
+    profile: &str,
+) -> std::result::Result<Option<Arc<BrowserSession>>, String> {
+    let Some(session) = manager.get_by_label(profile) else {
+        return Ok(None);
+    };
+    if session.is_responsive() {
+        return Ok(Some(session));
+    }
+    discard(manager, profile, session).await;
+    Err(format!(
+        "The browser for profile '{profile}' stopped responding, so it was closed. Its tabs \
+         are gone."
+    ))
+}
+
+/// Close a browser that stopped answering and forget it, so the next call
+/// opens a new one.
+async fn discard(manager: &BrowserSessionManager, profile: &str, session: Arc<BrowserSession>) {
+    tracing::warn!("browser: profile '{profile}' stopped responding, closing it");
+    if manager
+        .get_by_label(profile)
+        .is_some_and(|tracked| tracked.instance() == session.instance())
+    {
+        manager.remove_by_label(profile);
+    }
+    session.close().await;
+}
+
+/// Adopt the tabs the page opened, as [`BrowserSession::sync_tabs`] does.
+/// When that fails because the whole browser stopped answering, the browser
+/// is closed and the failure comes back as the output to return.
+pub(crate) async fn sync_or_discard(
+    manager: &BrowserSessionManager,
+    profile: &str,
+    session: &Arc<BrowserSession>,
+) -> std::result::Result<Vec<String>, BrowserOutput> {
+    match session.sync_tabs().await {
+        Ok(adopted) => Ok(adopted),
+        Err(error) if !session.check_responsive().await => {
+            discard(manager, profile, session.clone()).await;
+            Err(BrowserOutput::failure(
+                profile,
+                format!(
+                    "The browser for profile '{profile}' stopped responding ({error}), so it \
+                     was closed. Its tabs are gone. Call the tool again to open a new browser."
+                ),
+            ))
+        }
+        // The browser answers: a slow moment, not a stuck browser.
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
 /// Get the live browser for `profile`, opening one if none exists yet.
+/// With the notice of [`live_session`] when it replaces a dead one.
 pub(crate) async fn get_or_open(
     manager: &BrowserSessionManager,
     profile: &str,
-) -> Result<Arc<BrowserSession>> {
-    if let Some(session) = manager.get_by_label(profile) {
-        return Ok(session);
-    }
+) -> Result<(Arc<BrowserSession>, Option<String>)> {
+    let replaced = match live_session(manager, profile).await {
+        Ok(Some(session)) => return Ok((session, None)),
+        Ok(None) => None,
+        Err(notice) => Some(notice),
+    };
     let session = Arc::new(open_browser(profile, false).await?);
     manager.register(session.clone(), profile);
-    Ok(session)
+    Ok((session, replaced))
 }
 
 /// Which browser and tab a call targets. Flattened into every tool's input.
@@ -161,7 +223,7 @@ pub(crate) struct Resolved {
     adopted: Vec<String>,
     url_before: String,
     /// Said ahead of the output when the user had the browser since the
-    /// agent last used it.
+    /// agent last used it, or when it replaced a browser that died.
     user_interlude: Option<String>,
 }
 
@@ -174,19 +236,29 @@ impl Resolved {
         open: bool,
     ) -> std::result::Result<Self, BrowserOutput> {
         let profile = target.profile().to_string();
-        let session = if open {
+        let (session, replaced) = if open {
             get_or_open(manager, &profile).await.map_err(|e| {
                 BrowserOutput::failure(&profile, format!("Failed to open browser: {e}"))
             })?
         } else {
-            manager.get_by_label(&profile).ok_or_else(|| {
-                BrowserOutput::failure(
-                    &profile,
-                    format!(
-                        "No browser is open for profile '{profile}'. Use browser_navigate first."
-                    ),
-                )
-            })?
+            let session = live_session(manager, &profile)
+                .await
+                .map_err(|notice| {
+                    BrowserOutput::failure(
+                        &profile,
+                        format!("{notice} Use browser_navigate to open a new one."),
+                    )
+                })?
+                .ok_or_else(|| {
+                    BrowserOutput::failure(
+                        &profile,
+                        format!(
+                            "No browser is open for profile '{profile}'. Use browser_navigate \
+                             first."
+                        ),
+                    )
+                })?;
+            (session, None)
         };
         if session.user_in_control() {
             return Err(BrowserOutput::failure(
@@ -196,18 +268,21 @@ impl Resolved {
             ));
         }
         let user_interlude = session.take_user_interlude();
-        let adopted = session.sync_tabs().await.unwrap_or_default();
+        let adopted = sync_or_discard(manager, &profile, &session).await?;
         let tab = session
             .tab(target.tab_id.as_deref())
             .map_err(|e| BrowserOutput::failure(&profile, e.to_string()))?;
         let (url_before, title) = tab.location().await;
-        let user_interlude = user_interlude.then(|| {
-            format!(
-                "The user had control of the browser since your last browser action; tab {} now \
-                 shows {url_before} — {title}. Read the page again before acting on earlier refs.",
-                tab.id()
-            )
-        });
+        let user_interlude = user_interlude
+            .then(|| {
+                format!(
+                    "The user had control of the browser since your last browser action; tab {} \
+                     now shows {url_before} — {title}. Read the page again before acting on \
+                     earlier refs.",
+                    tab.id()
+                )
+            })
+            .or(replaced.map(|notice| format!("{notice} This is a new browser.")));
         Ok(Self {
             profile,
             session,

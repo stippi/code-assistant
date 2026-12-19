@@ -90,8 +90,11 @@ pub struct AiCoreProviderForm {
 impl AiCoreProviderForm {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let client_id_input = cx.new(|cx| InputState::new(window, cx).placeholder("client_id"));
-        let client_secret_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("client_secret"));
+        let client_secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("client_secret")
+                .masked(true)
+        });
         let token_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://...authentication.sap.hana.ondemand.com/oauth/token")
@@ -100,8 +103,12 @@ impl AiCoreProviderForm {
             InputState::new(window, cx)
                 .placeholder("https://api.ai.<region>.aws.ml.hana.ondemand.com/v2/inference")
         });
-        let service_key_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Paste service key JSON here..."));
+        // The service key holds the client secret.
+        let service_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste service key JSON here...")
+                .masked(true)
+        });
         let new_deployment_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("model-id"));
         let new_deployment_id_input =
@@ -503,7 +510,11 @@ impl Render for AiCoreProviderForm {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.service_key_input)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.service_key_input).mask_toggle()),
+                            )
                             .child(
                                 div()
                                     .id("apply-service-key")
@@ -546,11 +557,15 @@ impl Render for AiCoreProviderForm {
                 Input::new(&self.client_id_input).into_any_element(),
                 cx,
             ))
-            .child(self.form_row(
-                "Secret",
-                Input::new(&self.client_secret_input).into_any_element(),
-                cx,
-            ))
+            .child(
+                self.form_row(
+                    "Secret",
+                    Input::new(&self.client_secret_input)
+                        .mask_toggle()
+                        .into_any_element(),
+                    cx,
+                ),
+            )
             .child(self.form_row(
                 "Token URL",
                 Input::new(&self.token_url_input).into_any_element(),
@@ -728,6 +743,21 @@ mod tests {
             pick(form).update(cx, |state, cx| {
                 state.set_value(SharedString::from(text.to_string()), window, cx)
             });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_secret_is_masked_also_when_loaded_from_the_config(cx: &mut TestAppContext) {
+        let (form, cx) = form(cx);
+        let mut config = serde_json::Map::new();
+        config.insert("client_secret".into(), serde_json::json!("s3cret"));
+        form.update_in(cx, |form, window, cx| form.load_config(&config, window, cx));
+        form.read_with(cx, |form, cx| {
+            let secret = form.client_secret_input.read(cx);
+            assert!(secret.presentation().is_masked());
+            assert_eq!(secret.value(), "s3cret");
+            assert!(form.service_key_input.read(cx).presentation().is_masked());
+            assert!(!form.client_id_input.read(cx).presentation().is_masked());
         });
     }
 

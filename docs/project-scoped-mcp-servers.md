@@ -98,8 +98,10 @@ are built **per project** and cached by `tools::ConfigToolRegistry`:
   each keep their own registry — starting a run in one project does not
   invalidate, or relaunch the servers of, another.
 - A cache entry is validated by a fingerprint of `tools.json`,
-  `mcp-servers.json`, and the project's `.mcp.json` (all read raw, so a
-  changed environment alone does not rebuild). The provider is consulted at
+  `mcp-servers.json`, the project's `.mcp.json` (all read raw, so a
+  changed environment alone does not rebuild) and which OAuth token files
+  exist, and goes stale after a login completed in the app or a server
+  restart. The provider is consulted at
   the start of every agent run; an unchanged configuration returns the same
   `Arc`. A running agent keeps the registry it started with.
 - **Lifetimes are ownership-driven.** The cache and the MCP connection pool

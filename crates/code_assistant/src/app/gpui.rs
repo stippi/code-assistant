@@ -1,11 +1,10 @@
 use super::AgentRunConfig;
+use crate::session::SessionConfig;
 use crate::session::watcher::SessionWatcher;
-use crate::session::{SessionConfig, SessionManager};
 use anyhow::Result;
+use code_assistant_core::backend::SessionBackend;
 use code_assistant_core::session::event_stream::EventStream;
 use code_assistant_core::session::service::{AgentRuntimeOptions, SessionService};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
 pub fn run(config: AgentRunConfig) -> Result<()> {
@@ -44,47 +43,35 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
     // of every agent run (connecting configured MCP servers), so settings
     // edits apply on the next run without restarting the app.
     // GPUI renders `ask_question` prompts, so it offers the interactive tools.
+    // Until the registry is warmed (below), sessions get the built-in tools.
     let registry_provider = code_assistant_core::tools::ConfigToolRegistry::new_interactive();
-    let mut session_manager = SessionManager::new(
+    let mut session_manager = code_assistant_core::backend::session_manager(
+        &config,
         persistence,
         session_config_template,
-        config.model.clone(),
+        &registry_provider,
         code_assistant_core::tools::default_registry_for(true),
         events.clone(),
     );
-    session_manager.set_tool_registry_provider(registry_provider.as_provider());
+    // MCP server status and login prompts show in the Tools menu, which can
+    // also restart a server.
     registry_provider.set_event_stream(events.clone());
     session_manager.set_mcp_server_control(registry_provider.as_mcp_server_control());
-    if !config.model_pinned {
-        session_manager.follow_configured_default_model();
-    }
-    let multi_session_manager = Arc::new(Mutex::new(session_manager));
-    // Connecting configured MCP servers is async; it happens in the
-    // background on the backend runtime below, so neither the GUI nor the
-    // session service waits for it.
-    let manager_for_mcp = multi_session_manager.clone();
-    let registry_provider_for_warm = registry_provider.clone();
 
-    // Create the session command service. The GUI gets the handle; the
-    // worker runs on the backend tokio runtime below. The GUI consumes the
-    // broadcast stream (see ui_gpui's event bridge).
+    // The session command service. The GUI gets the handle; the worker runs
+    // on the backend tokio runtime below. The GUI consumes the broadcast
+    // stream (see ui_gpui's event bridge).
     #[cfg(feature = "voice")]
     let voice_events = events.clone();
     let update_events = events.clone();
-    let (service, service_worker) = SessionService::new(
-        multi_session_manager,
-        Arc::new(AgentRuntimeOptions {
-            record_path: config.record.clone(),
-            playback_path: config.playback.clone(),
-            fast_playback: config.fast_playback,
-            command_executor_factory: super::session_command_executor_factory(),
-            project_manager_factory:
-                code_assistant_core::session::service::default_project_manager_factory(),
-            llm_client_factory: None,
-            pull_requests: None,
-        }),
+    let backend = SessionBackend::new(
+        session_manager,
         events,
+        AgentRuntimeOptions::for_run(&config, super::session_command_executor_factory()),
+        config.model.clone(),
     );
+    let service = backend.service.clone();
+    let manager = backend.manager.clone();
     gui.set_session_service(service.clone());
 
     // Voice mode: a global voice agent over all sessions. Its worker runs
@@ -95,7 +82,11 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
             service.clone(),
             voice_events,
             super::voice::audio_factory(),
-            code_assistant_core::voice::default_connector_factory(),
+            if config.playback.is_some() {
+                code_assistant_core::session::playback::refusing_voice_connector_factory()
+            } else {
+                code_assistant_core::voice::default_connector_factory()
+            },
         );
         gui.set_voice_service(voice);
         worker
@@ -132,54 +123,7 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
         let runtime = tokio::runtime::Runtime::new().unwrap();
 
         runtime.block_on(async {
-            // Wakeup scheduler: lets agents arm timed continuations of their
-            // session (schedule_wakeup tool).
-            let wakeup_handle = code_assistant_core::session::spawn_wakeup_scheduler(
-                service.clone(),
-                Some(manager_for_mcp.lock().await.sleep_inhibitor()),
-            );
-            manager_for_mcp
-                .lock()
-                .await
-                .set_wakeup_handle(wakeup_handle);
-            // Background sub-agents report their results to the service.
-            manager_for_mcp
-                .lock()
-                .await
-                .set_sub_agent_sink(Arc::new(service.clone()));
-
-            // Monitors and background-job notifications: agents are told
-            // when something they started in the background has news.
-            let monitor_handle = code_assistant_core::session::MonitorHandle::new(
-                service.clone(),
-                Some(manager_for_mcp.lock().await.sleep_inhibitor()),
-            );
-            manager_for_mcp
-                .lock()
-                .await
-                .set_monitor_handle(monitor_handle);
-
-            // Idle handoff: long sessions left idle get a prepared
-            // `/new <prompt>` while the prompt cache is warm.
-            manager_for_mcp.lock().await.set_idle_handoff(
-                code_assistant_core::session::idle_handoff::spawn_idle_handoff(service.clone()),
-            );
-
-            // Lifecycle: pull requests stay current and finished sessions
-            // leave the inbox on their own (inactivity, merged branch).
-            tokio::spawn(
-                code_assistant_core::session::lifecycle::run_lifecycle_sweeper(service.clone()),
-            );
-
-            // Long-unused sessions settle before the first listing, in one
-            // write, so the sidebar does not paint them only to sweep them.
-            if let Err(e) = manager_for_mcp.lock().await.settle_inactive(
-                &code_assistant_core::session::lifecycle::LifecycleConfig::load(),
-                std::time::SystemTime::now(),
-            ) {
-                tracing::warn!("Startup settlement failed: {e:#}");
-            }
-            let worker = tokio::spawn(service_worker);
+            let worker = backend.start().await;
             #[cfg(feature = "voice")]
             tokio::spawn(voice_worker);
             if let Some(update_worker) = update_worker {
@@ -192,49 +136,9 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
             // meanwhile asks the same provider, which finishes this build
             // and hands out the same registry; later runs re-consult it, so
             // settings edits apply without restarting the app.
-            {
-                let manager = manager_for_mcp.clone();
-                tokio::spawn(async move {
-                    let warmed = registry_provider_for_warm.current().await;
-                    manager.lock().await.set_tool_registry(warmed);
-                });
-            }
-
-            // Goal controller: while the app is open, drives the sessions'
-            // user-set durable goals (/goal) one bounded turn at a time. The
-            // verdicts come from an LLM evaluator on the configured model;
-            // without a usable provider the goals simply stay parked. Built
-            // in the background, like the registry: the first listing does
-            // not need it.
-            let goal_service = service.clone();
-            let goal_model = config.model.clone();
             tokio::spawn(async move {
-                match llm::factory::create_llm_client_from_model(
-                    &goal_model,
-                    None,
-                    None,
-                    false,
-                    None,
-                )
-                .await
-                {
-                    Ok(provider) => {
-                        code_assistant_core::goals::spawn_goal_controller(
-                            code_assistant_core::goals::GoalController::with_stores(
-                                goal_service,
-                                code_assistant_core::goals::default_goals_path(),
-                                code_assistant_core::goals::default_waits_path(),
-                                Arc::new(code_assistant_core::goals::LlmGoalEvaluator::new(
-                                    provider,
-                                )),
-                            ),
-                            std::time::Duration::from_secs(30),
-                        );
-                    }
-                    Err(e) => {
-                        warn!("goal controller disabled (no evaluator provider): {e:#}");
-                    }
-                }
+                let warmed = registry_provider.current().await;
+                manager.lock().await.set_tool_registry(warmed);
             });
 
             startup(&service, &gui_for_thread, task).await;
