@@ -493,7 +493,7 @@ impl ModelsSection {
             Some(value) => match value.replace(['_', ','], "").parse::<u32>() {
                 Ok(limit) => Some(limit),
                 Err(_) => {
-                    editor.error = Some(format!("Context window '{value}' is not a number"));
+                    editor.error = Some(format!("Context limit '{value}' is not a number"));
                     cx.notify();
                     return;
                 }
@@ -886,7 +886,7 @@ impl ModelsSection {
                 cx,
             ))
             .child(row(
-                "Context window",
+                "Context limit",
                 Input::new(&editor.context_limit)
                     .with_size(Size::Small)
                     .into_any_element(),
