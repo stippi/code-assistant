@@ -1693,8 +1693,12 @@ impl Render for MainScreen {
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Get current chat state from global Gpui
-
+        // Get current chat state from global Gpui. Whether the listing
+        // arrived is read first: the listing is stored before the flag, so a
+        // set flag vouches for the sessions read after it.
+        let sessions_loaded = cx
+            .try_global::<Gpui>()
+            .is_some_and(|g| g.chat_sessions_loaded());
         let (
             sessions,
             session_lifecycles,
@@ -1756,9 +1760,6 @@ impl Render for MainScreen {
             sidebar.set_persisted_projects(persisted_projects, cx);
         });
 
-        let sessions_loaded = cx
-            .try_global::<Gpui>()
-            .is_some_and(|g| g.chat_sessions_loaded());
         // Update project sidebar if needed
         if self.sessions != sessions
             || self.session_lifecycles != session_lifecycles
@@ -1772,7 +1773,7 @@ impl Render for MainScreen {
             self.current_session_id = current_session_id.clone();
 
             self.project_sidebar.update(cx, |sidebar, cx| {
-                sidebar.update_sessions(sessions.clone(), session_lifecycles, cx);
+                sidebar.update_sessions(sessions.clone(), session_lifecycles, sessions_loaded, cx);
                 sidebar.set_selected_session(current_session_id.clone(), cx);
             });
 
