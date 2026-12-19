@@ -66,6 +66,50 @@ fn a_draft_stays_while_its_reads_fail(cx: &mut TestAppContext) {
     assert_eq!(test.input_text(), "typed before");
 }
 
+// --- Returned messages ----------------------------------------------------
+
+fn returned(text: &str) -> UiEvent {
+    UiEvent::DraftReturned {
+        text: text.into(),
+        attachments: Vec::new(),
+    }
+}
+
+#[gpui_kit::test]
+fn a_returned_message_fills_the_empty_composer(cx: &mut TestAppContext) {
+    let mut test = MainScreenTest::new(cx);
+    test.view_session("a");
+    test.receive("a", returned("/handoff focus on tests"));
+
+    assert_eq!(test.input_text(), "/handoff focus on tests");
+    assert_eq!(
+        test.stores.drafts.stored("a").unwrap().message,
+        "/handoff focus on tests"
+    );
+}
+
+#[gpui_kit::test]
+fn a_returned_message_goes_in_front_of_typed_text(cx: &mut TestAppContext) {
+    let mut test = MainScreenTest::new(cx);
+    test.view_session("a");
+    test.type_text("typed since");
+    test.receive("a", returned("/handoff"));
+
+    assert_eq!(test.input_text(), "/handoff\n\ntyped since");
+}
+
+#[gpui_kit::test]
+fn a_message_returned_in_the_background_joins_its_draft(cx: &mut TestAppContext) {
+    let mut test = MainScreenTest::new(cx);
+    test.view_session("b");
+    test.type_text("left here");
+    test.view_session("a");
+    test.receive("b", returned("/handoff"));
+
+    test.view_session("b");
+    assert_eq!(test.input_text(), "/handoff\n\nleft here");
+}
+
 // --- Prepared handoffs ----------------------------------------------------
 
 #[gpui_kit::test]
