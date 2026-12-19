@@ -73,7 +73,8 @@ pub async fn run(verbose: bool, config: AgentRunConfig) -> Result<()> {
     // The registry provider rebuilds the tool set from the current
     // configuration at the start of every agent run, so settings edits
     // (e.g. adding an MCP server) apply on the next run without restarting.
-    let registry_provider = code_assistant_core::tools::ConfigToolRegistry::new();
+    // ACP starts turns only on the client's prompt: no background sub-agents.
+    let registry_provider = code_assistant_core::tools::ConfigToolRegistry::new_prompt_driven();
     let tool_registry = registry_provider.current().await;
     let events = code_assistant_core::session::event_stream::EventStream::new();
     let mut manager = SessionManager::new(

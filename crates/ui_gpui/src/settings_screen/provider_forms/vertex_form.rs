@@ -25,7 +25,11 @@ impl VertexProviderForm {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let base_url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/v1"));
-        let api_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("sk-..."));
+        let api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("sk-...")
+                .masked(true)
+        });
 
         Self {
             base_url_input,
@@ -133,11 +137,15 @@ impl Render for VertexProviderForm {
                 Input::new(&self.base_url_input).into_any_element(),
                 cx,
             ))
-            .child(self.form_row(
-                api_key_label,
-                Input::new(&self.api_key_input).into_any_element(),
-                cx,
-            ))
+            .child(
+                self.form_row(
+                    api_key_label,
+                    Input::new(&self.api_key_input)
+                        .mask_toggle()
+                        .into_any_element(),
+                    cx,
+                ),
+            )
             .child(
                 self.form_row(
                     "Auth",
@@ -161,5 +169,28 @@ impl Render for VertexProviderForm {
                         .child("* Leave empty to keep current key"),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn the_api_key_is_masked(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (form, cx) = cx.add_window_view(VertexProviderForm::new);
+        form.update_in(cx, |form, window, cx| {
+            form.api_key_input.update(cx, |state, cx| {
+                state.set_value(SharedString::from("sk-secret"), window, cx)
+            });
+        });
+        form.read_with(cx, |form, cx| {
+            let state = form.api_key_input.read(cx);
+            assert!(state.presentation().is_masked());
+            assert_eq!(state.value(), "sk-secret");
+            assert!(!form.base_url_input.read(cx).presentation().is_masked());
+        });
     }
 }

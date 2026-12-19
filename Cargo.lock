@@ -216,6 +216,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "atomic_file",
  "chrono",
  "fs2",
  "llm",
@@ -429,6 +430,7 @@ name = "app_update"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "atomic_file",
  "axum 0.7.9",
  "bytes",
  "futures",
@@ -741,6 +743,13 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
+name = "atomic_file"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "atspi"
@@ -1747,6 +1756,7 @@ dependencies = [
  "app_update",
  "async-channel",
  "async-trait",
+ "atomic_file",
  "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
@@ -6850,6 +6860,7 @@ version = "0.2.23"
 dependencies = [
  "anyhow",
  "async-trait",
+ "atomic_file",
  "axum 0.7.9",
  "base64 0.22.1",
  "bytes",
@@ -7196,6 +7207,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "atomic_file",
  "axum 0.8.9",
  "base64 0.22.1",
  "command_executor",
@@ -13027,7 +13039,6 @@ name = "web"
 version = "0.2.23"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum 0.7.9",
  "base64 0.22.1",
  "chromiumoxide",
