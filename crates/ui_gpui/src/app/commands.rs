@@ -202,6 +202,24 @@ impl Gpui {
         });
     }
 
+    /// Stop the running agent and answer the queued message right away: the
+    /// pending card's "Send now" button.
+    pub(crate) fn cmd_send_queued_message_now(&self, session_id: String) {
+        self.session_stop_requests
+            .lock()
+            .unwrap()
+            .insert(session_id.clone());
+        let Some(service) = self.session_service() else {
+            return;
+        };
+        let gpui = self.clone();
+        self.dispatch(async move {
+            if let Err(e) = service.send_queued_message_now(session_id).await {
+                gpui.display_error(format!("Failed to send the queued message now: {e:#}"));
+            }
+        });
+    }
+
     /// Interrupt (Ctrl-C) the `execute_command` terminal identified by
     /// `tool_id` — the terminal card's stop button. Works for both
     /// foreground (blocking) and background (session-mode) commands.
@@ -334,7 +352,7 @@ impl Gpui {
         let gpui = self.clone();
         self.dispatch(async move {
             match service
-                .queue_user_message(session_id.clone(), message, attachments)
+                .queue_user_message(session_id.clone(), message.clone(), attachments.clone())
                 .await
             {
                 Ok(pending) => {
@@ -342,7 +360,11 @@ impl Gpui {
                         gpui.push_event(UiEvent::UpdatePendingMessage { message: pending });
                     }
                 }
-                Err(e) => gpui.display_error(format!("Failed to queue message: {e:#}")),
+                Err(e) => {
+                    // The composer was cleared on send: give the message back.
+                    gpui.return_draft(&session_id, message, attachments);
+                    gpui.display_error(format!("Failed to queue message: {e:#}"));
+                }
             }
         });
     }

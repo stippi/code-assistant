@@ -46,6 +46,15 @@ impl RuntimeToolOutput {
         }
     }
 
+    /// The run was stopped while the tool still ran, and it did not finish
+    /// within the grace period, so the loop stopped waiting for it.
+    pub fn abandoned() -> Self {
+        Self {
+            state: ExecutionState::Started,
+            message: "The user stopped the run while this tool was still running, and it did not finish in time, so it was abandoned. Its outcome is unknown. Verify the state before retrying any side effects.".into(),
+        }
+    }
+
     pub fn failed(message: impl Into<String>) -> Self {
         Self {
             state: ExecutionState::Failed,

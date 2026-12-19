@@ -17,4 +17,5 @@ pub mod settings;
 pub mod spinner;
 pub mod text;
 pub mod theme;
+pub mod tooltip;
 pub mod ui_state;

@@ -5,9 +5,9 @@
 use super::super::avatar::avatar;
 use super::super::conversation::logic::ReviewerEntry;
 use super::super::conversation::{outcome_color, outcome_icon};
+use crate::shared::tooltip::wrapping_tooltip;
 use github::model::Label;
 use gpui_kit::component::ActiveTheme;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{AnyElement, App, Hsla, SharedString, div, prelude::*, px, rgb, svg};
 
 const AVATAR: f32 = 20.;
@@ -101,7 +101,7 @@ pub fn reviewer_avatars(entries: &[ReviewerEntry], cx: &App) -> AnyElement {
                             ),
                     )
                 })
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .tooltip(move |window, cx| wrapping_tooltip(tip.clone(), window, cx))
         }))
         .into_any_element()
 }

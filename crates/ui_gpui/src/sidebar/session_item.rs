@@ -1,13 +1,15 @@
 //! One session row in the sidebar.
 //!
-//! Two lines: the title, then the project (left out inside a project
-//! folder) and, when the session is not simply ready, what it is doing. Colour is reserved for rows that need the
+//! The title, wrapped onto up to two lines, then the project (left out
+//! inside a project folder) and, when the session is not simply ready, what
+//! it is doing. Colour is reserved for rows that need the
 //! user now (approval), that broke (failed), or that move (working). A ready
 //! session the user has not looked at since it changed is unread: its title
 //! stands out and a dot marks it. Everything else recedes.
 
 use crate::shared::spinner::spinner;
 use crate::shared::theme::merged_violet;
+use crate::shared::tooltip::wrapping_tooltip;
 use code_assistant_core::persistence::ChatMetadata;
 use code_assistant_core::session::instance::SessionActivityState;
 use code_assistant_core::session::lifecycle::{AwaitingUser, SessionLifecycle, SessionStatus};
@@ -499,7 +501,7 @@ impl Render for SessionListItem {
                                     ))
                                 })
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(tooltip.clone()).build(window, cx)
+                                    wrapping_tooltip(tooltip.clone(), window, cx)
                                 })
                                 .child(
                                     gpui_kit::svg()
@@ -520,8 +522,14 @@ impl Render for SessionListItem {
                     .gap(px(1.))
                     .child(
                         div()
+                            .debug_selector({
+                                let id = self.metadata.id.clone();
+                                move || format!("session-title-{id}")
+                            })
                             .w_full()
-                            .truncate()
+                            // Long names wrap once, then end in an ellipsis.
+                            .line_clamp(2)
+                            .text_ellipsis()
                             .text_xs()
                             .text_color(title_color)
                             .when(unread, |el| el.font_semibold())
