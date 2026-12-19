@@ -6,9 +6,9 @@ use crate::tools::core::{
 use crate::tools::parse::PathWithLineRange;
 use anyhow::{Result, anyhow};
 use fs_explorer::CodeExplorer;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Prefix each line of content with its line number.
@@ -73,7 +73,7 @@ pub struct LoadedFileContent {
 }
 
 // Custom deserializer for backward compatibility with old sessions
-// that stored loaded_files as HashMap<PathBuf, String>
+// that stored loaded_files as a map of path to String
 impl<'de> Deserialize<'de> for LoadedFileContent {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -144,7 +144,9 @@ impl<'de> Deserialize<'de> for LoadedFileContent {
 #[derive(Serialize, Deserialize)]
 pub struct ReadFilesOutput {
     pub project: String,
-    pub loaded_files: HashMap<PathBuf, LoadedFileContent>,
+    /// The files in the order they were read, which is the order they are
+    /// rendered in
+    pub loaded_files: IndexMap<PathBuf, LoadedFileContent>,
     pub failed_files: Vec<(PathBuf, String)>,
     /// If true, prefix each line with its line number when rendering
     #[serde(default)]
@@ -397,14 +399,15 @@ impl Tool for ReadFilesTool {
         let explorer = crate::config::explorer_for_scope(context.project_manager(), &input.project)
             .map_err(|e| anyhow!("Failed to resolve scope {}: {}", input.project, e))?;
 
-        let mut loaded_files = HashMap::new();
+        let mut loaded_files = IndexMap::new();
         let mut failed_files = Vec::new();
 
         // Parse each path string to extract line range information
         let root = explorer.root_dir();
         let mut requests = Vec::new();
         for path_str in input.paths.clone() {
-            match PathWithLineRange::parse(&path_str) {
+            // A file whose name only looks like `name:12` is read whole.
+            match PathWithLineRange::parse_preferring(&path_str, |path| root.join(path).is_file()) {
                 Ok(parsed) => requests.push((path_str, parsed)),
                 Err(e) => failed_files.push((PathBuf::from(path_str), e.to_string())),
             }
@@ -550,7 +553,7 @@ async fn read_mcp_resources(
 
     let mut output = ReadFilesOutput {
         project: input.project.clone(),
-        loaded_files: HashMap::new(),
+        loaded_files: IndexMap::new(),
         failed_files: Vec::new(),
         prefix_line_numbers: input.prefix_line_numbers,
         images: Vec::new(),
@@ -643,7 +646,7 @@ mod tests {
 
     #[test]
     fn test_loaded_file_content_deserialize_backward_compat() {
-        // Old format: just a string value in the HashMap
+        // Old format: just a string value in the map
         let old_json = r#"{
             "project": "test",
             "loaded_files": {
@@ -686,10 +689,53 @@ mod tests {
         assert!(output.prefix_line_numbers);
     }
 
+    /// A result renders its files in the order it holds them, also once
+    /// stored and loaded again.
+    #[test]
+    fn files_render_in_a_stable_order() {
+        let names = [
+            "h.rs", "a.rs", "g.rs", "b.rs", "f.rs", "c.rs", "e.rs", "d.rs",
+        ];
+        let output = ReadFilesOutput {
+            project: "p".to_string(),
+            loaded_files: names
+                .iter()
+                .map(|name| {
+                    (
+                        PathBuf::from(name),
+                        LoadedFileContent {
+                            content: format!("// {name}"),
+                            start_line: 1,
+                        },
+                    )
+                })
+                .collect(),
+            failed_files: Vec::new(),
+            prefix_line_numbers: false,
+            images: Vec::new(),
+        };
+        let rendered = output.render(&mut ResourcesTracker::new());
+        let order: Vec<&str> = rendered
+            .lines()
+            .filter_map(|line| line.strip_prefix(">>>>> FILE: "))
+            .collect();
+        assert_eq!(order, names);
+
+        let stored = serde_json::to_string(&output).unwrap();
+        for _ in 0..3 {
+            let loaded: ReadFilesOutput = serde_json::from_str(&stored).unwrap();
+            assert_eq!(loaded.render(&mut ResourcesTracker::new()), rendered);
+            assert_eq!(
+                loaded.render_for_ui(&mut ResourcesTracker::new()),
+                output.render_for_ui(&mut ResourcesTracker::new())
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_read_files_output_rendering() {
         // Create output with some test data
-        let mut loaded_files = HashMap::new();
+        let mut loaded_files = IndexMap::new();
         loaded_files.insert(
             PathBuf::from("test.txt"),
             LoadedFileContent {
@@ -928,7 +974,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_files_output_rendering_with_line_numbers() {
         // Create output with some test data
-        let mut loaded_files = HashMap::new();
+        let mut loaded_files = IndexMap::new();
         loaded_files.insert(
             PathBuf::from("test.txt"),
             LoadedFileContent {
@@ -958,7 +1004,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_files_output_rendering_with_line_numbers_and_offset() {
         // Create output simulating a line range read (lines 30-32)
-        let mut loaded_files = HashMap::new();
+        let mut loaded_files = IndexMap::new();
         loaded_files.insert(
             PathBuf::from("test.txt:30-32"),
             LoadedFileContent {
@@ -1230,6 +1276,28 @@ mod tests {
         );
         let canonical = dir.path().join("outside.txt").canonicalize().unwrap();
         assert_eq!(*mediator.asked.lock().unwrap(), vec![vec![canonical]]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_names_with_colons_are_read() {
+        let (dir, mut fixture) = outside_setup();
+        let project = dir.path().join("proj");
+        std::fs::write(project.join("12:30 notes.md"), "notes").unwrap();
+        std::fs::write(project.join("backup:2"), "literal").unwrap();
+        std::fs::write(project.join("backup"), "one\ntwo").unwrap();
+        let mut input = read_input(&["12:30 notes.md", "backup:2", "inside.txt:1"]);
+
+        let output = ReadFilesTool
+            .execute(&mut fixture.context(), &mut input)
+            .await
+            .unwrap();
+
+        assert!(output.failed_files.is_empty(), "{:?}", output.failed_files);
+        let content = |path: &str| output.loaded_files[&PathBuf::from(path)].content.clone();
+        assert_eq!(content("12:30 notes.md"), "notes");
+        assert_eq!(content("backup:2"), "literal");
+        assert_eq!(content("inside.txt:1"), "inside");
     }
 
     #[tokio::test]

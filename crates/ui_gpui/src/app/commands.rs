@@ -327,16 +327,11 @@ impl Gpui {
     pub(crate) fn cmd_goal_command(&self, session_id: String, args: String) {
         let gpui = self.clone();
         self.dispatch(async move {
-            let message = code_assistant_core::goal_commands::GoalCommand::parse(&args)
-                .and_then(|command| {
-                    code_assistant_core::goal_commands::run_goal_command_now(
-                        &code_assistant_core::goals::default_goals_path(),
-                        &session_id,
-                        &command,
-                    )
-                })
-                .unwrap_or_else(|error| format!("/goal: {error:#}"));
-            gpui.display_status(message);
+            gpui.display_status(code_assistant_core::goal_commands::goal_command_reply(
+                &code_assistant_core::goals::default_goals_path(),
+                &session_id,
+                &args,
+            ));
         });
     }
 
@@ -352,7 +347,7 @@ impl Gpui {
         let gpui = self.clone();
         self.dispatch(async move {
             match service
-                .queue_user_message(session_id.clone(), message, attachments)
+                .queue_user_message(session_id.clone(), message.clone(), attachments.clone())
                 .await
             {
                 Ok(pending) => {
@@ -360,7 +355,11 @@ impl Gpui {
                         gpui.push_event(UiEvent::UpdatePendingMessage { message: pending });
                     }
                 }
-                Err(e) => gpui.display_error(format!("Failed to queue message: {e:#}")),
+                Err(e) => {
+                    // The composer was cleared on send: give the message back.
+                    gpui.return_draft(&session_id, message, attachments);
+                    gpui.display_error(format!("Failed to queue message: {e:#}"));
+                }
             }
         });
     }

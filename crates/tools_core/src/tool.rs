@@ -1,6 +1,7 @@
 use super::render::Render;
 use super::result::ToolResult;
 use super::spec::ToolSpec;
+use crate::cancellation::RunCancellation;
 use crate::permissions::{
     PermissionDecision, PermissionMediator, PermissionRequest, PermissionRequestReason,
     ToolPermissions,
@@ -32,9 +33,34 @@ pub struct ToolContext<'a> {
     /// above. Tools downcast this to the concrete type they were registered
     /// with, keeping the context itself application-agnostic.
     pub extensions: Option<&'a mut (dyn std::any::Any + Send)>,
+    /// The run this invocation belongs to, when the caller can stop it. A
+    /// tool that waits long ends its wait once it is cancelled (see
+    /// [`Self::cancelled`]) and returns what it has; `None` means nobody
+    /// can stop the call.
+    pub cancellation: Option<RunCancellation>,
 }
 
 impl<'a> ToolContext<'a> {
+    /// Whether the run was stopped. Always `false` without a token.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(RunCancellation::is_cancelled)
+    }
+
+    /// Resolves once the run is stopped; never without a token. The future
+    /// owns its token, so it can be awaited next to work that borrows the
+    /// context (e.g. in `tokio::select!`).
+    pub fn cancelled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let cancellation = self.cancellation.clone();
+        async move {
+            match cancellation {
+                Some(cancellation) => cancellation.cancelled().await,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
     /// Downcast the application-specific extensions to a concrete type.
     pub fn extension<T: 'static>(&self) -> Option<&T> {
         self.extensions
@@ -162,6 +188,7 @@ mod escalation_tests {
             permission_handler: Some(&mediator),
             permissions: Some(&permissions),
             extensions: None,
+            cancellation: None,
         };
         let reason = || PermissionRequestReason::OutsideProject {
             access: FileAccess::Read,

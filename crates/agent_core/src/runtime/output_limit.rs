@@ -39,8 +39,11 @@ pub(super) fn cut_off_tool_call(
         ContentBlock::Text { text, .. } if !dialect.uses_native_tools() => {
             // Offsets are local to the text block they were parsed from, so
             // parse the last block alone to see where its last call ends.
+            // The stop reason goes along: a dialect may read a block left
+            // open differently in an answer that was cut off.
             let alone = LLMResponse {
                 content: vec![ContentBlock::new_text(text.clone())],
+                stop_reason: response.stop_reason.clone(),
                 ..Default::default()
             };
             let (in_block, _) = dialect

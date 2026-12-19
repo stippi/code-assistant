@@ -68,6 +68,26 @@ pub struct McpServerConnection {
     reconnect: Option<Reconnect>,
     /// Held while recovering, so concurrent failing calls reconnect once.
     recovering: tokio::sync::Mutex<()>,
+    /// Whether a recovery waits for the [`Reauthorizer`] (the user's login,
+    /// minutes): [`Renewal::Never`] does not wait for that.
+    logging_in: tokio::sync::watch::Sender<bool>,
+}
+
+/// Marks a login in progress until dropped, also when the recovering call
+/// is cancelled during the login.
+struct LoggingIn<'a>(&'a tokio::sync::watch::Sender<bool>);
+
+impl<'a> LoggingIn<'a> {
+    fn start(flag: &'a tokio::sync::watch::Sender<bool>) -> Self {
+        flag.send_replace(true);
+        Self(flag)
+    }
+}
+
+impl Drop for LoggingIn<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 /// What reopening an HTTP session needs.
@@ -110,6 +130,16 @@ impl Kind {
     fn is_side_effect_free(self) -> bool {
         matches!(self, Kind::Listing | Kind::Read)
     }
+}
+
+/// Whether recovering a request's failed session may renew an expired login
+/// through the [`Reauthorizer`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Renewal {
+    Allowed,
+    /// Reopen the session with the stored credentials only; when the server
+    /// demands a login, fail with [`AuthorizationRequired`].
+    Never,
 }
 
 /// Why a single request attempt failed.
@@ -170,6 +200,7 @@ impl McpServerConnection {
             service: RwLock::new(Arc::new(service)),
             reconnect: None,
             recovering: tokio::sync::Mutex::new(()),
+            logging_in: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -321,12 +352,19 @@ impl McpServerConnection {
         &self.name
     }
 
-    /// All tools the server offers (follows pagination).
+    /// All tools the server offers (follows pagination). An HTTP session
+    /// that ended is reopened with the stored credentials, but an expired
+    /// login is never renewed: listing tools is what building a registry
+    /// does, possibly for a session that does not use the server. When the
+    /// server demands a login, this fails with [`AuthorizationRequired`].
     pub async fn list_tools(&self) -> Result<Vec<McpToolDescriptor>> {
-        tokio::time::timeout(CONNECT_TIMEOUT, self.current().list_all_tools())
-            .await
-            .with_context(|| format!("timeout listing tools of MCP server '{}'", self.name))?
-            .with_context(|| format!("failed to list tools of MCP server '{}'", self.name))
+        self.request(
+            "listing tools",
+            Kind::Listing,
+            Renewal::Never,
+            |service| async move { service.list_all_tools().await },
+        )
+        .await
     }
 
     /// Whether the server declared the `resources` capability in its
@@ -340,18 +378,33 @@ impl McpServerConnection {
     /// All resources the server lists (follows pagination), recovering the
     /// session like [`Self::request`].
     pub async fn list_resources(&self) -> Result<Vec<Resource>> {
-        self.request("listing resources", Kind::Listing, |service| async move {
-            service.list_all_resources().await
-        })
+        self.list_resources_with(Renewal::Allowed).await
+    }
+
+    pub(crate) async fn list_resources_with(&self, renewal: Renewal) -> Result<Vec<Resource>> {
+        self.request(
+            "listing resources",
+            Kind::Listing,
+            renewal,
+            |service| async move { service.list_all_resources().await },
+        )
         .await
     }
 
     /// All resource templates the server lists (follows pagination),
     /// recovering the session like [`Self::request`].
     pub async fn list_resource_templates(&self) -> Result<Vec<ResourceTemplate>> {
+        self.list_resource_templates_with(Renewal::Allowed).await
+    }
+
+    pub(crate) async fn list_resource_templates_with(
+        &self,
+        renewal: Renewal,
+    ) -> Result<Vec<ResourceTemplate>> {
         self.request(
             "listing resource templates",
             Kind::Listing,
+            renewal,
             |service| async move { service.list_all_resource_templates().await },
         )
         .await
@@ -364,11 +417,16 @@ impl McpServerConnection {
         tool: &str,
         arguments: Option<JsonObject>,
     ) -> Result<CallToolResult> {
-        self.request(&format!("tool '{tool}'"), Kind::ToolCall, |service| {
-            let mut params = CallToolRequestParams::new(tool.to_string());
-            params.arguments = arguments.clone();
-            async move { service.call_tool(params).await }
-        })
+        self.request(
+            &format!("tool '{tool}'"),
+            Kind::ToolCall,
+            Renewal::Allowed,
+            |service| {
+                let mut params = CallToolRequestParams::new(tool.to_string());
+                params.arguments = arguments.clone();
+                async move { service.call_tool(params).await }
+            },
+        )
         .await
     }
 
@@ -378,6 +436,7 @@ impl McpServerConnection {
         self.request(
             &format!("reading resource '{uri}'"),
             Kind::Read,
+            Renewal::Allowed,
             |service| {
                 let params = ReadResourceRequestParams::new(uri);
                 async move { service.read_resource(params).await }
@@ -388,9 +447,15 @@ impl McpServerConnection {
 
     /// Send one request (`what` names it in errors). When an HTTP server's
     /// session fails at the transport, the connection is reopened
-    /// (re-authorizing if the login expired); the request is sent again when
-    /// that is safe for its [`Kind`].
-    async fn request<T, F, Fut>(&self, what: &str, kind: Kind, send: F) -> Result<T>
+    /// (re-authorizing if the login expired and `renewal` allows it); the
+    /// request is sent again when that is safe for its [`Kind`].
+    async fn request<T, F, Fut>(
+        &self,
+        what: &str,
+        kind: Kind,
+        renewal: Renewal,
+        send: F,
+    ) -> Result<T>
     where
         F: Fn(Arc<Service>) -> Fut,
         Fut: Future<Output = Result<T, ServiceError>>,
@@ -405,7 +470,7 @@ impl McpServerConnection {
         };
         // A request the server rejected for authorization cannot have run.
         let resend = kind.is_side_effect_free() || rejected_for_authorization(&error);
-        match self.recover(&service).await {
+        match self.recover(&service, renewal).await {
             Ok(Recovery::Reauthorized) => {}
             Ok(Recovery::Reconnected) if resend => {}
             Ok(Recovery::Reconnected) => {
@@ -449,13 +514,32 @@ impl McpServerConnection {
     }
 
     /// Reopen the session `failed` ran on, re-authorizing when the server
-    /// demands it. Only for HTTP servers (`reconnect` is set).
-    async fn recover(&self, failed: &Arc<Service>) -> Result<Recovery> {
+    /// demands it and `renewal` allows it. Only for HTTP servers
+    /// (`reconnect` is set).
+    async fn recover(&self, failed: &Arc<Service>, renewal: Renewal) -> Result<Recovery> {
         let reconnect = self
             .reconnect
             .as_ref()
             .context("this MCP server cannot reconnect")?;
-        let _recovering = self.recovering.lock().await;
+        let _recovering = match renewal {
+            Renewal::Allowed => self.recovering.lock().await,
+            // Wait for a reconnect (bounded by the connect timeout), not for
+            // a login the user may take minutes to complete.
+            Renewal::Never => {
+                let mut logging_in = self.logging_in.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = logging_in.wait_for(|running| *running) => {
+                        return Err(anyhow::Error::new(AuthorizationRequired {
+                            server: self.name.clone(),
+                            challenge: String::new(),
+                        })
+                        .context("a login for this server is in progress"));
+                    }
+                    guard = self.recovering.lock() => guard,
+                }
+            }
+        };
         if !Arc::ptr_eq(&self.current(), failed) {
             // Another call recovered while this one waited.
             return Ok(Recovery::Reconnected);
@@ -474,14 +558,21 @@ impl McpServerConnection {
                 Recovery::Reconnected
             }
             Err(error) if error.downcast_ref::<AuthorizationRequired>().is_some() => {
-                let Some(reauthorizer) = &reconnect.reauthorizer else {
+                let Some(reauthorizer) = reconnect
+                    .reauthorizer
+                    .as_ref()
+                    .filter(|_| renewal == Renewal::Allowed)
+                else {
                     return Err(error);
                 };
                 tracing::info!(
                     server = self.name,
                     "MCP server login expired; re-authorizing"
                 );
-                reauthorizer.reauthorize(&self.name).await?;
+                {
+                    let _logging_in = LoggingIn::start(&self.logging_in);
+                    reauthorizer.reauthorize(&self.name).await?;
+                }
                 self.replace(open().await?);
                 Recovery::Reauthorized
             }

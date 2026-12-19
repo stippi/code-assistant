@@ -6,12 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use web::{BrowserTimeouts, WebPage};
 
-// Input type for the web_fetch tool
+// Input type for the web_fetch tool. Unknown fields are ignored, such as a
+// `selectors` list in stored calls.
 #[derive(Deserialize, Serialize)]
 pub struct WebFetchInput {
     pub url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selectors: Option<Vec<String>>,
 }
 
 // Output type
@@ -62,7 +61,6 @@ impl Tool for WebFetchTool {
         let description = concat!(
             "Fetch and extract content from a web page.\n",
             "This tool downloads the specified web page and converts its content to a readable format.\n",
-            "Optionally, you can provide CSS selectors to extract specific sections of the page.\n",
             "The tool handles various formats and cleans up the output to provide readable content that ",
             "can be used for further analysis."
         );
@@ -76,13 +74,6 @@ impl Tool for WebFetchTool {
                         "examples": ["https://example.com/docs"],
                         "type": "string",
                         "description": "URL of the web page to fetch"
-                    },
-                    "selectors": {
-                        "type": "array",
-                        "description": "Optional CSS selectors to extract specific content",
-                        "items": {
-                            "type": "string"
-                        }
                     }
                 },
                 "required": ["url"]
@@ -109,19 +100,28 @@ impl Tool for WebFetchTool {
 
     async fn execute<'a>(
         &self,
-        _context: &mut ToolContext<'a>,
+        context: &mut ToolContext<'a>,
         input: &mut Self::Input,
     ) -> Result<Self::Output> {
         // A throwaway headless browser per call, not one of the agent's
         // browsers: no shared cookies, nothing in the browser panel, and no
-        // dependency on the browser tool group being on.
-        match web::fetch_page(&input.url, BrowserTimeouts::default()).await {
-            Ok(page) => Ok(WebFetchOutput { page, error: None }),
-            Err(e) => Ok(WebFetchOutput {
-                page: WebPage::default(),
-                error: Some(format!("{e:#}")),
-            }),
-        }
+        // dependency on the browser tool group being on. The user's Stop
+        // abandons the fetch; dropping it kills that browser.
+        let fetch = web::fetch_page(&input.url, BrowserTimeouts::default());
+        let result = tokio::select! {
+            biased;
+            _ = context.cancelled() => None,
+            result = fetch => Some(result),
+        };
+        let error = match result {
+            Some(Ok(page)) => return Ok(WebFetchOutput { page, error: None }),
+            Some(Err(e)) => format!("{e:#}"),
+            None => "the fetch was stopped by the user".to_string(),
+        };
+        Ok(WebFetchOutput {
+            page: WebPage::default(),
+            error: Some(error),
+        })
     }
 }
 
@@ -161,6 +161,55 @@ mod tests {
         let rendered = output.render(&mut tracker);
 
         assert!(rendered.contains("Failed to fetch page: Connection failed"));
+    }
+
+    #[test]
+    fn the_spec_offers_only_the_url() {
+        let spec = WebFetchTool.spec();
+        let properties = spec.parameters_schema["properties"].as_object().unwrap();
+        assert_eq!(properties.keys().collect::<Vec<_>>(), ["url"]);
+        assert!(!spec.description.contains("selector"));
+    }
+
+    /// Calls stored by earlier versions may carry `selectors`; they still
+    /// load, and so does a call with any other unknown field.
+    #[test]
+    fn calls_with_selectors_or_unknown_fields_still_load() {
+        let input: WebFetchInput = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "selectors": ["main", ".content"],
+            "something_else": 1
+        }))
+        .unwrap();
+        assert_eq!(input.url, "https://example.com");
+        assert_eq!(
+            serde_json::to_value(&input).unwrap(),
+            json!({"url": "https://example.com"})
+        );
+    }
+
+    /// A stopped run does not wait for the page. (The token is cancelled
+    /// up front so the test needs no browser; the fetch races it either
+    /// way.)
+    #[tokio::test]
+    async fn a_stopped_run_abandons_the_fetch() {
+        let mut fixture = crate::mocks::ToolTestFixture::new();
+        let mut context = fixture.context();
+        let cancellation = tools_core::RunCancellation::default();
+        cancellation.cancel();
+        context.cancellation = Some(cancellation);
+        let mut input = WebFetchInput {
+            url: "http://127.0.0.1:9/".into(),
+        };
+
+        let output = WebFetchTool
+            .execute(&mut context, &mut input)
+            .await
+            .unwrap();
+
+        assert!(!output.is_success());
+        let rendered = output.render(&mut ResourcesTracker::new());
+        assert!(rendered.contains("stopped by the user"), "{rendered}");
     }
 
     /// Outputs stored by earlier versions carry a `metadata` object; they

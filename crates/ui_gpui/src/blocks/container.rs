@@ -303,6 +303,8 @@ impl MessageContainer {
                         NotificationKind::JobExited { .. } => {
                             ("Background job finished".into(), None)
                         }
+                        NotificationKind::BrowserTakenOver => ("Browser taken over".into(), None),
+                        NotificationKind::BrowserHandedBack => ("Browser handed back".into(), None),
                     };
                     NotificationMessage {
                         label: format!("{label} · {}", notification.title),

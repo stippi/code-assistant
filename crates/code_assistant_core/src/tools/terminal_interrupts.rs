@@ -47,14 +47,6 @@ impl TerminalInterrupts {
             false
         }
     }
-
-    /// Request cancellation of every running blocking command: the run is
-    /// being stopped.
-    pub fn request_all(&self) {
-        for flag in self.flags.lock().unwrap().values() {
-            flag.store(true, Ordering::Relaxed);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -78,13 +70,5 @@ mod tests {
         // After unregister, there is nothing left to signal.
         interrupts.unregister("tool-1");
         assert!(!interrupts.request("tool-1"));
-    }
-
-    #[test]
-    fn request_all_sets_every_flag() {
-        let interrupts = TerminalInterrupts::default();
-        let flags = [interrupts.register("tool-1"), interrupts.register("tool-2")];
-        interrupts.request_all();
-        assert!(flags.iter().all(|flag| flag.load(Ordering::Relaxed)));
     }
 }

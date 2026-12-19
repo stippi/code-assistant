@@ -5,6 +5,7 @@
 
 use super::ReviewView;
 use crate::comments::CommentChange;
+use crate::diff::rows::TextPos;
 use crate::main_screen::right_panel::code_view::anchors::{LineRef, RangeRef};
 use crate::main_screen::right_panel::code_view::draft::{annotation, lines_label, open_comment};
 use crate::main_screen::right_panel::code_view::file::LoadedFile;
@@ -176,8 +177,8 @@ impl ReviewView {
             return true;
         };
         let selection = &mut self.list.selection;
-        selection.begin(path.clone(), first, false);
-        selection.extend(&path, last);
+        selection.begin(path.clone(), TextPos::line(first), false);
+        selection.extend(&path, TextPos::line(last));
         selection.end();
         if self.list.folds.is_folded(&path) {
             self.list.folds.set(&path, false);

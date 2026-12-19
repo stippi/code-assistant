@@ -12,6 +12,7 @@
 
 pub mod dialect;
 pub mod execution;
+pub mod fragments;
 pub mod hooks;
 pub mod native;
 pub mod persistence;

@@ -737,7 +737,7 @@ impl BlockView {
                                     markdown_state: Some(markdown_state),
                                     diff,
                                     diff_focus_handle: self.focus_handle(),
-                                    diff_selection: self.diff_selection_range(),
+                                    diff_selection: self.diff_selection_span(),
                                 };
 
                                 if let Some(element) = renderer.render(
@@ -1035,6 +1035,14 @@ impl BlockView {
                                 .text_color(theme.foreground)
                                 .whitespace_normal()
                                 .children(c.code.lines().map(|l| div().child(l.to_owned()))),
+                        )
+                    })
+                    .when(!c.quote.trim().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("on “{}”", c.quote.trim())),
                         )
                     })
                     .child(

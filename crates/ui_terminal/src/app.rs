@@ -9,11 +9,11 @@ use crate::{
     ui::TerminalUI,
 };
 use anyhow::Result;
+use code_assistant_core::backend::SessionBackend;
 use code_assistant_core::config;
 use code_assistant_core::config::AgentRunConfig;
 use code_assistant_core::persistence::FileSessionPersistence;
 use code_assistant_core::session::SessionConfig;
-use code_assistant_core::session::manager::SessionManager;
 use code_assistant_core::session::service::{AgentRuntimeOptions, SessionService};
 use code_assistant_core::ui::{UiEvent, UserInterface};
 
@@ -169,7 +169,7 @@ impl Actions {
         tokio::spawn(async move {
             match this
                 .service
-                .queue_user_message(session_id, message, attachments)
+                .queue_user_message(session_id, message.clone(), attachments.clone())
                 .await
             {
                 Ok(pending) => {
@@ -178,7 +178,17 @@ impl Actions {
                         .send_event(UiEvent::UpdatePendingMessage { message: pending })
                         .await;
                 }
-                Err(e) => this.display_error(format!("Failed to queue message: {e:#}")),
+                Err(e) => {
+                    // The composer was cleared on send: give the message back.
+                    let _ = this
+                        .ui
+                        .send_event(UiEvent::DraftReturned {
+                            text: message,
+                            attachments,
+                        })
+                        .await;
+                    this.display_error(format!("Failed to queue message: {e:#}"));
+                }
             }
         });
     }
@@ -562,15 +572,11 @@ async fn handle_command_result(
             };
             // Goals are user-set: the command works the store directly, the
             // agent is never asked to create or steer one.
-            let message = code_assistant_core::goal_commands::GoalCommand::parse(&args)
-                .and_then(|command| {
-                    code_assistant_core::goal_commands::run_goal_command_now(
-                        &code_assistant_core::goals::default_goals_path(),
-                        &session_id,
-                        &command,
-                    )
-                })
-                .unwrap_or_else(|error| format!("/goal: {error:#}"));
+            let message = code_assistant_core::goal_commands::goal_command_reply(
+                &code_assistant_core::goals::default_goals_path(),
+                &session_id,
+                &args,
+            );
             app_state.lock().await.set_info_message(Some(message));
         }
         // Produced only by the popup and handled where the composer is
@@ -748,6 +754,19 @@ async fn event_loop(
                     && input_manager.textarea.is_empty()
                 {
                     input_manager.textarea.insert_str(&text);
+                }
+                // Give back messages the session did not take, in front of
+                // what the user has typed since.
+                for (session_id, text) in std::mem::take(&mut state.returned_drafts) {
+                    if state.current_session_id.as_ref() != Some(&session_id) {
+                        continue;
+                    }
+                    let text = if input_manager.textarea.is_empty() {
+                        text
+                    } else {
+                        format!("{text}\n\n")
+                    };
+                    input_manager.textarea.insert_str_at(0, &text);
                 }
                 renderer_guard.set_plan_expanded(state.plan_expanded);
                 renderer_guard.set_overlay_active(state.is_overlay_active());
@@ -1326,24 +1345,20 @@ impl TerminalTuiApp {
             ..SessionConfig::default()
         };
 
-        // Create session manager. The registry provider rebuilds the tool
-        // set from the current configuration at the start of every agent run,
-        // so settings edits (e.g. adding an MCP server) apply on the next run
-        // without restarting.
+        // The registry provider rebuilds the tool set from the current
+        // configuration at the start of every agent run, so settings edits
+        // (e.g. adding an MCP server) apply on the next run without
+        // restarting.
         let events = code_assistant_core::session::event_stream::EventStream::new();
         let registry_provider = code_assistant_core::tools::ConfigToolRegistry::new();
-        let mut session_manager = SessionManager::new(
+        let session_manager = code_assistant_core::backend::session_manager(
+            config,
             session_persistence,
             session_config_template,
-            config.model.clone(),
+            &registry_provider,
             registry_provider.current().await,
             events.clone(),
         );
-        session_manager.set_tool_registry_provider(registry_provider.as_provider());
-        if !config.model_pinned {
-            session_manager.follow_configured_default_model();
-        }
-        let multi_session_manager = Arc::new(Mutex::new(session_manager));
 
         // Create terminal UI and wrap as UserInterface
         let terminal_ui = TerminalUI::new_with_state(app_state.clone());
@@ -1354,83 +1369,18 @@ impl TerminalTuiApp {
             async_channel::unbounded::<code_assistant_core::ui::UiEvent>();
         terminal_ui.set_event_sender(ui_event_tx);
 
-        // Create the session command service and spawn its worker. This
-        // frontend consumes the broadcast stream (see the bridge task below).
-        let (service, service_worker) = SessionService::new(
-            multi_session_manager.clone(),
-            Arc::new(AgentRuntimeOptions {
-                record_path: config.record.clone(),
-                playback_path: config.playback.clone(),
-                fast_playback: config.fast_playback,
-                command_executor_factory,
-                project_manager_factory:
-                    code_assistant_core::session::service::default_project_manager_factory(),
-                llm_client_factory: None,
-                pull_requests: None,
-            }),
+        // The session command service, running with its background work.
+        // This frontend consumes the broadcast stream (see the bridge task
+        // below).
+        let backend = SessionBackend::new(
+            session_manager,
             events,
+            AgentRuntimeOptions::for_run(config, command_executor_factory),
+            config.model.clone(),
         );
-        // Long-unused sessions settle before the first listing, in one write.
-        if let Err(e) = multi_session_manager.lock().await.settle_inactive(
-            &code_assistant_core::session::lifecycle::LifecycleConfig::load(),
-            std::time::SystemTime::now(),
-        ) {
-            tracing::warn!("Startup settlement failed: {e:#}");
-        }
-        let backend_task = tokio::spawn(service_worker);
-
-        // Wakeup scheduler: lets agents arm timed continuations of their
-        // session (schedule_wakeup tool).
-        {
-            let mut manager = multi_session_manager.lock().await;
-            let sleep_inhibitor = manager.sleep_inhibitor();
-            manager.set_wakeup_handle(code_assistant_core::session::spawn_wakeup_scheduler(
-                service.clone(),
-                Some(sleep_inhibitor.clone()),
-            ));
-            // Monitors and background-job notifications: agents are told
-            // when something they started in the background has news.
-            manager.set_monitor_handle(code_assistant_core::session::MonitorHandle::new(
-                service.clone(),
-                Some(sleep_inhibitor),
-            ));
-            // Background sub-agents report their results to the service.
-            manager.set_sub_agent_sink(Arc::new(service.clone()));
-            // Idle handoff: long sessions left idle get a prepared
-            // `/new <prompt>` while the prompt cache is warm.
-            manager.set_idle_handoff(
-                code_assistant_core::session::idle_handoff::spawn_idle_handoff(service.clone()),
-            );
-        }
-
-        // Lifecycle: pull requests stay current and finished sessions
-        // leave the inbox on their own (inactivity, merged branch).
-        tokio::spawn(
-            code_assistant_core::session::lifecycle::run_lifecycle_sweeper(service.clone()),
-        );
-
-        // Goal controller: while the app is open, drives the sessions'
-        // user-set durable goals (/goal) one bounded turn at a time. The verdicts
-        // come from an LLM evaluator on the configured model; without a
-        // usable provider the goals simply stay parked.
-        match llm::factory::create_llm_client_from_model(&config.model, None, None, false, None)
-            .await
-        {
-            Ok(provider) => {
-                code_assistant_core::goals::spawn_goal_controller(
-                    code_assistant_core::goals::GoalController::with_stores(
-                        service.clone(),
-                        code_assistant_core::goals::default_goals_path(),
-                        code_assistant_core::goals::default_waits_path(),
-                        Arc::new(code_assistant_core::goals::LlmGoalEvaluator::new(provider)),
-                    ),
-                    std::time::Duration::from_secs(30),
-                );
-            }
-            Err(e) => {
-                tracing::warn!("goal controller disabled (no evaluator provider): {e:#}");
-            }
-        }
+        let service = backend.service.clone();
+        let multi_session_manager = backend.manager.clone();
+        let backend_task = backend.start().await;
 
         // Bridge: subscribe to the core→UI broadcast stream and feed the
         // terminal's rendering pipeline. Single-session app, so everything

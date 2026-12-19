@@ -18,6 +18,8 @@ use chromiumoxide::handler::viewport::Viewport;
 use chromiumoxide::{Browser, BrowserConfig};
 use futures::StreamExt;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -107,6 +109,9 @@ pub struct LaunchedBrowser {
     /// opened again.
     claim: Option<ProfileClaim>,
     handler: JoinHandle<()>,
+    /// Set once the connection to the browser is gone: the browser exited
+    /// or crashed.
+    disconnected: Arc<AtomicBool>,
 }
 
 impl LaunchedBrowser {
@@ -151,14 +156,28 @@ impl LaunchedBrowser {
         // CDP events whose shape drifted from the bundled protocol
         // (`Network.requestWillBeSentExtraInfo` as of chromiumoxide 0.9 /
         // Chrome 152) — benign noise we must not duplicate to stderr.
-        let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
+        // The stream ends when the connection does.
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let handler = tokio::spawn({
+            let disconnected = disconnected.clone();
+            async move {
+                while handler.next().await.is_some() {}
+                disconnected.store(true, Ordering::Relaxed);
+            }
+        });
 
         Ok(Self {
             browser,
             _user_data_dir: temp_guard,
             claim: Some(claim),
             handler,
+            disconnected,
         })
+    }
+
+    /// Set once the connection to the browser is gone.
+    pub(crate) fn disconnected(&self) -> Arc<AtomicBool> {
+        self.disconnected.clone()
     }
 
     /// Close the browser gracefully and wait for the process to exit, so a

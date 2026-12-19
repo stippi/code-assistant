@@ -22,6 +22,7 @@ This is a Rust-based AI coding agent harness with multiple operational modes.
 ```
 Layer 0 (generic):    llm  command_executor  pty_session  fs_explorer  sandbox  web  git  github  terminal  terminal_output  audio
                       process_env       — the login environment every child process starts with
+                      atomic_file       — replaces config/state files in one step (symlinks kept, modes not widened)
                       terminal_view     — GPUI element that paints a `terminal` grid
                       app_update        — self-update manifest, download, swap
 Layer 1 (generic):    tools_core        — tool trait, registry, render, spec, permissions
@@ -97,7 +98,10 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   `ToolRegistry` as `mcp__<server>__<tool>`; projects can add servers in a
   `.mcp.json` at the project root
 - The registry is rebuilt from the current config at the start of every
-  agent run (`ToolRegistryProvider` seam)
+  agent run (`ToolRegistryProvider` seam), cached per project behind a
+  fingerprint of the config files and of which OAuth token files exist; a
+  login completed in the app or a restart makes the cached registries stale
+  (a generation counter), a silent token refresh does not
 - Server resources are read through the file tools' `:mcp:<server>` scope
   (`read_files` paths = resource URIs, `list_files` lists them); servers
   travel in the registry's `McpResourceServers` extension into
@@ -109,8 +113,20 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   shows as `McpServerHealth::NeedsLogin` with a *Log in* button in the
   *Tools* menu (`SessionService::login_mcp_server`, also for `.mcp.json`
   servers)
-- `ConfigToolRegistry` tracks each server's connection state
-  (`McpServerHealth`, app-scoped `UiEvent::McpServerStatusChanged`) and
+- Registry builds never renew a login: listings at build time reopen an
+  ended HTTP session with the stored credentials only
+  (`McpServerConnection::list_tools`); a login they find expired is renewed
+  once a session that has the server on asks for a registry
+- Every login inside the app (*Tools* menu, *Settings → MCP*
+  `SessionService::login_global_mcp_server`) goes through
+  `McpServerControl::login`, which answers a waiting request and joins a
+  login already running (`mcp_auth::login_shared`)
+- `ConfigToolRegistry` keeps one state per server
+  (`tools::mcp_server_state`, keyed by name plus transport like the
+  connection pool): connection, health (written from each build's typed
+  outcome, `ConnectionProvider::registered`, and from renewal outcomes) and
+  whether a login is needed; the frontends see it by name
+  (`McpServerHealth`, app-scoped `UiEvent::McpServerStatusChanged`); it
   restarts a server on request (`McpServerControl`,
   `SessionService::restart_mcp_server`) without restarting the app
 - Details: `docs/mcp-client-mode.md`, `docs/project-scoped-mcp-servers.md`
@@ -188,15 +204,14 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   the attempt ledger, the `GoalEvaluator` seam (`LlmGoalEvaluator`), JSON
   stores, and the `/goal` command language (`goal_commands`); shared with pal
 - `code_assistant_core::goal_commands` binds the command to a session
-  (`GoalCommand::parse`, `run_goal_command_now`); GPUI, terminal and ACP
+  (`goal_command_reply`: parse, run, text to show); GPUI, terminal and ACP
   frontends run it on `/goal`
 - `code_assistant_core::goals`: `goals.json` / `waits.json` in the data
   directory; `GoalController` drives each `Running` goal one bounded turn at
   a time through `SessionService::start_turn_if_idle` and folds the verdict
-  back into the store; the binary's GPUI wiring (`app/gpui.rs`) and the
-  terminal frontend start it with `spawn_goal_controller` (every 30 s) when
-  a client for the configured model can be built; ACP runs `/goal` but
-  starts no controller
+  back into the store; `backend::SessionBackend::start` (GPUI, terminal)
+  starts it with `spawn_goal_controller` (every 30 s) when a client for the
+  configured model can be built; ACP runs `/goal` but starts no controller
 - Continuation lives only while the app is open: no crash recovery or
   adoption of in-flight claims; see ROADMAP.md
 
@@ -334,12 +349,28 @@ Two directions across one seam (`code_assistant_core::session`):
    `StreamError::Lagged` and resyncs via a fresh snapshot. The core does not
    know which session is "connected" or how many views exist.
 
+Starting the core (`code_assistant_core::backend`):
+- `backend::session_manager` builds the `SessionManager` every frontend
+  starts from (registry provider, configured default model unless pinned)
+- `backend::SessionBackend::new` creates the `SessionService` without a
+  runtime (GPUI hands it to the UI before the backend thread runs);
+  `start` on the backend runtime installs the wakeup scheduler, monitors,
+  sub-agent sink and idle handoff, settles long-unused sessions, then
+  spawns the worker, the lifecycle sweeper and the goal controller
+- ACP uses the manager only (turns only on the client's prompt); voice,
+  self-update, registry pre-warm and MCP status/control stay in the GPUI
+  wiring (`crates/code_assistant/src/app/gpui.rs`)
+
 Consequences:
 - Multiple agents run concurrently, one per session; `SessionEventPublisher`
   (`session/instance.rs`) implements the agent's `UserInterface` and records
   the in-flight state that snapshots include
-- Cancellation is a core-side per-session flag (`request_stop`), checked by
-  the agent at streaming checkpoints
+- Cancellation is a per-run token (`tools_core::RunCancellation`) that
+  `request_stop` cancels: the agent loop checks it at its checkpoints and
+  wakes on it while it waits, and running tools see it in
+  `ToolContext::cancellation`, so long waits (blocking commands,
+  `write_stdin`, MCP calls) end with what they have; background sub-agents
+  hang off the session's own token and keep running
 - ACP's session/prompt commands intentionally bypass `SessionService` and
   use `SessionManager` directly (protocol-adapter needs don't map onto it)
 - The filesystem `SessionWatcher` still pushes `UiEvent`s directly into
