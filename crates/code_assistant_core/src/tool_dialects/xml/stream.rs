@@ -670,10 +670,7 @@ impl XmlStreamProcessor {
                     return Ok(());
                 }
                 // Non-whitespace content after blocking - return the blocking error
-                return Err(UIError::IOError(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Tool limit reached - no additional text after complete tool block allowed",
-                )));
+                return Err(tool_limit_reached());
             }
             StreamingState::PreFirstTool => {
                 // Before first tool, emit everything immediately
@@ -683,10 +680,7 @@ impl XmlStreamProcessor {
                         if !self.filter().allow_tool_at_position(name, 1) {
                             // First tool denied - block streaming
                             self.streaming_state = StreamingState::Blocked;
-                            return Err(UIError::IOError(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "Tool limit reached - no additional text after complete tool block allowed",
-                            )));
+                            return Err(tool_limit_reached());
                         }
                         // Emit the tool name fragment
                         self.ui.display_fragment(&fragment)?;
@@ -742,10 +736,7 @@ impl XmlStreamProcessor {
                         } else {
                             // Tool denied - discard buffered content and block
                             self.streaming_state = StreamingState::Blocked;
-                            return Err(UIError::IOError(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "Tool limit reached - no additional text after complete tool block allowed",
-                            )));
+                            return Err(tool_limit_reached());
                         }
                     }
                     DisplayFragment::ToolEnd { .. } => {
@@ -1092,4 +1083,12 @@ impl XmlStreamProcessor {
         }
         Ok(())
     }
+}
+
+/// The error that ends the stream once a complete tool block allows no
+/// further text.
+fn tool_limit_reached() -> UIError {
+    UIError::StopStreaming(llm::StopStreaming::new(
+        "Tool limit reached - no additional text after complete tool block allowed",
+    ))
 }

@@ -75,6 +75,14 @@ pub trait StreamingCallback: Send + Sync {
     fn should_continue(&self) -> bool {
         true
     }
+
+    /// Resolves when `should_continue` may have turned `false`, so an
+    /// executor waiting for output can poll it at once instead of at the
+    /// end of its window. Default: never; `should_continue` is still polled
+    /// between windows.
+    fn stop_signal(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
 }
 
 /// A prepared spawn for a long-lived interactive (PTY) session: the argv to

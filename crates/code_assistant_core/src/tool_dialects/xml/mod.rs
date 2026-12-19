@@ -72,6 +72,7 @@ fn parse_and_truncate_xml_response(
         content: truncated_content,
         usage: response.usage.clone(),
         rate_limit_info: response.rate_limit_info.clone(),
+        stop_reason: response.stop_reason.clone(),
     };
 
     Ok((tool_requests, truncated_response))

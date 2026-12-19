@@ -335,6 +335,7 @@ mod tests {
                 }],
                 usage: llm::Usage::zero(),
                 rate_limit_info: None,
+                stop_reason: None,
             })
         }
     }

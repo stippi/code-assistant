@@ -68,6 +68,7 @@ impl Invocation {
                 permission_handler: self.permission_handler.as_deref(),
                 permissions: Some(&self.permissions),
                 extensions: Some(self.services.as_mut()),
+                cancellation: Some(self.cancellation.clone()),
             };
             // The registry is immutable for this run and was checked in prepare.
             let tool = self
@@ -118,9 +119,13 @@ impl Invocation {
 }
 
 impl AgentRuntime {
+    /// Run `requests` and record their results as the next message.
+    /// `cut_off` names a call the provider cut off at a token limit, and
+    /// that limit: it is recorded as not run (see [`super::output_limit`]).
     pub(super) async fn manage_tool_execution(
         &mut self,
         requests: &[ToolRequest],
+        cut_off: Option<(&str, &str)>,
     ) -> Result<LoopFlow> {
         let mut seen = std::collections::HashSet::new();
         for request in requests {
@@ -158,6 +163,18 @@ impl AgentRuntime {
                 if self.cancellation.is_cancelled() {
                     break;
                 }
+                if let Some((id, limit)) = cut_off
+                    && requests[i].id == id
+                {
+                    let output = RuntimeToolOutput::not_started(
+                        super::output_limit::cut_off_tool_call_notice(limit),
+                    );
+                    blocks[i] = Some(
+                        self.commit_completion(Completion::runtime(&requests[i], output))
+                            .await?,
+                    );
+                    continue;
+                }
                 match self.prepare_invocation(&requests[i], detached).await? {
                     Ok(invocation) => pending.push(async move { (i, invocation.run().await) }),
                     Err(completed) => blocks[i] = Some(self.commit_completion(completed).await?),
@@ -165,8 +182,10 @@ impl AgentRuntime {
             }
             // Consume completion order, not request order. A slow sibling must
             // never keep a completed side effect out of the durable checkpoint.
-            // A stop gives active tools `STOP_GRACE` to finish or to stop on
-            // their own; a tool still running after that is abandoned.
+            // Running tools see the stop through the run's token in their
+            // context: tools that wait long end the wait and return what they
+            // have. A tool still running after `STOP_GRACE` is abandoned.
+            // Every result is committed before the loop ends the stopped run.
             while let Some((i, completed)) = pending.next().await {
                 blocks[i] = Some(self.commit_completion(completed).await?);
             }

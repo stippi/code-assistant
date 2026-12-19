@@ -1,4 +1,6 @@
-use crate::{LLMProvider, StreamingCallback, StreamingChunk, types::*, utils};
+use crate::{
+    LLMProvider, StreamingCallback, StreamingChunk, streaming::LineReader, types::*, utils,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use reqwest::Client;
@@ -14,7 +16,7 @@ struct OllamaRequest {
     tools: Option<Vec<serde_json::Value>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct OllamaMessage {
     #[serde(default)]
     role: String,
@@ -28,10 +30,16 @@ struct OllamaMessage {
 
 #[derive(Debug, Deserialize)]
 struct OllamaResponse {
+    #[serde(default)]
     message: OllamaMessage,
-    #[allow(dead_code)]
+    /// Why the answer ended, in the final (`done`) line.
+    #[serde(default)]
     done_reason: Option<String>,
+    #[serde(default)]
     done: bool,
+    /// Sent in place of a chunk when the answer fails after it started.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
     #[serde(default)]
     prompt_eval_count: u32,
     #[serde(default)]
@@ -47,6 +55,17 @@ struct OllamaToolCall {
 struct OllamaFunction {
     name: String,
     arguments: serde_json::Value,
+}
+
+/// The stop reason for the caller, from Ollama's `done_reason`: `stop` or
+/// `length` (https://docs.ollama.com/api/chat; set in the server's
+/// `llm.DoneReason`).
+fn stop_reason(done_reason: Option<&str>) -> Option<StopReason> {
+    Some(match done_reason? {
+        "stop" => StopReason::Finished,
+        "length" => StopReason::OutputLimit,
+        other => StopReason::Other(other.to_string()),
+    })
 }
 
 pub struct OllamaClient {
@@ -129,7 +148,7 @@ impl OllamaClient {
                     tool_calls.push(OllamaToolCall {
                         function: OllamaFunction {
                             name: name.clone(),
-                            arguments: input.clone(),
+                            arguments: tool_input_object(input),
                         },
                     });
                 }
@@ -275,6 +294,7 @@ impl OllamaClient {
             .map_err(|e| anyhow::anyhow!("Failed to parse Ollama response: {e}"))?;
 
         let mut content = Vec::new();
+        let stop_reason = stop_reason(ollama_response.done_reason.as_deref());
 
         if !ollama_response.message.content.is_empty() {
             content.push(ContentBlock::Text {
@@ -308,6 +328,7 @@ impl OllamaClient {
                 cache_read_input_tokens: 0,
             },
             rate_limit_info: None,
+            stop_reason,
         })
     }
 
@@ -343,118 +364,138 @@ impl OllamaClient {
             ));
         }
 
-        let mut line_buffer = String::new();
         let mut content_blocks: Vec<ContentBlock> = Vec::new();
         let mut tool_counter = 0;
         let mut final_eval_counts = (0u32, 0u32); // (prompt_eval_count, eval_count)
+        let mut done_reason = None;
+        let mut stopped_by_callback = false;
 
-        let mut utf8 = crate::streaming::Utf8Decoder::default();
         // A local server may load the model before it answers, so allow it
         // the idle timeout for the first chunk.
-        use crate::streaming::ChunkStream;
         let mut chunk_stream = crate::streaming::HttpChunkStream::new(response)
             .with_first_chunk_timeout(utils::STREAM_IDLE_TIMEOUT);
-        while let Some(chunk) = chunk_stream.next_chunk().await? {
-            let chunk_str = utf8.decode(&chunk)?;
-
-            for ch in chunk_str.chars() {
-                if ch == '\n' {
-                    if !line_buffer.is_empty() {
-                        if let Ok(chunk_response) =
-                            serde_json::from_str::<OllamaResponse>(&line_buffer)
-                        {
-                            debug!("Received stream event '{line_buffer}'");
-                            // Handle text content
-                            if !chunk_response.message.content.is_empty() {
-                                // Add or extend text block
-                                if let Some(ContentBlock::Text { text, .. }) =
-                                    content_blocks.last_mut()
-                                {
-                                    text.push_str(&chunk_response.message.content);
-                                } else {
-                                    content_blocks.push(ContentBlock::Text {
-                                        text: chunk_response.message.content.clone(),
-                                        phase: None,
-                                        start_time: Some(std::time::SystemTime::now()),
-                                        end_time: None,
-                                    });
-                                }
-                                streaming_callback(&StreamingChunk::Text(
-                                    chunk_response.message.content.clone(),
-                                ))?;
-                            }
-                            // Handle thinking content
-                            if !chunk_response.message.thinking.is_empty() {
-                                // Add or extend thinking block
-                                if let Some(ContentBlock::Thinking { thinking, .. }) =
-                                    content_blocks.last_mut()
-                                {
-                                    thinking.push_str(&chunk_response.message.thinking);
-                                } else {
-                                    content_blocks.push(ContentBlock::Thinking {
-                                        thinking: chunk_response.message.thinking.clone(),
-                                        signature: String::new(),
-                                        start_time: Some(std::time::SystemTime::now()),
-                                        end_time: None,
-                                    });
-                                }
-                                streaming_callback(&StreamingChunk::Thinking(
-                                    chunk_response.message.thinking.clone(),
-                                ))?;
-                            }
-
-                            // Handle tool calls - only collect complete tool calls from the response
-                            if let Some(chunk_tool_calls) = chunk_response.message.tool_calls {
-                                for tool_call in &chunk_tool_calls {
-                                    tool_counter += 1;
-                                    let tool_id = format!("tool-{request_id}-{tool_counter}");
-
-                                    // Create tool block immediately
-                                    content_blocks.push(ContentBlock::ToolUse {
-                                        id: tool_id.clone(),
-                                        name: tool_call.function.name.clone(),
-                                        input: tool_call.function.arguments.clone(),
-                                        thought_signature: None,
-                                        start_time: Some(std::time::SystemTime::now()),
-                                        end_time: Some(std::time::SystemTime::now()), // Complete immediately for Ollama
-                                    });
-
-                                    // Stream the JSON input to the callback
-                                    if let Ok(arguments_str) =
-                                        serde_json::to_string(&tool_call.function.arguments)
-                                    {
-                                        streaming_callback(&StreamingChunk::InputJson {
-                                            content: arguments_str,
-                                            tool_name: Some(tool_call.function.name.clone()),
-                                            tool_id: Some(tool_id),
-                                        })?;
-                                    }
-                                }
-                            }
-
-                            // Update eval counts from the final response
-                            if chunk_response.done {
-                                final_eval_counts =
-                                    (chunk_response.prompt_eval_count, chunk_response.eval_count);
-
-                                // Complete any active blocks
-                                let now = std::time::SystemTime::now();
-                                match content_blocks.last_mut() {
-                                    Some(ContentBlock::Text { end_time, .. })
-                                    | Some(ContentBlock::Thinking { end_time, .. }) => {
-                                        *end_time = Some(now);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        } else {
-                            warn!("Failed to parse chunk line '{}'", line_buffer);
-                        }
-                        line_buffer.clear();
-                    }
-                } else {
-                    line_buffer.push(ch);
+        let mut lines = LineReader::new(&mut chunk_stream);
+        /// Take one line of the stream into the response.
+        fn process_line(
+            line: &str,
+            content_blocks: &mut Vec<ContentBlock>,
+            tool_counter: &mut u32,
+            final_eval_counts: &mut (u32, u32),
+            done_reason: &mut Option<String>,
+            streaming_callback: &StreamingCallback,
+            request_id: u64,
+        ) -> Result<()> {
+            if let Ok(chunk_response) = serde_json::from_str::<OllamaResponse>(line) {
+                debug!("Received stream event '{line}'");
+                if let Some(error) = &chunk_response.error {
+                    warn!("Stream error: {line}");
+                    return Err(utils::stream_error(error).into());
                 }
+                // Handle text content
+                if !chunk_response.message.content.is_empty() {
+                    // Add or extend text block
+                    if let Some(ContentBlock::Text { text, .. }) = content_blocks.last_mut() {
+                        text.push_str(&chunk_response.message.content);
+                    } else {
+                        content_blocks.push(ContentBlock::Text {
+                            text: chunk_response.message.content.clone(),
+                            phase: None,
+                            start_time: Some(std::time::SystemTime::now()),
+                            end_time: None,
+                        });
+                    }
+                    streaming_callback(&StreamingChunk::Text(
+                        chunk_response.message.content.clone(),
+                    ))?;
+                }
+                // Handle thinking content
+                if !chunk_response.message.thinking.is_empty() {
+                    // Add or extend thinking block
+                    if let Some(ContentBlock::Thinking { thinking, .. }) = content_blocks.last_mut()
+                    {
+                        thinking.push_str(&chunk_response.message.thinking);
+                    } else {
+                        content_blocks.push(ContentBlock::Thinking {
+                            thinking: chunk_response.message.thinking.clone(),
+                            signature: String::new(),
+                            start_time: Some(std::time::SystemTime::now()),
+                            end_time: None,
+                        });
+                    }
+                    streaming_callback(&StreamingChunk::Thinking(
+                        chunk_response.message.thinking.clone(),
+                    ))?;
+                }
+
+                // Handle tool calls - only collect complete tool calls from the response
+                if let Some(chunk_tool_calls) = chunk_response.message.tool_calls {
+                    for tool_call in &chunk_tool_calls {
+                        *tool_counter += 1;
+                        let tool_id = format!("tool-{request_id}-{tool_counter}");
+
+                        // Create tool block immediately
+                        content_blocks.push(ContentBlock::ToolUse {
+                            id: tool_id.clone(),
+                            name: tool_call.function.name.clone(),
+                            input: tool_call.function.arguments.clone(),
+                            thought_signature: None,
+                            start_time: Some(std::time::SystemTime::now()),
+                            end_time: Some(std::time::SystemTime::now()), // Complete immediately for Ollama
+                        });
+
+                        // Stream the JSON input to the callback
+                        if let Ok(arguments_str) =
+                            serde_json::to_string(&tool_call.function.arguments)
+                        {
+                            streaming_callback(&StreamingChunk::InputJson {
+                                content: arguments_str,
+                                tool_name: Some(tool_call.function.name.clone()),
+                                tool_id: Some(tool_id),
+                            })?;
+                        }
+                    }
+                }
+
+                // Update eval counts from the final response
+                if chunk_response.done {
+                    *final_eval_counts =
+                        (chunk_response.prompt_eval_count, chunk_response.eval_count);
+                    done_reason.clone_from(&chunk_response.done_reason);
+
+                    // Complete any active blocks
+                    let now = std::time::SystemTime::now();
+                    match content_blocks.last_mut() {
+                        Some(ContentBlock::Text { end_time, .. })
+                        | Some(ContentBlock::Thinking { end_time, .. }) => {
+                            *end_time = Some(now);
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                warn!("Failed to parse chunk line '{}'", line);
+            }
+            Ok(())
+        }
+
+        while let Some(line) = lines.next_line().await? {
+            let processed = process_line(
+                &line,
+                &mut content_blocks,
+                &mut tool_counter,
+                &mut final_eval_counts,
+                &mut done_reason,
+                streaming_callback,
+                request_id,
+            );
+            match processed {
+                Ok(()) => {}
+                Err(e) if crate::is_stop_streaming(&e) => {
+                    debug!("Stopping the stream early ({e:#})");
+                    stopped_by_callback = true;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
         }
 
@@ -471,6 +512,11 @@ impl OllamaClient {
                 cache_read_input_tokens: 0,
             },
             rate_limit_info: None,
+            stop_reason: if stopped_by_callback {
+                Some(StopReason::StoppedByCallback)
+            } else {
+                stop_reason(done_reason.as_deref())
+            },
         })
     }
 }
@@ -543,6 +589,17 @@ impl LLMProvider for OllamaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_reasons_are_mapped() {
+        assert_eq!(stop_reason(Some("stop")), Some(StopReason::Finished));
+        assert_eq!(stop_reason(Some("length")), Some(StopReason::OutputLimit));
+        assert_eq!(
+            stop_reason(Some("unload")),
+            Some(StopReason::Other("unload".into()))
+        );
+        assert_eq!(stop_reason(None), None);
+    }
 
     #[test]
     fn tool_result_images_travel_on_the_tool_message() {

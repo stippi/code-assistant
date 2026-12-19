@@ -1301,6 +1301,7 @@ impl SessionManager {
             activity,
             pending_message_ref,
             pending_notifications_ref,
+            waiting_command,
             pending_target,
             sandbox_context,
         ) = {
@@ -1324,6 +1325,7 @@ impl SessionManager {
             let activity = session_instance.activity.clone();
             let pending_message_ref = session_instance.pending_message.clone();
             let pending_notifications_ref = session_instance.pending_notifications.clone();
+            let waiting_command = session_instance.waiting_command.clone();
             let pending_target = session_instance.pending_new_context_target.clone();
 
             let mut tool_executions: Vec<_> = session_instance
@@ -1387,6 +1389,7 @@ impl SessionManager {
                 activity,
                 pending_message_ref,
                 pending_notifications_ref,
+                waiting_command,
                 pending_target,
                 session_instance.sandbox_context.clone(),
             )
@@ -1680,11 +1683,15 @@ impl SessionManager {
                     RunTask::PrepareHandoff => {
                         use crate::session::new_context::{Prepared, prepare_handoff};
                         match prepare_handoff(&mut agent, &pending_message_for_task).await? {
+                            // Not offered when the user already asked for a
+                            // `/new` or `/handoff` meanwhile.
                             Prepared::Prompt(prompt) => {
-                                events_clone.publish_ui(
-                                    &session_id_clone,
-                                    UiEvent::HandoffPrepared { prompt },
-                                );
+                                if waiting_command.lock().unwrap().is_none() {
+                                    events_clone.publish_ui(
+                                        &session_id_clone,
+                                        UiEvent::HandoffPrepared { prompt },
+                                    );
+                                }
                                 Ok(false)
                             }
                             Prepared::Nothing => Ok(false),
@@ -1704,7 +1711,7 @@ impl SessionManager {
             // `queue_user_message_while_running`), so each one is either
             // answered here or finds the session idle and starts a turn.
             let mut answered = false;
-            let (result, final_usage, final_state) = loop {
+            let (result, final_usage, final_state, waiting) = loop {
                 let result = match outcome {
                     Ok(answered_now) => {
                         answered |= answered_now;
@@ -1728,6 +1735,9 @@ impl SessionManager {
                 let final_state = {
                     let notifications = pending_notifications_for_task.lock().unwrap();
                     let message = pending_message_for_task.lock().unwrap();
+                    // Held like the queues: a `/new` or `/handoff` either
+                    // waits here or finds the session idle.
+                    let mut waiting = waiting_command.lock().unwrap();
                     let leftover = result.is_ok()
                         && !cancellation.is_cancelled()
                         && (notifications.is_some() || message.is_some());
@@ -1743,11 +1753,11 @@ impl SessionManager {
                             },
                         };
                         activity.set(final_state.clone());
-                        final_state
+                        (final_state, waiting.take())
                     })
                 };
-                if let Some(final_state) = final_state {
-                    break (result, final_usage, final_state);
+                if let Some((final_state, waiting)) = final_state {
+                    break (result, final_usage, final_state, waiting);
                 }
                 outcome = guarded_run(&session_id_clone, async {
                     agent.run_single_iteration().await.map(|()| true)
@@ -1773,14 +1783,6 @@ impl SessionManager {
                             activity_state: crate::session::instance::SessionActivityState::Idle,
                         },
                     );
-                    if let Some(github) = &github {
-                        crate::session::lifecycle::refresh_branch_after_run(
-                            &manager_for_outcome,
-                            &session_id_clone,
-                            github,
-                        )
-                        .await;
-                    }
                 }
                 Err(e) => {
                     error!("Agent failed for session {}: {:#}", session_id_clone, e);
@@ -1815,6 +1817,34 @@ impl SessionManager {
             // token delta comes from the state the run persisted.
             if let Some(recorder) = turn_recorder {
                 recorder.finish(result.as_ref().err().map(|e| format!("{e:#}")), final_usage);
+            }
+
+            // After the run has published its end, so the command's own run
+            // starts after it. A message a stopped or failed run leaves
+            // queued stays shown.
+            if let Some(command) = waiting {
+                events_clone.publish_ui(
+                    &session_id_clone,
+                    UiEvent::UpdatePendingMessage {
+                        message: crate::session::instance::pending_summary(
+                            &pending_message_for_task,
+                            &waiting_command,
+                        ),
+                    },
+                );
+                command.settle(result.is_ok() && !cancellation.is_cancelled());
+            }
+
+            // Last: its network calls do not hold up the waiting command.
+            if result.is_ok()
+                && let Some(github) = &github
+            {
+                crate::session::lifecycle::refresh_branch_after_run(
+                    &manager_for_outcome,
+                    &session_id_clone,
+                    github,
+                )
+                .await;
             }
 
             result
@@ -2957,27 +2987,61 @@ impl SessionManager {
         Ok(true)
     }
 
-    /// Get and clear pending message for editing (returns text-only summary for UI)
-    pub fn request_pending_message_for_edit(&mut self, session_id: &str) -> Result<Option<String>> {
-        // Get the active session instance and take the pending message
+    /// Let a `/new` or `/handoff` wait for the session's run to end. Returns
+    /// `false` for an idle session, which the caller starts the command in
+    /// instead.
+    ///
+    /// Like [`Self::queue_user_message_while_running`], the state is read
+    /// under the slot's lock, which a run holds while it goes idle: the
+    /// command either waits for the run or finds the session idle.
+    pub(crate) fn queue_command_while_running(
+        &self,
+        session_id: &str,
+        command: crate::session::new_context::WaitingCommand,
+    ) -> Result<bool> {
         let session_instance = self
             .active_sessions
             .get(session_id)
             .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
 
-        let mut pending = session_instance.pending_message.lock().unwrap();
-        Ok(pending.take().map(|blocks| pending_summary(&blocks)))
+        let mut waiting = session_instance.waiting_command.lock().unwrap();
+        if session_instance.get_activity_state().is_terminal() {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            waiting.is_none(),
+            "A /new or /handoff already waits for the agent to finish"
+        );
+        *waiting = Some(command);
+        Ok(true)
     }
 
-    /// Get current pending message text summary without clearing it
+    /// Take what the user queued out of the queue for editing: the pending
+    /// message and a waiting `/new` or `/handoff`. Returns their text.
+    pub fn request_pending_message_for_edit(&mut self, session_id: &str) -> Result<Option<String>> {
+        let session_instance = self
+            .active_sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
+
+        let taken = crate::session::instance::pending_summary(
+            &session_instance.pending_message,
+            &session_instance.waiting_command,
+        );
+        session_instance.pending_message.lock().unwrap().take();
+        // Dropped unsettled: the command will not start.
+        session_instance.waiting_command.lock().unwrap().take();
+        Ok(taken)
+    }
+
+    /// What the user has queued, as frontends show it, without taking it.
     pub fn get_pending_message(&self, session_id: &str) -> Result<Option<String>> {
         let session_instance = self
             .active_sessions
             .get(session_id)
             .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
 
-        let pending = session_instance.pending_message.lock().unwrap();
-        Ok(pending.as_ref().map(|blocks| pending_summary(blocks)))
+        Ok(session_instance.pending_summary())
     }
 }
 
@@ -3000,17 +3064,6 @@ async fn guarded_run(session_id: &str, run: impl Future<Output = Result<bool>>) 
             Err(anyhow::anyhow!("Agent panicked: {}", panic_msg))
         }
     }
-}
-
-/// Text summary of a pending message as the user typed it: injected
-/// instructions are left out.
-fn pending_summary(blocks: &[ContentBlock]) -> String {
-    let typed: Vec<ContentBlock> = blocks
-        .iter()
-        .filter(|block| !crate::injection::is_injection_block(block))
-        .cloned()
-        .collect();
-    crate::utils::content::text_summary_from_blocks(&typed)
 }
 
 #[cfg(test)]
@@ -3128,6 +3181,9 @@ mod tests {
             vec![
                 Message::new_user("task"),
                 Message::new_assistant("done").with_usage(usage.clone()),
+                // Its stream was cut short before any usage arrived.
+                Message::new_user("more"),
+                Message::new_assistant("stopped").with_usage(llm::Usage::zero()),
             ],
         );
 

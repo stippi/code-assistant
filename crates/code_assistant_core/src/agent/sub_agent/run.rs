@@ -290,6 +290,14 @@ impl DefaultSubAgentRunner {
                 iteration?;
                 cancellation.check()?;
                 answer = extract_last_assistant_text(&agent.message_history()).unwrap_or_default();
+                if let Some(limit) = agent
+                    .last_stop_reason()
+                    .and_then(llm::StopReason::limit_name)
+                {
+                    answer.push_str(&format!(
+                        "\n\n(The sub-agent's answer was cut off: it reached {limit}, so it may be incomplete.)"
+                    ));
+                }
                 if !options.require_file_references || has_file_references_with_line_ranges(&answer)
                 {
                     break;
