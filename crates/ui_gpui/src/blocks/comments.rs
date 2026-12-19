@@ -31,9 +31,11 @@ impl BlockView {
         }
     }
 
-    /// The selected passage of this block's text, if any.
+    /// The selected passage of this block's text, if any; of a table, only
+    /// the selected cells.
     fn current_selection(&self, cx: &gpui_kit::App) -> Option<String> {
         let text = self.markdown_state.as_ref()?.read(cx).selected_text();
+        let text = crate::shared::copied_tables::tidy(text.trim());
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_owned())
     }

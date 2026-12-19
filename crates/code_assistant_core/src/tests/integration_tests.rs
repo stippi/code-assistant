@@ -169,9 +169,10 @@ async fn test_tool_limit_with_realistic_anthropic_chunks() -> Result<()> {
                     // Trigger tool limit when we see the complete tool end
                     if acc.contains("</tool:read_files>") {
                         *tool_limit_triggered_clone.lock().unwrap() = true;
-                        return Err(anyhow::anyhow!(
-                            "Tool limit reached - only one tool per message allowed"
-                        ));
+                        return Err(llm::StopStreaming::new(
+                            "Tool limit reached - only one tool per message allowed",
+                        )
+                        .into());
                     }
                 }
                 Ok(())

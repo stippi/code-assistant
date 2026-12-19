@@ -56,10 +56,7 @@ impl RetryPolicy {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)
+        atomic_file::write(path, serde_json::to_string_pretty(self)?.as_bytes())
             .with_context(|| format!("Failed to write {}", path.display()))
     }
 
@@ -89,6 +86,15 @@ impl RetryPolicy {
 pub struct RetriesExhausted {
     pub retries: u32,
 }
+
+/// Context on an error the client could have retried but did not, because
+/// part of the answer had already reached the streaming callback: sending
+/// the request again would stream the answer a second time into the same
+/// view. Whoever receives it may send the request again after discarding
+/// the partial output, as often as the policy allows.
+#[derive(Debug, thiserror::Error)]
+#[error("failed after part of the answer was streamed")]
+pub struct FailedAfterOutput;
 
 #[cfg(test)]
 mod tests {
@@ -159,5 +165,23 @@ mod tests {
         };
         policy.save_to(&path).unwrap();
         assert_eq!(RetryPolicy::load_from(&path), policy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_replaces_the_file_instead_of_writing_into_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        std::fs::write(&path, "{}").unwrap();
+        // Writing into a read-only file in place fails; a rename does not.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+
+        RetryPolicy::default().save_to(&path).unwrap();
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_ne!(metadata.ino(), before);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o444);
     }
 }

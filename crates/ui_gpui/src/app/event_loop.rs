@@ -305,6 +305,8 @@ impl Gpui {
                     *self.current_session_id.lock().unwrap() = Some(session_id.clone());
                     // Reset activity state when switching sessions - it will be updated by subsequent events
                     *self.current_session_activity_state.lock().unwrap() = None;
+                    // A notice belongs to the run of the session it came from.
+                    *self.answer_notice.lock().unwrap() = None;
 
                     // Clear any stop request for the new session to start fresh
                     self.session_stop_requests
@@ -665,10 +667,13 @@ impl Gpui {
                 let persisted = self.persisted_projects.lock().unwrap().clone();
                 self.update_project_sidebar(cx, |sidebar, cx| {
                     sidebar.set_persisted_projects(persisted, cx);
-                    // Get updated sessions list
+                    // Get updated sessions list. Before the first listing it
+                    // holds only the sessions loaded so far; the flag is read
+                    // first, as it is set after the listing is stored.
+                    let listed = self.chat_sessions_loaded();
                     let updated_sessions = self.chat_sessions.lock().unwrap().clone();
                     let lifecycles = self.session_lifecycles.lock().unwrap().clone();
-                    sidebar.update_sessions(updated_sessions, lifecycles, cx);
+                    sidebar.update_sessions(updated_sessions, lifecycles, listed, cx);
                     cx.notify();
                 });
                 debug!("UI: Updated project sidebar for session metadata change");
@@ -761,6 +766,13 @@ impl Gpui {
                     } = &activity_state
                     {
                         *self.current_error.lock().unwrap() = Some(message.clone());
+                    } else if activity_state
+                        == code_assistant_core::session::instance::SessionActivityState::Idle
+                    {
+                        // A run that ended with a cut-off answer says so;
+                        // otherwise the banner clears as for any other state.
+                        *self.current_error.lock().unwrap() =
+                            self.answer_notice.lock().unwrap().take();
                     } else {
                         // Clear any session error when state moves away from Errored
                         // (but only if the current error came from this session —
@@ -835,6 +847,12 @@ impl Gpui {
                 crate::terminal::pool::mark_display_terminal_exited(&tool_id, exit_code, cx);
             }
 
+            UiEvent::AnswerCutOff { message } => {
+                // Shown in the error banner when the run ends (the session's
+                // activity state clears the banner); not an error state, so
+                // closing the banner only hides it.
+                *self.answer_notice.lock().unwrap() = Some(message);
+            }
             UiEvent::DisplayError { message } => {
                 debug!("UI: DisplayError event with message: {}", message);
                 // Store the error message in state
@@ -975,7 +993,8 @@ impl Gpui {
             }
             UiEvent::RequestNewContextTarget { .. }
             | UiEvent::NewContextTargetResolved { .. }
-            | UiEvent::HandoffPrepared { .. } => cx.refresh(),
+            | UiEvent::HandoffPrepared { .. }
+            | UiEvent::DraftReturned { .. } => cx.refresh(),
             UiEvent::SessionHandedOff { .. } => {}
             UiEvent::UpdateWorktreeData {
                 worktrees,

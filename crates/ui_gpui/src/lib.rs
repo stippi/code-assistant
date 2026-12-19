@@ -35,6 +35,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
+/// A message given back to a session's composer: (session id, text,
+/// attachments).
+type ReturnedDraft = (
+    String,
+    String,
+    Vec<code_assistant_core::persistence::DraftAttachment>,
+);
+
 actions!(
     code_assistant,
     [Quit, CloseWindow, InsertLineBreak, CancelAgent]
@@ -161,6 +169,9 @@ pub struct Gpui {
 
     // Error state management
     current_error: Arc<Mutex<Option<String>>>,
+    /// Why the viewed session's last answer stops where it does (cut off at
+    /// a token limit), shown in the error banner once the run has ended.
+    answer_notice: Arc<Mutex<Option<String>>>,
     // Transient status notification (auto-dismisses after a few seconds)
     transient_status: Arc<Mutex<Option<String>>>,
 
@@ -252,6 +263,10 @@ pub struct Gpui {
     // A handoff prompt prepared for the viewed session while it was idle:
     // (session id, prompt), picked up by the main screen's composer.
     prepared_handoff: Arc<Mutex<Option<(String, String)>>>,
+
+    // A message given back to the viewed session's composer (see
+    // `Gpui::return_draft`).
+    returned_draft: Arc<Mutex<Option<ReturnedDraft>>>,
 
     // Pending message edit state (for branching)
     pending_edit: Arc<Mutex<Option<PendingEdit>>>,
@@ -478,6 +493,7 @@ impl Gpui {
         self.message_queue.lock().unwrap().clear();
         *self.current_session_activity_state.lock().unwrap() = None;
         *self.current_error.lock().unwrap() = None;
+        *self.answer_notice.lock().unwrap() = None;
         *self.plan_state.lock().unwrap() = None;
         *self.current_model.lock().unwrap() = None;
         *self.current_effort.lock().unwrap() = Default::default();
@@ -568,6 +584,7 @@ impl Gpui {
 
             // Error state management
             current_error: Arc::new(Mutex::new(None)),
+            answer_notice: Arc::new(Mutex::new(None)),
             transient_status: Arc::new(Mutex::new(None)),
 
             // Current model selection
@@ -587,6 +604,7 @@ impl Gpui {
             pending_user_questions: Arc::new(Mutex::new(Vec::new())),
             pending_new_context_target: Arc::new(Mutex::new(None)),
             prepared_handoff: Arc::new(Mutex::new(None)),
+            returned_draft: Arc::new(Mutex::new(None)),
 
             // Pending message edit state
             pending_edit: Arc::new(Mutex::new(None)),

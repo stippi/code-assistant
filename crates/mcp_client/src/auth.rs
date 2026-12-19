@@ -46,8 +46,9 @@ pub struct AuthorizationRequired {
 /// typically `<config_dir>/mcp-oauth/<server>.json`), so one store instance
 /// backs exactly one server's credentials.
 ///
-/// Writes are atomic (write-to-temp-then-rename) and, on Unix, the file is
-/// created with `0600` permissions since it holds bearer/refresh tokens.
+/// Writes replace the file in one step ([`atomic_file::write_private`]); the
+/// file is readable only by its owner (`0600` on Unix), since it holds
+/// bearer and refresh tokens. A symlinked file stays a symlink.
 #[derive(Debug, Clone)]
 pub struct FileCredentialStore {
     path: PathBuf,
@@ -89,22 +90,10 @@ impl CredentialStore for FileCredentialStore {
     }
 
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| store_err(&format!("creating {}", parent.display()), error))?;
-        }
         let json = serde_json::to_vec_pretty(&credentials)
             .map_err(|error| store_err("serializing credentials", error))?;
-
-        // Write to a sibling temp file, then rename over the target so a
-        // reader never sees a half-written file.
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &json)
-            .map_err(|error| store_err(&format!("writing {}", tmp.display()), error))?;
-        restrict_permissions(&tmp)?;
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|error| store_err(&format!("renaming into {}", self.path.display()), error))?;
-        Ok(())
+        atomic_file::write_private(&self.path, &json)
+            .map_err(|error| store_err(&format!("writing {}", self.path.display()), error))
     }
 
     async fn clear(&self) -> Result<(), AuthError> {
@@ -117,19 +106,6 @@ impl CredentialStore for FileCredentialStore {
             )),
         }
     }
-}
-
-#[cfg(unix)]
-fn restrict_permissions(path: &Path) -> Result<(), AuthError> {
-    use std::os::unix::fs::PermissionsExt;
-    let perms = std::fs::Permissions::from_mode(0o600);
-    std::fs::set_permissions(path, perms)
-        .map_err(|error| store_err(&format!("chmod {}", path.display()), error))
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> Result<(), AuthError> {
-    Ok(())
 }
 
 /// Adapts a shared `Arc<dyn CredentialStore>` into an owned [`CredentialStore`]
@@ -251,6 +227,32 @@ mod tests {
         assert!(!store.path().exists());
         // Clearing an absent file is a no-op, not an error.
         store.clear().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saving_through_a_symlink_keeps_the_link_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles/server.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "{}").unwrap();
+        let link = dir.path().join("server.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let store = FileCredentialStore::new(&link);
+
+        store.save(sample_credentials()).await.unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("client-123")
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[cfg(unix)]

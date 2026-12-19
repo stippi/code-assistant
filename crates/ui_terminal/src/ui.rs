@@ -608,8 +608,24 @@ impl TerminalUI {
                     .clone()
                     .map(|session_id| (session_id, format!("/new {prompt}")));
             }
+            UiEvent::DraftReturned { text, .. } => {
+                // Only the current session's events get here. Attachments
+                // are not restored: the terminal composer shows them as
+                // placeholders of pasted content only.
+                let mut state = self.app_state.lock().await;
+                if let Some(session_id) = state.current_session_id.clone() {
+                    state.returned_drafts.push((session_id, text));
+                }
+            }
             // Handled by the event bridge, which can switch sessions.
             UiEvent::SessionHandedOff { .. } => {}
+            UiEvent::AnswerCutOff { message } => {
+                // Shown in the error strip until the next request starts.
+                if let Some(renderer) = self.renderer.lock().await.as_ref() {
+                    let mut renderer_guard = renderer.lock().await;
+                    renderer_guard.set_error(message);
+                }
+            }
             UiEvent::ShowTransientStatus { message } => {
                 debug!("Transient status: {}", message);
                 // In the terminal UI, show as a brief info message via the error strip

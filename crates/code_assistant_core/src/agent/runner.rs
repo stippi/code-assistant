@@ -286,6 +286,12 @@ impl Agent {
     }
 
     /// The messages on the active path, in order.
+    /// Why the last answer of the last run ended (see
+    /// `AgentRuntime::last_stop_reason`).
+    pub fn last_stop_reason(&self) -> Option<&llm::StopReason> {
+        self.runtime.last_stop_reason()
+    }
+
     pub fn message_history(&self) -> Vec<Message> {
         self.runtime.message_history()
     }

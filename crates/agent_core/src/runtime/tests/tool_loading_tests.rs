@@ -177,7 +177,10 @@ async fn a_search_is_answered_by_the_loop_and_restored_with_the_session() {
         json!({"query": "select:mcp__jira__search"}),
     )];
     let mut s = setup(&requests, 20_000, false);
-    s.f.agent.manage_tool_execution(&requests).await.unwrap();
+    s.f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
 
     let text = rendered(&s.f.agent, "s1");
     assert!(text.contains("## mcp__jira__search"), "{text}");
@@ -207,7 +210,10 @@ async fn call_tool_runs_the_named_tool_under_the_same_id() {
         json!({"name": "mcp__jira__search", "arguments": {"issue": "PROJ-1"}}),
     )];
     let mut s = setup(&requests, 20_000, false);
-    s.f.agent.manage_tool_execution(&requests).await.unwrap();
+    s.f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
 
     assert_eq!(*s.jira_calls.lock().unwrap(), [json!({"issue": "PROJ-1"})]);
     let execution = s.f.agent.journal.find("c1").unwrap();
@@ -229,7 +235,10 @@ async fn call_tool_without_required_arguments_answers_with_the_schema() {
         json!({"name": "mcp__jira__search", "arguments": {}}),
     )];
     let mut s = setup(&requests, 20_000, false);
-    s.f.agent.manage_tool_execution(&requests).await.unwrap();
+    s.f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
 
     assert!(s.jira_calls.lock().unwrap().is_empty());
     let text = rendered(&s.f.agent, "c1");
@@ -245,6 +254,9 @@ async fn call_tool_of_an_unknown_tool_points_to_the_search() {
         json!({"name": "mcp__nope__x", "arguments": {}}),
     )];
     let mut s = setup(&requests, 20_000, false);
-    s.f.agent.manage_tool_execution(&requests).await.unwrap();
+    s.f.agent
+        .manage_tool_execution(&requests, None)
+        .await
+        .unwrap();
     assert!(rendered(&s.f.agent, "c1").contains(SEARCH_TOOLS));
 }

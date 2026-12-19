@@ -295,6 +295,8 @@ impl MessageContainer {
                         NotificationKind::MonitorEvent { id } => format!("Monitor #{id}"),
                         NotificationKind::MonitorEnded { id } => format!("Monitor #{id} ended"),
                         NotificationKind::JobExited { .. } => "Background job finished".into(),
+                        NotificationKind::BrowserTakenOver => "Browser taken over".into(),
+                        NotificationKind::BrowserHandedBack => "Browser handed back".into(),
                     };
                     NotificationMessage {
                         label: format!("{label} · {}", notification.title),

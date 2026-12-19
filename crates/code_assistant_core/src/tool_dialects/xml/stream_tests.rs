@@ -65,7 +65,7 @@ mod tests {
         let input = "Let me read some files for you using <tool:read_files><param:path>src/main.rs</param:path></tool:read_files>";
 
         let expected_fragments = vec![
-            DisplayFragment::PlainText("Let me read some files for you using ".to_string()),
+            DisplayFragment::PlainText("Let me read some files for you using".to_string()),
             DisplayFragment::ToolName {
                 name: "read_files".to_string(),
                 id: "ignored".to_string(),
@@ -122,9 +122,13 @@ mod tests {
         // Process the input and expect an error
         let result = processor.process(&StreamingChunk::Text(input.to_string()));
 
-        // Should get a tool limit error
-        assert!(result.is_err(), "Expected tool limit error");
-        let error_msg = result.unwrap_err().to_string();
+        // Should get the error that stops the stream
+        let error = result.expect_err("Expected tool limit error");
+        assert!(
+            matches!(error, agent_core::ui::UIError::StopStreaming(_)),
+            "{error}"
+        );
+        let error_msg = error.to_string();
         assert!(
             error_msg.contains("Tool limit reached"),
             "Error should mention tool limit: {error_msg}"

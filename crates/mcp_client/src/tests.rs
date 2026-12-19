@@ -131,6 +131,7 @@ fn test_context() -> ToolContext<'static> {
         permission_handler: None,
         permissions: None,
         extensions: None,
+        cancellation: None,
     }
 }
 
@@ -1159,4 +1160,85 @@ async fn concurrent_calls_share_one_login() {
     }
     assert!(completed >= 1);
     assert_eq!(login.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A server whose `wait` tool runs until the client cancels the request,
+/// then reports the cancellation.
+struct CancellableServer {
+    entered: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+}
+
+impl ServerHandler for CancellableServer {
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(vec![
+            McpToolDescriptor::new(
+                "wait",
+                "Waits until cancelled",
+                schema(json!({ "type": "object" })),
+            ),
+        ]))
+    }
+
+    async fn call_tool(
+        &self,
+        _request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.entered.notify_one();
+        context.ct.cancelled().await;
+        self.cancelled.notify_one();
+        Err(ErrorData::internal_error("cancelled", None))
+    }
+}
+
+#[tokio::test]
+async fn stop_abandons_a_call_and_tells_the_server() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(tokio::sync::Notify::new());
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = CancellableServer {
+        entered: entered.clone(),
+        cancelled: cancelled.clone(),
+    };
+    tokio::spawn(async move {
+        let service = server.serve(server_io).await.unwrap();
+        let _ = service.waiting().await;
+    });
+    let connection = McpServerConnection::connect_transport("slow", client_io)
+        .await
+        .unwrap();
+    let mut registry = ToolRegistry::new();
+    let config = server_config(json!({ "command": "unused" }));
+    register_connection_tools(&mut registry, Arc::new(connection), &config, &[])
+        .await
+        .unwrap();
+    let tool = registry.get("mcp__slow__wait").unwrap();
+    let cancellation = tools_core::RunCancellation::default();
+    let mut context = test_context();
+    context.cancellation = Some(cancellation.clone());
+
+    let started = std::time::Instant::now();
+    let mut params = json!({});
+    let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(tool.invoke(&mut context, &mut params), async {
+            entered.notified().await;
+            cancellation.cancel();
+        })
+    })
+    .await
+    .expect("Stop did not end the call");
+    let output = output.unwrap();
+
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(!output.is_success());
+    let rendered = output.as_render().render(&mut ResourcesTracker::new());
+    assert!(rendered.contains("stopped by the user"), "{rendered}");
+    tokio::time::timeout(std::time::Duration::from_secs(5), cancelled.notified())
+        .await
+        .expect("the server was not told about the cancellation");
 }

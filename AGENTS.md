@@ -22,6 +22,7 @@ This is a Rust-based AI coding agent harness with multiple operational modes.
 ```
 Layer 0 (generic):    llm  command_executor  pty_session  fs_explorer  sandbox  web  git  github  terminal  terminal_output  audio
                       process_env       — the login environment every child process starts with
+                      atomic_file       — replaces config/state files in one step (symlinks kept, modes not widened)
                       terminal_view     — GPUI element that paints a `terminal` grid
                       app_update        — self-update manifest, download, swap
 Layer 1 (generic):    tools_core        — tool trait, registry, render, spec, permissions
@@ -137,6 +138,12 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   agent loop (`plugins::DefaultRecovery`) retries broken streams and empty
   answers (`agent_core::types::EmptyResponse`), which used to end a turn
   silently with *Resume*; see `docs/retry-policy.md`
+- Clients report why an answer ended (`LLMResponse::stop_reason`,
+  `llm::StopReason`); at the output limit the loop does not run a cut-off
+  last tool call, ends a cut-off text answer with a notice
+  (`AgentUiEvent::AnswerCutOff`) and fails an answer without content
+  (`NoAnswerWithinLimit`) instead of retrying it; `runtime/output_limit.rs`,
+  `docs/retry-policy.md`
 
 ### Built-in Tool Toggles
 - Groups of built-in tools (browser, web, terminal, sub-agents, wakeups,
@@ -345,8 +352,12 @@ Consequences:
 - Multiple agents run concurrently, one per session; `SessionEventPublisher`
   (`session/instance.rs`) implements the agent's `UserInterface` and records
   the in-flight state that snapshots include
-- Cancellation is a core-side per-session flag (`request_stop`), checked by
-  the agent at streaming checkpoints
+- Cancellation is a per-run token (`tools_core::RunCancellation`) that
+  `request_stop` cancels: the agent loop checks it at its checkpoints and
+  wakes on it while it waits, and running tools see it in
+  `ToolContext::cancellation`, so long waits (blocking commands,
+  `write_stdin`, MCP calls) end with what they have; background sub-agents
+  hang off the session's own token and keep running
 - ACP's session/prompt commands intentionally bypass `SessionService` and
   use `SessionManager` directly (protocol-adapter needs don't map onto it)
 - The filesystem `SessionWatcher` still pushes `UiEvent`s directly into

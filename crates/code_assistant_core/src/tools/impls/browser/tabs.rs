@@ -54,14 +54,20 @@ pub(crate) async fn tabs_context(
     input: &TabsContextInput,
 ) -> BrowserOutput {
     let profile = input.target.profile();
-    let Some(session) = manager.get_by_label(profile) else {
-        return BrowserOutput {
-            profile: profile.to_string(),
-            text: format!("No browser is open for profile '{profile}'."),
-            ..Default::default()
-        };
+    let session = match super::live_session(manager, profile).await {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return BrowserOutput {
+                profile: profile.to_string(),
+                text: format!("No browser is open for profile '{profile}'."),
+                ..Default::default()
+            };
+        }
+        Err(notice) => return BrowserOutput::failure(profile, notice),
     };
-    let _ = session.sync_tabs().await;
+    if let Err(output) = super::sync_or_discard(manager, profile, &session).await {
+        return output;
+    }
     let lines: Vec<String> = session
         .tabs()
         .await
@@ -118,11 +124,16 @@ pub(crate) async fn tabs_create(
     input: &TabsCreateInput,
 ) -> BrowserOutput {
     let profile = input.target.profile();
-    let was_open = manager.get_by_label(profile).is_some();
+    // Asked of the live browser: a dead one is replaced by a fresh one.
+    let live = super::live_session(manager, profile).await;
+    let was_open = matches!(live, Ok(Some(_)));
     let session = match get_or_open(manager, profile).await {
-        Ok(s) => s,
+        Ok((s, _)) => s,
         Err(e) => return BrowserOutput::failure(profile, format!("Failed to open browser: {e}")),
     };
+    let replaced = live
+        .err()
+        .map(|notice| format!("{notice} This is a new browser.\n\n"));
     // A browser that was just opened already has its fresh blank tab.
     let tab = if was_open {
         session.create_tab(input.foreground).await
@@ -138,7 +149,8 @@ pub(crate) async fn tabs_create(
             BrowserOutput {
                 profile: profile.to_string(),
                 text: format!(
-                    "Opened tab {}{}",
+                    "{}Opened tab {}{}",
+                    replaced.unwrap_or_default(),
                     tab.id(),
                     if active {
                         " (active)"
@@ -352,6 +364,170 @@ mod tests {
                 tab_id: Some(tab_id.into()),
             },
         }
+    }
+
+    /// A browser that died behind the agent's back is replaced on the next
+    /// call instead of being used, and the call that opens one starts fresh.
+    #[tokio::test]
+    async fn a_dead_browser_is_replaced_instead_of_reused() -> Result<()> {
+        let mut fixture = ToolTestFixture::new().with_browser_sessions();
+        let mut context = fixture.context();
+        let mut create = TabsCreateInput {
+            foreground: false,
+            target: Target::default(),
+        };
+        BrowserTabsCreateTool
+            .execute(&mut context, &mut create)
+            .await?;
+        let dead = fixture
+            .browser_sessions()
+            .unwrap()
+            .get_by_label("default")
+            .unwrap();
+        dead.close().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while dead.is_responsive() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+
+        let mut context = fixture.context();
+        let mut list = TabsContextInput {
+            target: Target::default(),
+        };
+        let listed = render(
+            BrowserTabsContextTool
+                .execute(&mut context, &mut list)
+                .await?,
+        );
+        assert!(
+            listed.contains("stopped responding") && listed.contains("Its tabs are gone"),
+            "the model learns that the browser died: {listed}"
+        );
+
+        let opened = render(
+            BrowserTabsCreateTool
+                .execute(&mut context, &mut create)
+                .await?,
+        );
+        assert_eq!(opened, "Opened tab t1 (active)");
+        let manager = fixture.browser_sessions().unwrap();
+        let fresh = manager.get_by_label("default").unwrap();
+        assert_ne!(fresh.instance(), dead.instance());
+        manager.close_all().await;
+        Ok(())
+    }
+
+    /// Opening a tab right after the browser died opens the new browser's
+    /// first tab, not a second one next to it.
+    #[tokio::test]
+    async fn a_tab_opened_on_a_dead_browser_is_the_new_browsers_first() -> Result<()> {
+        let mut fixture = ToolTestFixture::new().with_browser_sessions();
+        let mut context = fixture.context();
+        let mut create = TabsCreateInput {
+            foreground: false,
+            target: Target::default(),
+        };
+        BrowserTabsCreateTool
+            .execute(&mut context, &mut create)
+            .await?;
+        let dead = fixture
+            .browser_sessions()
+            .unwrap()
+            .get_by_label("default")
+            .unwrap();
+        dead.close().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while dead.is_responsive() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+
+        let mut context = fixture.context();
+        let opened = render(
+            BrowserTabsCreateTool
+                .execute(&mut context, &mut create)
+                .await?,
+        );
+        assert!(opened.ends_with("Opened tab t1 (active)"), "{opened}");
+        assert!(
+            opened.contains("stopped responding") && opened.contains("Its tabs are gone"),
+            "the model learns that the browser died: {opened}"
+        );
+        let manager = fixture.browser_sessions().unwrap();
+        let fresh = manager.get_by_label("default").unwrap();
+        assert_eq!(fresh.tabs().await.len(), 1);
+        manager.close_all().await;
+        Ok(())
+    }
+
+    /// Close the default browser behind the tools' back and wait until it
+    /// counts as dead.
+    async fn kill_browser(fixture: &ToolTestFixture) -> Result<()> {
+        let dead = fixture
+            .browser_sessions()
+            .unwrap()
+            .get_by_label("default")
+            .unwrap();
+        dead.close().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while dead.is_responsive() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Calls that use the browser, opening one or not, say once that the
+    /// browser before died.
+    #[tokio::test]
+    async fn the_next_call_says_that_the_browser_died() -> Result<()> {
+        let mut fixture = ToolTestFixture::new().with_browser_sessions();
+        let mut nav = NavigateInput {
+            url: "data:text/html,<title>One</title>".into(),
+            target: Target::default(),
+        };
+        let mut resize = ResizeInput {
+            preset: Some(Preset::Mobile),
+            width: None,
+            height: None,
+            color_scheme: None,
+            target: Target::default(),
+        };
+        let mut context = fixture.context();
+        BrowserNavigateTool.execute(&mut context, &mut nav).await?;
+        kill_browser(&fixture).await?;
+        // A call that does not open a browser.
+        let mut context = fixture.context();
+        let resized = render(
+            BrowserResizeWindowTool
+                .execute(&mut context, &mut resize)
+                .await?,
+        );
+        assert!(
+            resized.contains("stopped responding") && resized.contains("Its tabs are gone"),
+            "{resized}"
+        );
+        let navigated = render(BrowserNavigateTool.execute(&mut context, &mut nav).await?);
+        assert!(
+            !navigated.contains("stopped responding"),
+            "said once: {navigated}"
+        );
+
+        // A call that opens one.
+        kill_browser(&fixture).await?;
+        let mut context = fixture.context();
+        let navigated = render(BrowserNavigateTool.execute(&mut context, &mut nav).await?);
+        assert!(
+            navigated.contains("stopped responding") && navigated.contains("Its tabs are gone"),
+            "{navigated}"
+        );
+        assert!(navigated.contains("One"), "{navigated}");
+        fixture.browser_sessions().unwrap().close_all().await;
+        Ok(())
     }
 
     #[tokio::test]

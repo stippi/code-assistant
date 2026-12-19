@@ -95,7 +95,11 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
             service.clone(),
             voice_events,
             super::voice::audio_factory(),
-            code_assistant_core::voice::default_connector_factory(),
+            if config.playback.is_some() {
+                code_assistant_core::session::playback::refusing_voice_connector_factory()
+            } else {
+                code_assistant_core::voice::default_connector_factory()
+            },
         );
         gui.set_voice_service(voice);
         worker
@@ -208,13 +212,11 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
             // not need it.
             let goal_service = service.clone();
             let goal_model = config.model.clone();
+            let playback = config.playback.is_some();
             tokio::spawn(async move {
-                match llm::factory::create_llm_client_from_model(
+                match code_assistant_core::session::playback::goal_evaluator_client(
                     &goal_model,
-                    None,
-                    None,
-                    false,
-                    None,
+                    playback,
                 )
                 .await
                 {

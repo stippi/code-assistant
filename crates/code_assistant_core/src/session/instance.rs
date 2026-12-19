@@ -9,6 +9,7 @@ use crate::agent::SubAgentCancellationRegistry;
 use crate::persistence::{
     ChatMetadata, ChatSession, FileSessionPersistence, JournalVersion, NodeId,
 };
+use crate::session::new_context::WaitingCommand;
 use crate::ui::streaming::create_stream_processor;
 use crate::ui::ui_events::{MessageData, MessageRole, UiEvent};
 use crate::ui::{DisplayFragment, UIError, UserInterface};
@@ -252,6 +253,43 @@ fn tool_result_data(
     })
 }
 
+/// Where a session keeps its [`WaitingCommand`].
+pub(crate) type WaitingCommandSlot = Arc<Mutex<Option<WaitingCommand>>>;
+
+/// The text of queued content as frontends show it: without hidden blocks
+/// such as an invoked skill's body.
+pub(crate) fn typed_summary(blocks: &[ContentBlock]) -> String {
+    let typed: Vec<ContentBlock> = blocks
+        .iter()
+        .filter(|block| !crate::injection::is_injection_block(block))
+        .cloned()
+        .collect();
+    crate::utils::content::text_summary_from_blocks(&typed)
+}
+
+/// What the user has queued in a running session, as frontends show it:
+/// the queued message, then a waiting `/new` or `/handoff`.
+pub(crate) fn pending_summary(
+    message: &Mutex<Option<Vec<ContentBlock>>>,
+    command: &Mutex<Option<WaitingCommand>>,
+) -> Option<String> {
+    let message = message
+        .lock()
+        .unwrap()
+        .as_deref()
+        .map(typed_summary)
+        .filter(|text| !text.is_empty());
+    let command = command
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|command| command.message().to_string());
+    match (message, command) {
+        (Some(message), Some(command)) => Some(format!("{message}\n\n{command}")),
+        (message, command) => message.or(command),
+    }
+}
+
 /// Represents a single session instance with its own agent and state
 pub struct SessionInstance {
     /// The session data (messages, metadata, etc.), with its tool results
@@ -289,10 +327,6 @@ pub struct SessionInstance {
     /// Current activity state of this session (shared with the publisher)
     pub activity: SessionActivity,
 
-    /// Set when a user requests the running agent to stop; checked by the
-    /// agent at streaming checkpoints. Cleared when a new agent starts.
-    pub stop_requested: Arc<std::sync::atomic::AtomicBool>,
-
     /// Whether the user named the session. Shared with running agents, so a
     /// rename while one works withdraws its `name_session` tool at once.
     /// Only ever turns on.
@@ -306,6 +340,10 @@ pub struct SessionInstance {
     /// [`Self::pending_message`]: they reach the model as a message of their
     /// own and never show up in, or get edited with, what the user queued.
     pub pending_notifications: Arc<Mutex<Option<Vec<ContentBlock>>>>,
+
+    /// A `/new` or `/handoff` sent while the agent runs; it starts when the
+    /// run ends (see [`crate::session::new_context::WaitingCommand`]).
+    pub(crate) waiting_command: WaitingCommandSlot,
 
     /// Tracks sandbox-approved roots for this session
     pub sandbox_context: Arc<SandboxContext>,
@@ -421,9 +459,9 @@ impl SessionInstance {
             tool_status_buffer: Arc::new(Mutex::new(HashMap::new())),
             in_flight_node_id: Arc::new(Mutex::new(None)),
             activity: SessionActivity::default(),
-            stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_message: Arc::new(Mutex::new(None)),
             pending_notifications: Arc::new(Mutex::new(None)),
+            waiting_command: Arc::new(Mutex::new(None)),
             sandbox_context,
             permissions: tools_core::ToolPermissions::default(),
             pending_permission_requests: Arc::new(
@@ -452,14 +490,14 @@ impl SessionInstance {
         self.sub_agent_cancellation_registry.cancel(tool_id)
     }
 
-    /// Ask the running agent to stop at its next streaming checkpoint.
-    /// Pending permission requests resolve as denied and an open target
-    /// question is dropped, so the agent does not stay blocked waiting for
-    /// an answer.
+    /// Stop the running agent: cancel the run's token, which the loop
+    /// checks at its checkpoints and wakes on while it waits, and which
+    /// running tools see in their context; a tool still running after a
+    /// grace period is abandoned by the run. Pending permission requests
+    /// resolve as denied and an open target question is dropped, so the
+    /// agent does not stay blocked waiting for an answer.
     pub fn request_stop(&self) {
         self.cancellation.cancel();
-        self.stop_requested
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.pending_permission_requests.deny_all();
         self.pending_new_context_target.cancel();
         self.pending_questions.cancel_all();
@@ -471,7 +509,6 @@ impl SessionInstance {
     pub fn begin_agent_run(&mut self) {
         self.cancellation = tools_core::RunCancellation::default();
         self.activity = SessionActivity::default();
-        self.stop_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Ok(mut buf) = self.tool_status_buffer.lock() {
             buf.clear();
         }
@@ -528,25 +565,9 @@ impl SessionInstance {
         self.set_activity_state(SessionActivityState::Idle);
     }
 
-    /// Get the current context size occupied by the most recent assistant
-    /// message. All token categories count: input and cache-write tokens are
-    /// both part of the prompt, cache-read tokens were replayed from the cache
-    /// into the prompt, and the output tokens become part of the prompt on the
-    /// next request.
+    /// The context size of the last request whose usage is known.
     pub fn get_current_context_size(&self) -> u32 {
-        // Find the most recent assistant message with usage data
-        for message in self.session.get_active_messages().iter().rev() {
-            if matches!(message.role, llm::MessageRole::Assistant)
-                && let Some(usage) = &message.usage
-            {
-                return usage
-                    .input_tokens
-                    .saturating_add(usage.cache_creation_input_tokens)
-                    .saturating_add(usage.cache_read_input_tokens)
-                    .saturating_add(usage.output_tokens);
-            }
-        }
-        0
+        self.get_last_usage().context_tokens()
     }
 
     /// Calculate total usage across the entire session
@@ -565,16 +586,18 @@ impl SessionInstance {
         total
     }
 
-    /// Get usage from the most recent assistant message
+    /// Usage of the most recent assistant message that reports any: an
+    /// answer whose stream was cut short has none.
     fn get_last_usage(&self) -> llm::Usage {
-        for message in self.session.get_active_messages().iter().rev() {
-            if matches!(message.role, llm::MessageRole::Assistant)
-                && let Some(usage) = &message.usage
-            {
-                return usage.clone();
-            }
-        }
-        llm::Usage::zero()
+        self.session
+            .get_active_messages()
+            .iter()
+            .rev()
+            .filter(|message| matches!(message.role, llm::MessageRole::Assistant))
+            .filter_map(|message| message.usage.as_ref())
+            .find(|usage| usage.context_tokens() > 0)
+            .cloned()
+            .unwrap_or_else(llm::Usage::zero)
     }
 
     /// The session-list entry describing the current state of this session.
@@ -665,12 +688,19 @@ impl SessionInstance {
             in_flight_node_id: self.in_flight_node_id.clone(),
             tool_status_buffer: self.tool_status_buffer.clone(),
             activity: self.activity.clone(),
-            stop_requested: self.stop_requested.clone(),
             session_id: self.session.id.clone(),
             turn_recorder,
             pending_questions: self.pending_questions.clone(),
             running_sub_agents: self.running_sub_agents.clone(),
+            pending_message: self.pending_message.clone(),
+            waiting_command: self.waiting_command.clone(),
         })
+    }
+
+    /// What the user has queued, as frontends show it (see
+    /// [`pending_summary`]).
+    pub(crate) fn pending_summary(&self) -> Option<String> {
+        pending_summary(&self.pending_message, &self.waiting_command)
     }
 
     /// Generate UI events for connecting to this session.
@@ -732,11 +762,7 @@ impl SessionInstance {
 
         let metadata = self.metadata();
 
-        let pending_message = self.pending_message.lock().ok().and_then(|pending| {
-            pending
-                .as_ref()
-                .map(|blocks| crate::utils::content::text_summary_from_blocks(blocks))
-        });
+        let pending_message = self.pending_summary();
 
         Ok(crate::session::SessionSnapshot {
             session_id: self.session.id.clone(),
@@ -1189,7 +1215,6 @@ struct SessionEventPublisher {
     /// snapshots (persisted results take precedence when merging).
     tool_status_buffer: Arc<Mutex<ToolStatusBuffer>>,
     activity: SessionActivity,
-    stop_requested: Arc<std::sync::atomic::AtomicBool>,
     session_id: String,
     /// Synchronous tee for a controller-started turn (see
     /// [`crate::session::turn`]); `None` for ordinary user turns.
@@ -1198,6 +1223,11 @@ struct SessionEventPublisher {
     pending_questions: Arc<crate::session::questions::PendingQuestions>,
     /// Finished background agents leave it when their result appears.
     running_sub_agents: Arc<crate::agent::sub_agent::RunningSubAgents>,
+    /// What the user queued (see [`SessionInstance::pending_message`] and
+    /// [`SessionInstance::waiting_command`]), to show again what still
+    /// waits once the agent has taken in the queued message.
+    pending_message: Arc<Mutex<Option<Vec<ContentBlock>>>>,
+    waiting_command: WaitingCommandSlot,
 }
 
 impl SessionEventPublisher {
@@ -1312,7 +1342,19 @@ impl UserInterface for SessionEventPublisher {
             }
             _ => false,
         };
+        // Frontends clear the pending message when the queued input appears
+        // in the transcript; a `/new` or `/handoff` still waits, though.
+        let still_waiting = matches!(event, UiEvent::DisplayUserInput { .. })
+            && self.waiting_command.lock().unwrap().is_some();
         self.events.publish_ui(&self.session_id, event);
+        if still_waiting {
+            self.events.publish_ui(
+                &self.session_id,
+                UiEvent::UpdatePendingMessage {
+                    message: pending_summary(&self.pending_message, &self.waiting_command),
+                },
+            );
+        }
         if delivered {
             self.events.publish_ui(
                 &self.session_id,
@@ -1405,10 +1447,12 @@ impl UserInterface for SessionEventPublisher {
         );
     }
 
+    /// The run's token stops the agent (and its foreground sub-agents,
+    /// whose tokens are its children). The publisher is no stop signal of
+    /// its own: background sub-agents report through it after the run that
+    /// started them was stopped, and must keep running.
     fn should_streaming_continue(&self) -> bool {
-        !self
-            .stop_requested
-            .load(std::sync::atomic::Ordering::Relaxed)
+        true
     }
 
     fn notify_rate_limit(&self, seconds_remaining: u64) {
@@ -1644,11 +1688,12 @@ mod tests {
             in_flight_node_id: Arc::new(Mutex::new(None)),
             tool_status_buffer: Arc::new(Mutex::new(HashMap::new())),
             activity,
-            stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_id: session_id.to_string(),
             turn_recorder: None,
             pending_questions: Arc::default(),
             running_sub_agents: Arc::default(),
+            pending_message: Arc::default(),
+            waiting_command: Arc::default(),
         }
     }
 

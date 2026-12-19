@@ -404,7 +404,8 @@ impl Tool for ReadFilesTool {
         let root = explorer.root_dir();
         let mut requests = Vec::new();
         for path_str in input.paths.clone() {
-            match PathWithLineRange::parse(&path_str) {
+            // A file whose name only looks like `name:12` is read whole.
+            match PathWithLineRange::parse_preferring(&path_str, |path| root.join(path).is_file()) {
                 Ok(parsed) => requests.push((path_str, parsed)),
                 Err(e) => failed_files.push((PathBuf::from(path_str), e.to_string())),
             }
@@ -1230,6 +1231,28 @@ mod tests {
         );
         let canonical = dir.path().join("outside.txt").canonicalize().unwrap();
         assert_eq!(*mediator.asked.lock().unwrap(), vec![vec![canonical]]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_names_with_colons_are_read() {
+        let (dir, mut fixture) = outside_setup();
+        let project = dir.path().join("proj");
+        std::fs::write(project.join("12:30 notes.md"), "notes").unwrap();
+        std::fs::write(project.join("backup:2"), "literal").unwrap();
+        std::fs::write(project.join("backup"), "one\ntwo").unwrap();
+        let mut input = read_input(&["12:30 notes.md", "backup:2", "inside.txt:1"]);
+
+        let output = ReadFilesTool
+            .execute(&mut fixture.context(), &mut input)
+            .await
+            .unwrap();
+
+        assert!(output.failed_files.is_empty(), "{:?}", output.failed_files);
+        let content = |path: &str| output.loaded_files[&PathBuf::from(path)].content.clone();
+        assert_eq!(content("12:30 notes.md"), "notes");
+        assert_eq!(content("backup:2"), "literal");
+        assert_eq!(content("inside.txt:1"), "inside");
     }
 
     #[tokio::test]

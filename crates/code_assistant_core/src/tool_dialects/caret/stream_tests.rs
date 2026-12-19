@@ -177,7 +177,7 @@ fn test_caret_must_start_at_line_beginning() {
     let input = "Some text ^^^not_a_tool and more text\n^^^real_tool\n^^^\n";
 
     let expected_fragments = vec![
-        DisplayFragment::PlainText("Some text ^^^not_a_tool and more text\n".to_string()),
+        DisplayFragment::PlainText("Some text ^^^not_a_tool and more text".to_string()),
         DisplayFragment::ToolName {
             name: "real_tool".to_string(),
             id: "tool-42-1".to_string(),
@@ -206,8 +206,9 @@ fn test_simple_text_processing() {
     // Test that simple text without caret syntax works correctly
     let input = "Hello world\nThis is a test\n";
 
+    // The trailing newline waits for what follows (more text shows it)
     let expected_fragments = vec![DisplayFragment::PlainText(
-        "Hello world\nThis is a test\n".to_string(),
+        "Hello world\nThis is a test".to_string(),
     )];
 
     let test_ui = process_chunked_text(input, 1);
@@ -245,7 +246,7 @@ fn test_simple_text_processing() {
 /// "^", "^", "^", "\n"
 ///
 /// The processor must:
-/// 1. Emit regular text immediately: "Let me help you.\n"
+/// 1. Emit regular text immediately: "Let me help you."
 /// 2. Buffer and recognize: "^^^read_files" as complete tool start
 /// 3. Parse parameter: "project: test"
 /// 4. Recognize tool end: "^^^"
@@ -278,7 +279,7 @@ fn test_caret_chunked_across_tool_opening() {
 
         // Check the essential fragments are present
         assert!(
-            matches!(fragments[0], DisplayFragment::PlainText(ref text) if text == "Let me help you.\n")
+            matches!(fragments[0], DisplayFragment::PlainText(ref text) if text == "Let me help you.")
         );
         assert!(
             matches!(fragments[1], DisplayFragment::ToolName { ref name, .. } if name == "read_files")
@@ -430,7 +431,7 @@ fn test_caret_false_positive_prevention() {
 
     let expected_fragments = vec![
         DisplayFragment::PlainText(
-            "Here's some code:\n```\n^^^not-a-tool\n```\nAnd here's a real tool:\n".to_string(),
+            "Here's some code:\n```\n^^^not-a-tool\n```\nAnd here's a real tool:".to_string(),
         ),
         DisplayFragment::ToolName {
             name: "list_projects".to_string(),
@@ -513,7 +514,7 @@ fn test_caret_raw_vs_merged_fragments() {
 
     // The merged result should still be correct
     let expected_fragments = vec![
-        DisplayFragment::PlainText("Let me\n help you\n\n".to_string()),
+        DisplayFragment::PlainText("Let me\n help you".to_string()),
         DisplayFragment::ToolName {
             name: "read_files".to_string(),
             id: "tool-42-1".to_string(),
@@ -562,8 +563,9 @@ fn test_streaming_vs_buffering_behavior() {
         !fragments_after_hello.is_empty(),
         "Regular text should be emitted immediately, not buffered until complete line"
     );
+    // The trailing space waits for what follows
     assert!(
-        matches!(fragments_after_hello[0], DisplayFragment::PlainText(ref text) if text == "Hello ")
+        matches!(fragments_after_hello[0], DisplayFragment::PlainText(ref text) if text == "Hello")
     );
 
     // Send more text
@@ -732,7 +734,12 @@ fn test_caret_tool_blocking_with_non_whitespace() {
         "Should get error when trying to emit non-whitespace after complete tool"
     );
 
-    let error_msg = result.unwrap_err().to_string();
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, agent_core::ui::UIError::StopStreaming(_)),
+        "{error}"
+    );
+    let error_msg = error.to_string();
     assert!(
         error_msg.contains("Tool limit reached"),
         "Error should mention tool limit"
@@ -821,8 +828,8 @@ fn test_smart_filter_allows_chaining_read_tools() {
     let result = processor.process(&StreamingChunk::Text(input1.to_string()));
     assert!(result.is_ok(), "First read tool should succeed");
 
-    // Process text between tools
-    let between_text = "Now let me list the files:";
+    // Process text between tools (a fence opens only at the start of a line)
+    let between_text = "\nNow let me list the files:\n";
     let result = processor.process(&StreamingChunk::Text(between_text.to_string()));
     assert!(result.is_ok(), "Text between read tools should be allowed");
 
@@ -871,8 +878,8 @@ fn test_smart_filter_blocks_write_tool_after_read_tool() {
     let result = processor.process(&StreamingChunk::Text(input1.to_string()));
     assert!(result.is_ok(), "First read tool should succeed");
 
-    // Process text between tools
-    let between_text = "Now let me write to a file:";
+    // Process text between tools (a fence opens only at the start of a line)
+    let between_text = "\nNow let me write to a file:\n";
     let result = processor.process(&StreamingChunk::Text(between_text.to_string()));
     assert!(result.is_ok(), "Text between tools should be buffered");
 

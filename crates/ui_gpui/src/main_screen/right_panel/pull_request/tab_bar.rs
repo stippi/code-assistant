@@ -126,8 +126,7 @@ fn checks_list(
                     .text_color(theme.foreground)
                     .child(check.name.clone())
                     .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
-                            .build(window, cx)
+                        crate::shared::tooltip::wrapping_tooltip(tooltip.clone(), window, cx)
                     }),
             )
             .child(

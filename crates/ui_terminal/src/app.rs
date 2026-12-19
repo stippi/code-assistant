@@ -169,7 +169,7 @@ impl Actions {
         tokio::spawn(async move {
             match this
                 .service
-                .queue_user_message(session_id, message, attachments)
+                .queue_user_message(session_id, message.clone(), attachments.clone())
                 .await
             {
                 Ok(pending) => {
@@ -178,7 +178,17 @@ impl Actions {
                         .send_event(UiEvent::UpdatePendingMessage { message: pending })
                         .await;
                 }
-                Err(e) => this.display_error(format!("Failed to queue message: {e:#}")),
+                Err(e) => {
+                    // The composer was cleared on send: give the message back.
+                    let _ = this
+                        .ui
+                        .send_event(UiEvent::DraftReturned {
+                            text: message,
+                            attachments,
+                        })
+                        .await;
+                    this.display_error(format!("Failed to queue message: {e:#}"));
+                }
             }
         });
     }
@@ -748,6 +758,19 @@ async fn event_loop(
                     && input_manager.textarea.is_empty()
                 {
                     input_manager.textarea.insert_str(&text);
+                }
+                // Give back messages the session did not take, in front of
+                // what the user has typed since.
+                for (session_id, text) in std::mem::take(&mut state.returned_drafts) {
+                    if state.current_session_id.as_ref() != Some(&session_id) {
+                        continue;
+                    }
+                    let text = if input_manager.textarea.is_empty() {
+                        text
+                    } else {
+                        format!("{text}\n\n")
+                    };
+                    input_manager.textarea.insert_str_at(0, &text);
                 }
                 renderer_guard.set_plan_expanded(state.plan_expanded);
                 renderer_guard.set_overlay_active(state.is_overlay_active());
@@ -1413,8 +1436,11 @@ impl TerminalTuiApp {
         // user-set durable goals (/goal) one bounded turn at a time. The verdicts
         // come from an LLM evaluator on the configured model; without a
         // usable provider the goals simply stay parked.
-        match llm::factory::create_llm_client_from_model(&config.model, None, None, false, None)
-            .await
+        match code_assistant_core::session::playback::goal_evaluator_client(
+            &config.model,
+            config.playback.is_some(),
+        )
+        .await
         {
             Ok(provider) => {
                 code_assistant_core::goals::spawn_goal_controller(
