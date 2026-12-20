@@ -120,7 +120,7 @@ fn sub_agent_activity_text(
 }
 
 /// `42s`, `3m 05s`, `1h 02m`: until now, or until it `ended`.
-fn elapsed_text(
+pub(super) fn elapsed_text(
     started_at: chrono::DateTime<chrono::Utc>,
     ended: Option<chrono::DateTime<chrono::Utc>>,
 ) -> String {

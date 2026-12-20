@@ -1,6 +1,7 @@
 mod about_dialog;
 pub(crate) mod agents_panel;
 mod mcp_login_prompt;
+pub(crate) mod monitors_panel;
 pub mod project_dialog;
 mod question_prompt;
 pub mod right_panel;
@@ -156,6 +157,8 @@ pub struct MainScreen {
     _input_area_subscription: Subscription,
     /// The running agents, above the input.
     agents_panel: Entity<agents_panel::AgentsPanel>,
+    /// The running monitors, above the agents.
+    monitors_panel: Entity<monitors_panel::MonitorsPanel>,
     /// The viewed session's name in the title bar, renamed in place.
     session_title: Entity<session_title::SessionTitle>,
     _session_title_subscription: Subscription,
@@ -182,6 +185,10 @@ impl MainScreen {
         let agents_panel = {
             let messages_view = messages_view.clone();
             cx.new(|cx| agents_panel::AgentsPanel::new(messages_view, cx))
+        };
+        let monitors_panel = {
+            let messages_view = messages_view.clone();
+            cx.new(|cx| monitors_panel::MonitorsPanel::new(messages_view, cx))
         };
 
         // Create the input area
@@ -261,6 +268,7 @@ impl MainScreen {
             project_sidebar,
             messages_view,
             agents_panel,
+            monitors_panel,
             session_title,
             _session_title_subscription: session_title_subscription,
             plan_banner,
@@ -2323,8 +2331,10 @@ impl Render for MainScreen {
                                     .bg(cx.theme().background)
                                     .border_t_1()
                                     .border_color(cx.theme().border)
-                                    // The running agents, above the input
-                                    // and outside the scrolling conversation.
+                                    // The running monitors and agents,
+                                    // above the input and outside the
+                                    // scrolling conversation.
+                                    .child(self.monitors_panel.clone())
                                     .child(self.agents_panel.clone())
                                     .child(frame_profile::timed(
                                         "region.input",

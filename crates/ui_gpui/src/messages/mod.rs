@@ -104,8 +104,8 @@ pub struct MessagesView {
     /// The viewed session's wakeups still to fire, soonest first; shown
     /// below the transcript while the agent is not running.
     armed_wakeups: Vec<ArmedWakeupInfo>,
-    /// The viewed session's running monitors, oldest first; shown with the
-    /// wakeups.
+    /// The viewed session's running monitors, oldest first; the monitors
+    /// panel above the input shows them.
     active_monitors: Vec<ActiveMonitorInfo>,
     /// Renders the wakeup countdown again when its text changes.
     wakeup_refresh_task: Option<Task<()>>,
@@ -920,7 +920,6 @@ impl MessagesView {
     ) {
         if self.active_monitors != monitors {
             self.active_monitors = monitors;
-            self.wakeup_refresh_task = None;
             cx.notify();
         }
     }
@@ -1008,16 +1007,15 @@ impl Render for MessagesView {
                 )
             });
 
-        // Wakeups still to fire and running monitors, while nothing else
-        // shows that the session goes on.
+        // Wakeups still to fire, while nothing else shows that the session
+        // goes on. (Running monitors show above the input.)
         let agent_running = self
             .activity_state
             .lock()
             .ok()
             .and_then(|g| g.clone())
             .is_some_and(|s| !s.is_terminal());
-        let has_wakeups =
-            (!self.armed_wakeups.is_empty() || !self.active_monitors.is_empty()) && !agent_running;
+        let has_wakeups = !self.armed_wakeups.is_empty() && !agent_running;
         if has_wakeups && self.wakeup_refresh_task.is_none() {
             // The next spinner frame, or earlier when the countdown changes.
             let next_frame = Duration::from_millis(

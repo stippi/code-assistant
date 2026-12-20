@@ -1076,6 +1076,22 @@ impl SessionService {
         .await
     }
 
+    /// The latest output lines (oldest first, at most
+    /// [`crate::session::monitor::OUTPUT_HISTORY_LINES`]) of a running
+    /// monitor of `session_id` — what it saw, including lines its messages
+    /// left out. `None` when the monitor is not running.
+    pub async fn monitor_output(
+        &self,
+        session_id: String,
+        monitor_id: u64,
+    ) -> Result<Option<Vec<crate::session::monitor::MonitorOutputLine>>> {
+        self.call_io(move |ctx| async move {
+            let manager = ctx.manager.lock().await;
+            Ok(manager.monitor_output(&session_id, monitor_id))
+        })
+        .await
+    }
+
     /// Deliver the result of a background sub-agent (see
     /// [`crate::agent::sub_agent::SubAgentSink`]): record it in the stored
     /// `spawn_agent` result, then hand it to the session as a message — a
@@ -3627,7 +3643,7 @@ mod tests {
         let id = service.create_session(None, None).await.unwrap();
 
         let (output_sink, output) = crate::session::monitor::monitor_output();
-        let mut config = pty_session::PtySpawnConfig::shell_command("sleep 30");
+        let mut config = pty_session::PtySpawnConfig::shell_command("echo ready; sleep 30");
         config.tty = false;
         config.output_sink = Some(output_sink);
         handle.start(
@@ -3635,7 +3651,7 @@ mod tests {
             0,
             crate::session::monitor::MonitorStart {
                 description: "ci".into(),
-                command_line: "sleep 30".into(),
+                command_line: "echo ready; sleep 30".into(),
                 timeout: std::time::Duration::from_secs(60),
                 process: std::sync::Arc::new(pty_session::PtySession::spawn(config).unwrap()),
                 output,
@@ -3650,8 +3666,24 @@ mod tests {
             UiEvent::UpdateActiveMonitors { monitors, .. } if monitors.len() == 1
         )));
 
+        // What it printed can be read back while it runs.
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let output = service.monitor_output(id.clone(), 1).await.unwrap();
+                if output.as_ref().is_some_and(|lines| !lines.is_empty()) {
+                    break output.unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the monitor's output");
+        assert_eq!(output[0].text, "ready");
+        assert_eq!(service.monitor_output(id.clone(), 2).await.unwrap(), None);
+
         assert!(service.stop_monitor(id.clone(), 1).await.unwrap());
-        assert!(!service.stop_monitor(id, 1).await.unwrap());
+        assert!(!service.stop_monitor(id.clone(), 1).await.unwrap());
+        assert_eq!(service.monitor_output(id, 1).await.unwrap(), None);
     }
 
     /// A stored `schedule_wakeup` result for wakeup `wakeup_id`, armed by

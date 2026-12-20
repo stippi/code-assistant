@@ -709,7 +709,7 @@ impl Gpui {
                 monitors,
             } => {
                 self.update_project_sidebar(cx, |sidebar, cx| {
-                    sidebar.update_session_monitored(session_id.clone(), !monitors.is_empty(), cx);
+                    sidebar.update_session_monitors(session_id.clone(), monitors.len(), cx);
                 });
                 if self.is_current_session(&session_id) {
                     self.update_messages_view(cx, |view, cx| {
