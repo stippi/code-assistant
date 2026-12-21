@@ -57,8 +57,17 @@ impl ToolBlockRenderer for SubAgentLineRenderer {
         }
     }
 
+    /// `#3`, and the model and effort when the agent asked for them:
+    /// `#3 · claude-haiku-4-5 · high`.
     fn header_tag(&self, tool: &ToolUseBlock) -> Option<String> {
-        output(tool)?.agent_id.map(|id| format!("#{id}"))
+        let id = output(tool)
+            .and_then(|o| o.agent_id)
+            .map(|id| format!("#{id}"));
+        let chosen = |name| param(tool, name).map(str::trim).filter(|v| !v.is_empty());
+        let model = chosen("model").map(|m| m.rsplit('/').next().unwrap_or(m).to_string());
+        let effort = chosen("effort").map(str::to_string);
+        let parts: Vec<String> = [id, model, effort].into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     fn render(
@@ -162,6 +171,36 @@ mod tests {
         assert_eq!(
             SubAgentLineRenderer.describe(&tool),
             "Sub-agent failed · Find the parser"
+        );
+    }
+
+    #[test]
+    fn a_chosen_model_shows_next_to_the_id() {
+        let mut tool = make_tool(
+            "spawn_agent",
+            &[
+                ("instructions", "Look"),
+                ("model", "anthropic/claude-haiku-4-5"),
+            ],
+        );
+        assert_eq!(
+            SubAgentLineRenderer.header_tag(&tool).as_deref(),
+            Some("claude-haiku-4-5")
+        );
+        let mut done = SubAgentOutput::new();
+        done.agent_id = Some(2);
+        tool.output = Some(done.to_json());
+        assert_eq!(
+            SubAgentLineRenderer.header_tag(&tool).as_deref(),
+            Some("#2 · claude-haiku-4-5")
+        );
+        tool.parameters.push(crate::blocks::ParameterBlock {
+            name: "effort".into(),
+            value: "high".into(),
+        });
+        assert_eq!(
+            SubAgentLineRenderer.header_tag(&tool).as_deref(),
+            Some("#2 · claude-haiku-4-5 · high")
         );
     }
 

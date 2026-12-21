@@ -12,7 +12,7 @@ Defined in `code_assistant_core::tools::builtin_selection::GROUPS`:
 | `browser`         | every `browser_*` tool                             |
 | `web`             | `web_search`, `web_fetch`, `perplexity_ask`        |
 | `terminal`        | `execute_command`, `write_stdin`                   |
-| `sub_agents`      | `spawn_agent`                                      |
+| `sub_agents`      | `spawn_agent`, `list_models`                       |
 | `wakeups`         | `schedule_wakeup`, `cancel_wakeup`                 |
 | `monitors`        | `monitor`, `stop_monitor`                          |
 | `session_history` | `search_sessions`, `get_session_content`           |

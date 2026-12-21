@@ -136,6 +136,24 @@
   selectors and buttons take no clicks. Its browser panel shows the sub-agent's browsers
   while it runs.
 
+### Completed (phase 8: choosing model and effort)
+- [x] **Model per sub-agent**: `spawn_agent` takes an optional `model`; without it a sub-agent
+  runs with the parent's model, as before. The name is resolved against the offered models
+  (`model-selection.json`) by key, display name or model ID, case ignored
+  (`tools::impls::list_models::resolve_model`); an unknown or ambiguous name fails the call
+  with the way on. A sub-agent on another model edits with that model's edit format, since its
+  history is its own; its transcript records the model it ran with.
+- [x] **Effort per sub-agent**: `spawn_agent` takes an optional `effort`; without it the
+  parent's effort carries over, also to another model. A model without the level runs at its
+  closest one, as on a model switch (`SubAgentOptions`, `DefaultSubAgentRunner::child_model`).
+- [x] The tool description tells the agent to pass `model` or `effort` only when the user asked
+  for a particular one.
+- [x] **`list_models`**: lists the offered models with key, name, context window and effort
+  levels, marking the caller's model (`SubAgentRunner::default_model`). Offered where
+  `spawn_agent` is (not to sub-agents) and in the `sub_agents` tool group.
+- [x] GPUI: the `spawn_agent` line's tag shows the chosen model next to the id
+  (`#3 · claude-haiku-4-5`).
+
 ### Pending
 - [ ] **Steering input**: send messages into a running sub-agent from its transcript
 - [ ] **Permission attribution**: Show permission requests as originating from sub-agent context (inline or popover)
@@ -191,6 +209,9 @@ Keep parameters intentionally small:
   - If true, the implementation appends a static instruction suffix telling the sub-agent to include exact file references with line ranges.
 - `background: bool` (optional, default `false`, not offered under ACP): return right away, the answer arrives later.
 - `workspace: "shared" | "copy" | "checkout"` (optional, default `shared`): see phase 7.
+- `model: string` (optional, default: the parent's model): a key from `list_models`; see phase 8.
+- `effort: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"` (optional, default:
+  the parent's effort); see phase 8.
 - The original `mode: "read_only" | "default"` is gone (phase 7).
 
 ### Tool result returned to main agent

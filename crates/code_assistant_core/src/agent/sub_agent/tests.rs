@@ -165,6 +165,8 @@ async fn sub_agent_tool_retains_structured_failure_output() {
         require_file_references: false,
         background: false,
         workspace: SubAgentWorkspace::Shared,
+        model: None,
+        effort: None,
     };
     let output = SpawnAgentTool
         .execute(&mut context, &mut input)
@@ -398,6 +400,75 @@ fn answering_provider(answer: &'static str) -> LlmClientFactory {
             crate::mocks::create_test_response_text(answer),
         )])))
     })
+}
+
+/// Answers every request, recording the model each client was made for.
+fn recording_provider(models: Arc<Mutex<Vec<String>>>) -> LlmClientFactory {
+    Arc::new(move |model| {
+        models.lock().unwrap().push(model.to_string());
+        Ok(Box::new(MockLLMProvider::new(vec![Ok(
+            crate::mocks::create_test_response_text("done"),
+        )])))
+    })
+}
+
+#[tokio::test]
+async fn sub_agents_run_with_the_parents_model_unless_asked_for_another() {
+    let models = Arc::new(Mutex::new(Vec::new()));
+    let (runner, _) = runner(recording_provider(models.clone()));
+    assert_eq!(runner.default_model().as_deref(), Some("test-sub-agent"));
+
+    runner
+        .run("first", "inspect".into(), SubAgentOptions::default())
+        .await
+        .unwrap();
+    let other = SubAgentOptions {
+        model: Some("other/model".into()),
+        ..SubAgentOptions::default()
+    };
+    runner.run("second", "inspect".into(), other).await.unwrap();
+
+    assert_eq!(*models.lock().unwrap(), ["test-sub-agent", "other/model"]);
+}
+
+#[test]
+fn another_model_keeps_the_parents_effort() {
+    let (runner, _) = runner(failing_provider());
+    let mut runner = Arc::into_inner(runner).unwrap();
+    runner.model = runner
+        .model
+        .clone()
+        .with_effort(Some(llm::capabilities::Effort::Low));
+    let other = SubAgentOptions {
+        model: Some("other/model".into()),
+        ..SubAgentOptions::default()
+    };
+    let (model, _) = runner.child_model(&other);
+    assert_eq!(model.model_name, "other/model");
+    assert_eq!(model.effort, Some(llm::capabilities::Effort::Low));
+    let (same, _) = runner.child_model(&SubAgentOptions::default());
+    assert_eq!(same.model_name, "test-sub-agent");
+    assert_eq!(same.effort, Some(llm::capabilities::Effort::Low));
+}
+
+#[test]
+fn a_sub_agent_can_run_at_another_effort() {
+    use llm::capabilities::Effort;
+    let (runner, _) = runner(failing_provider());
+    let high = SubAgentOptions {
+        effort: Some(Effort::High),
+        ..SubAgentOptions::default()
+    };
+    let (model, _) = runner.child_model(&high);
+    assert_eq!(model.model_name, "test-sub-agent");
+    assert_eq!(model.effort, Some(Effort::High));
+    let other = SubAgentOptions {
+        model: Some("other/model".into()),
+        ..high
+    };
+    let (model, _) = runner.child_model(&other);
+    assert_eq!(model.model_name, "other/model");
+    assert_eq!(model.effort, Some(Effort::High));
 }
 
 fn running_events(ui: &MockUI) -> Vec<Vec<RunningSubAgentInfo>> {

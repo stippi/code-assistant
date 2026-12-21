@@ -101,6 +101,10 @@ impl SubAgentRunner for DefaultSubAgentRunner {
             ui_output,
         })
     }
+
+    fn default_model(&self) -> Option<String> {
+        Some(self.model.model_name.clone())
+    }
 }
 
 impl DefaultSubAgentRunner {
@@ -169,6 +173,7 @@ impl DefaultSubAgentRunner {
         let registration = self
             .cancellation_registry
             .register_run(parent_tool_id, parent_cancellation);
+        let (model, use_diff_blocks) = self.child_model(&options);
         let cancellation = registration.token.clone();
         let (listing, identity) = match listing {
             Some((listing, id)) => {
@@ -195,7 +200,7 @@ impl DefaultSubAgentRunner {
                     .and_then(|l| l.running.list().into_iter().find(|a| a.id == id))
                     .map(|a| a.title)
                     .unwrap_or_default();
-                match transcripts.create(id, &title) {
+                match transcripts.create(id, &title, &model) {
                     Ok(created) => {
                         sub_ui.set_transcript(created.session_id.clone(), created.ui.clone());
                         transcript = Some((created.session_id, created.persistence, created.ui));
@@ -266,10 +271,10 @@ impl DefaultSubAgentRunner {
             let mut agent = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(tools_core::Cancelled.into()),
-                agent = self.build_agent(parent_tool_id, sub_ui.clone(), self.permission_handler.clone(), browsers.clone(), project_path.clone(), agent_transcript) => agent?,
+                agent = self.build_agent(&model, use_diff_blocks, parent_tool_id, sub_ui.clone(), self.permission_handler.clone(), browsers.clone(), project_path.clone(), agent_transcript) => agent?,
             };
             agent.set_cancellation(cancellation.clone());
-            let scope = if self.session_config.use_diff_blocks {
+            let scope = if use_diff_blocks {
                 ToolScope::SubAgentDefaultWithDiffBlocks
             } else {
                 ToolScope::SubAgentDefault
@@ -285,7 +290,7 @@ impl DefaultSubAgentRunner {
                 // request fails. Preserve their usage as well as their tool list.
                 sub_ui.set_usage(compute_sub_agent_usage(
                     &agent.message_history(),
-                    &self.model.model_name,
+                    &model.model_name,
                 ));
                 iteration?;
                 cancellation.check()?;
