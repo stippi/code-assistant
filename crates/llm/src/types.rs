@@ -169,6 +169,12 @@ pub struct Message {
     /// The content is the new context's first user message.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_new_context: bool,
+    /// The API family that produced this assistant message. Its
+    /// provider-bound parts (signatures, encrypted reasoning) are sent only
+    /// back to that family (see [`crate::replay`]). `None` for user
+    /// messages and for answers recorded before origins were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::provider_config::LlmApiClientKind>,
 }
 
 impl Default for Message {
@@ -181,6 +187,7 @@ impl Default for Message {
             usage: None,
             is_compaction_summary: false,
             is_new_context: false,
+            origin: None,
         }
     }
 }
@@ -764,6 +771,11 @@ impl Message {
 
     pub fn with_request_id(mut self, request_id: u64) -> Self {
         self.request_id = Some(request_id);
+        self
+    }
+
+    pub fn with_origin(mut self, origin: Option<crate::provider_config::LlmApiClientKind>) -> Self {
+        self.origin = origin;
         self
     }
 

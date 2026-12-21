@@ -386,7 +386,7 @@ pub async fn create_llm_client_from_configs(
         }
     }?;
     client.set_retry_policy(RetryPolicy::load());
-    Ok(client)
+    Ok(Box::new(crate::replay::ReplayGuard::new(client, api)))
 }
 
 /// The patch merged into every request for this model: the fields its

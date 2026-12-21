@@ -37,6 +37,7 @@ pub mod prompt_caching;
 pub mod provider_config;
 pub mod realtime;
 pub mod recording;
+pub mod replay;
 mod responses;
 pub mod retry;
 pub mod streaming;
@@ -135,5 +136,12 @@ pub trait LLMProvider: Send + Sync {
     /// the request and lets the model load them through tools of its own.
     fn supports_tool_search(&self) -> bool {
         false
+    }
+
+    /// The API family this client's answers come from, for
+    /// [`Message::origin`]. Clients from the factory name it (see
+    /// [`replay::ReplayGuard`]); others leave answers without origin.
+    fn replay_origin(&self) -> Option<provider_config::LlmApiClientKind> {
+        None
     }
 }

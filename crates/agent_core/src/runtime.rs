@@ -703,7 +703,8 @@ impl AgentRuntime {
             self.append_message_with_node_id(
                 Message::new_assistant_content(llm_response.content.clone())
                     .with_request_id(request_id)
-                    .with_usage(llm_response.usage.clone()),
+                    .with_usage(llm_response.usage.clone())
+                    .with_origin(self.llm_provider.replay_origin()),
                 reserved_node_id,
             )?;
 

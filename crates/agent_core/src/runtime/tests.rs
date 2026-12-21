@@ -817,6 +817,41 @@ async fn an_empty_answer_is_retried_under_the_recovery_policy() {
     assert_eq!(messages[1].role, MessageRole::Assistant);
 }
 
+/// Answers carry the API family of the client that gave them, so a session
+/// that moves to another provider replays them without what only that
+/// family reads; earlier answers of another family reach this one that way.
+#[tokio::test]
+async fn answers_record_the_api_family_that_gave_them() {
+    use llm::provider_config::LlmApiClientKind;
+    let (mut runtime, llm) = runtime_answering(vec![vec![ContentBlock::new_text("Hello")]]);
+    runtime.llm_provider = Box::new(llm::replay::ReplayGuard::new(
+        Box::new(llm.clone()),
+        LlmApiClientKind::Anthropic,
+    ));
+    runtime.append_message(Message::new_user("Hi")).unwrap();
+    runtime
+        .append_message(
+            Message::new_assistant_content(vec![
+                ContentBlock::new_redacted_thinking("rs_1", Vec::<String>::new(), "encrypted"),
+                ContentBlock::new_text("Earlier"),
+            ])
+            .with_origin(Some(LlmApiClientKind::OpenAiResponses)),
+        )
+        .unwrap();
+    runtime.append_message(Message::new_user("Again")).unwrap();
+
+    runtime.run_single_iteration().await.unwrap();
+
+    let earlier = &llm.requests()[0].messages[1];
+    assert!(
+        matches!(&earlier.content, MessageContent::Structured(blocks) if blocks.len() == 1),
+        "the other family's reasoning is left out: {earlier:?}"
+    );
+    let answer = runtime.conversation.active_messages().last().unwrap();
+    assert_eq!(answer.role, MessageRole::Assistant);
+    assert_eq!(answer.origin, Some(LlmApiClientKind::Anthropic));
+}
+
 /// Treats provider refusals as `Refused` and fails on everything else, like
 /// the application's recovery policy.
 struct RefusalsRecover;
