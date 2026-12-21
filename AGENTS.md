@@ -89,6 +89,10 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
 - Effort is chosen per session (`SessionModelConfig::effort`,
   `SessionService::set_effort`, `UiEvent::UpdateEffort`); the factory turns
   it into request fields, clients send no reasoning defaults of their own
+- A session switches to any model, also of another provider: answers record
+  their API family (`Message::origin`), and `llm::replay::ReplayGuard` (around
+  every factory client) sends another family's answers without signatures
+  and encrypted reasoning
 - Model `config` blocks are JSON Merge Patches; see
   `docs/model-configuration.md`
 

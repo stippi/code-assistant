@@ -28,9 +28,10 @@ pub type ProvidersConfig = HashMap<String, ProviderConfig>;
 
 /// The provider API/client family used to serialize conversation history.
 ///
-/// A session can safely switch between models only when both models use the
-/// same API client family. Different families use different representations for
-/// tool calls and encrypted/redacted reasoning blocks.
+/// Families differ in how they represent tool calls and reasoning; signatures
+/// and encrypted reasoning one produces only it can read back. Assistant
+/// messages record their family ([`crate::Message::origin`]) so a session can
+/// move to a model of another family (see [`crate::replay`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LlmApiClientKind {

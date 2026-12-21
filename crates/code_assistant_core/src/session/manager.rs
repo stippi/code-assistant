@@ -143,41 +143,6 @@ pub trait McpServerControl: Send + Sync {
     }
 }
 
-/// Result of checking whether a session may switch to another model.
-#[derive(Debug, Clone)]
-pub struct ModelSwitchCheck {
-    pub model_name: String,
-    pub allowed: bool,
-    pub reason: Option<String>,
-}
-
-impl ModelSwitchCheck {
-    pub fn allowed(model_name: impl Into<String>) -> Self {
-        Self {
-            model_name: model_name.into(),
-            allowed: true,
-            reason: None,
-        }
-    }
-
-    pub fn blocked(model_name: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self {
-            model_name: model_name.into(),
-            allowed: false,
-            reason: Some(reason.into()),
-        }
-    }
-
-    pub fn error_message(&self) -> String {
-        self.reason.clone().unwrap_or_else(|| {
-            format!(
-                "Model '{}' cannot be selected for the current session.",
-                self.model_name
-            )
-        })
-    }
-}
-
 /// Result of a successful model switch.
 #[derive(Debug, Clone)]
 pub struct ModelSwitchOutcome {
@@ -2199,139 +2164,52 @@ impl SessionManager {
         }
     }
 
-    /// Check whether a session may switch to `model_name`.
-    ///
-    /// Empty sessions can switch freely. Once a session has messages or tool
-    /// executions, switching is allowed only within the same provider API client
-    /// family (for example Anthropic direct <-> AI Core Anthropic, or Opus 4.6
-    /// <-> Opus 4.7). Cross-family switches are blocked because reasoning and
-    /// tool-call history may not be decodable by the new provider.
-    pub fn check_model_switch_allowed(
-        &self,
-        session_id: &str,
-        model_name: &str,
-    ) -> Result<ModelSwitchCheck> {
-        let session = if let Some(instance) = self.active_sessions.get(session_id) {
-            instance.session.clone()
-        } else {
-            self.persistence
-                .load_chat_session_unresolved(session_id)?
-                .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?
-        };
-
-        let new_model_config = SessionModelConfig::new(model_name.to_string());
-        Self::check_model_switch_for_session(&session, &new_model_config)
-    }
-
-    fn check_model_switch_for_session(
-        session: &ChatSession,
-        new_model_config: &SessionModelConfig,
-    ) -> Result<ModelSwitchCheck> {
-        let model_name = new_model_config.model_name.as_str();
-
-        if session
-            .model_config
-            .as_ref()
-            .is_some_and(|current| current.model_name == model_name)
-        {
-            return Ok(ModelSwitchCheck::allowed(model_name));
-        }
-
-        if session.message_count() == 0 && session.tool_executions.is_empty() {
-            return Ok(ModelSwitchCheck::allowed(model_name));
-        }
-
-        if session.model_config.is_none() {
-            return Ok(ModelSwitchCheck::allowed(model_name));
-        }
-
-        let config = llm::provider_config::ConfigurationSystem::load()?;
-        Self::check_model_switch_for_session_with_config(session, new_model_config, &config)
-    }
-
-    fn check_model_switch_for_session_with_config(
-        session: &ChatSession,
-        new_model_config: &SessionModelConfig,
-        config: &llm::provider_config::ConfigurationSystem,
-    ) -> Result<ModelSwitchCheck> {
-        let model_name = new_model_config.model_name.as_str();
-        let Some(current_model_config) = session.model_config.as_ref() else {
-            return Ok(ModelSwitchCheck::allowed(model_name));
-        };
-
-        let Ok(current_kind) = config.model_api_client_kind(&current_model_config.model_name)
-        else {
-            // The recorded model no longer exists in the configuration —
-            // there is no API-client compatibility left to preserve, and
-            // blocking here would pin the session to an unusable model.
-            // Any configured model may take over (the escape hatch that
-            // lets a session heal after the model selection changed underneath it).
-            return Ok(ModelSwitchCheck::allowed(model_name));
-        };
-        let new_kind = config.model_api_client_kind(model_name).with_context(|| {
-            format!("Failed to resolve provider API client for model '{model_name}'")
-        })?;
-
-        if current_kind == new_kind {
-            Ok(ModelSwitchCheck::allowed(model_name))
-        } else {
-            Ok(ModelSwitchCheck::blocked(
-                model_name,
-                format!(
-                    "Cannot switch this session from model '{}' ({}) to '{}' ({}). \
-                     Model switching after a conversation has started is only allowed between models that use the same provider API client. \
-                     Create a new session to use this model.",
-                    current_model_config.model_name, current_kind, model_name, new_kind
-                ),
-            ))
-        }
-    }
-
-    /// List models that may be selected for this session according to
-    /// [`Self::check_model_switch_allowed`].
-    pub fn allowed_models_for_session(&self, session_id: &str) -> Result<Vec<String>> {
+    /// The models a session may switch to: every configured model. A
+    /// conversation moves to another provider as well, its answers keep
+    /// what only their own provider reads to themselves (see
+    /// [`llm::replay`] and [`Self::settle_message_origins`]).
+    pub fn allowed_models_for_session(&self, _session_id: &str) -> Result<Vec<String>> {
         let mut models = llm::provider_config::ConfigurationSystem::load()?.list_models();
         models.sort();
-
-        let mut allowed = Vec::new();
-        for model in models {
-            match self.check_model_switch_allowed(session_id, &model) {
-                Ok(check) if check.allowed => allowed.push(model),
-                Ok(_) => {}
-                Err(e) => {
-                    debug!(
-                        "Skipping model '{}' for session {} because compatibility check failed: {}",
-                        model, session_id, e
-                    );
-                }
-            }
-        }
-        Ok(allowed)
+        Ok(models)
     }
 
     /// Update the persisted model config for a session.
     ///
     /// For empty sessions this also updates the locked edit-tool layout from
-    /// the selected model's `edit_format`. For non-empty sessions, switching is
-    /// allowed only within the same provider API client family.
+    /// the selected model's `edit_format`. A session with a conversation may
+    /// move to any model, also of another provider: its answers recorded
+    /// without origin are attributed to the model they came from first.
     pub fn set_session_model_config(
         &mut self,
         session_id: &str,
         model_config: Option<SessionModelConfig>,
     ) -> Result<ModelSwitchOutcome> {
         let use_diff_blocks = self.resolve_use_diff_blocks(model_config.as_ref());
+        let default_model = self.default_model_name();
+        let mut settled_origin = None;
         let session = self.persistence.update_entry(session_id, |session| {
-            if let Some(new_config) = model_config.as_ref() {
-                let check = Self::check_model_switch_for_session(session, new_config)?;
-                if !check.allowed {
-                    anyhow::bail!(check.error_message());
-                }
-            } else if session.message_count() > 0 || !session.tool_executions.is_empty() {
+            let is_empty = session.message_count() == 0 && session.tool_executions.is_empty();
+            if model_config.is_none() && !is_empty {
                 anyhow::bail!(
                     "Cannot clear the model for a session after a conversation has started."
                 );
             }
-            if session.message_count() == 0 && session.tool_executions.is_empty() {
+            let current_model = session
+                .model_config
+                .as_ref()
+                .map_or(default_model.as_str(), |config| config.model_name.as_str());
+            let changes_model = model_config
+                .as_ref()
+                .is_some_and(|config| config.model_name != current_model);
+            if !is_empty && changes_model {
+                let origin = llm::provider_config::ConfigurationSystem::load()
+                    .ok()
+                    .and_then(|config| config.model_api_client_kind(current_model).ok());
+                Self::settle_message_origins(session, origin);
+                settled_origin = Some(origin);
+            }
+            if is_empty {
                 session.config.use_diff_blocks = use_diff_blocks;
             }
             session.model_config = model_config.clone();
@@ -2348,6 +2226,9 @@ impl SessionManager {
             if is_empty {
                 instance.session.config.use_diff_blocks = session.config.use_diff_blocks;
             }
+            if let Some(origin) = settled_origin {
+                Self::settle_message_origins(&mut instance.session, origin);
+            }
         }
 
         let warning = if agent_running {
@@ -2357,6 +2238,33 @@ impl SessionManager {
         };
 
         Ok(ModelSwitchOutcome { warning })
+    }
+
+    /// Before a session's model changes, give its answers recorded without
+    /// origin (before origins were kept) the API family of the model that
+    /// gave them, `origin`, so they reach another provider without the parts
+    /// only their own reads. When that model is no longer configured,
+    /// `origin` is unknown and those parts are removed right away.
+    fn settle_message_origins(
+        session: &mut ChatSession,
+        origin: Option<llm::provider_config::LlmApiClientKind>,
+    ) {
+        let messages = session
+            .message_nodes
+            .values_mut()
+            .map(|node| &mut node.message)
+            .chain(session.messages.iter_mut())
+            .filter(|message| {
+                message.role == llm::MessageRole::Assistant && message.origin.is_none()
+            });
+        for message in messages {
+            match origin {
+                Some(origin) => message.origin = Some(origin),
+                None => {
+                    llm::replay::make_portable(message);
+                }
+            }
+        }
     }
 
     /// Choose the reasoning effort of a session's next runs (`None`: the
@@ -3140,7 +3048,6 @@ async fn guarded_run(session_id: &str, run: impl Future<Output = Result<bool>>) 
 mod tests {
     use super::*;
     use crate::persistence::{MessageNode, NodeId};
-    use std::collections::HashMap;
     use std::time::SystemTime;
     use tempfile::TempDir;
 
@@ -3634,140 +3541,99 @@ mod tests {
         );
     }
 
-    fn provider_config(
-        provider: &str,
-        config: serde_json::Value,
-    ) -> llm::provider_config::ProviderConfig {
-        llm::provider_config::ProviderConfig {
-            label: provider.to_string(),
-            provider: provider.to_string(),
-            config,
-        }
+    fn assistant_with_reasoning(origin: Option<llm::provider_config::LlmApiClientKind>) -> Message {
+        Message::new_assistant_content(vec![
+            ContentBlock::new_thinking("plan", "signature"),
+            ContentBlock::new_text("done"),
+        ])
+        .with_origin(origin)
     }
 
-    fn model_config(provider: &str, id: &str) -> llm::provider_config::ModelConfig {
-        llm::provider_config::ModelConfig::new(provider, id)
+    fn assistant_blocks(session: &ChatSession) -> Vec<Vec<ContentBlock>> {
+        session
+            .message_nodes
+            .values()
+            .filter(|node| node.message.role == llm::MessageRole::Assistant)
+            .map(|node| match &node.message.content {
+                llm::MessageContent::Structured(blocks) => blocks.clone(),
+                llm::MessageContent::Text(text) => vec![ContentBlock::new_text(text.clone())],
+            })
+            .collect()
     }
 
-    fn model_switch_test_config() -> llm::provider_config::ConfigurationSystem {
-        llm::provider_config::ConfigurationSystem {
-            providers: HashMap::from([
-                (
-                    "anthropic-direct".to_string(),
-                    provider_config("anthropic", serde_json::json!({})),
-                ),
-                (
-                    "openai-responses".to_string(),
-                    provider_config("openai-responses", serde_json::json!({})),
-                ),
-                (
-                    "aicore".to_string(),
-                    provider_config(
-                        "ai-core",
-                        serde_json::json!({
-                            "models": {
-                                "claude-aicore-id": "anthropic-deployment",
-                                "gpt-aicore-id": {
-                                    "deployment_id": "openai-deployment",
-                                    "api_type": "openai-responses"
-                                }
-                            }
-                        }),
-                    ),
-                ),
-            ]),
-            models: HashMap::from([
-                (
-                    "claude-direct".to_string(),
-                    model_config("anthropic-direct", "claude-direct-id"),
-                ),
-                (
-                    "claude-aicore".to_string(),
-                    model_config("aicore", "claude-aicore-id"),
-                ),
-                (
-                    "gpt-responses".to_string(),
-                    model_config("openai-responses", "gpt-responses-id"),
-                ),
-                (
-                    "gpt-aicore".to_string(),
-                    model_config("aicore", "gpt-aicore-id"),
-                ),
-            ]),
-            discovery: Default::default(),
-        }
-    }
-
-    fn non_empty_session(model_name: &str) -> ChatSession {
+    /// Answers recorded without origin are attributed to the model that
+    /// gave them; answers with one and user messages stay as they are.
+    #[test]
+    fn settling_origins_names_the_previous_api_family() {
+        use llm::provider_config::LlmApiClientKind;
         let mut session = ChatSession::new_empty(
             "session-id".to_string(),
             "test".to_string(),
             SessionConfig::default(),
-            Some(SessionModelConfig::new(model_name.to_string())),
+            None,
         );
         session.add_message(Message::new_user("hello"));
-        session
-    }
+        session.add_message(assistant_with_reasoning(None));
+        session.add_message(Message::new_user("more"));
+        session.add_message(assistant_with_reasoning(Some(LlmApiClientKind::Vertex)));
 
-    #[test]
-    fn model_switch_same_api_client_allowed_after_conversation_started() {
-        let config = model_switch_test_config();
-        let session = non_empty_session("claude-direct");
-        let target = SessionModelConfig::new("claude-aicore".to_string());
+        SessionManager::settle_message_origins(&mut session, Some(LlmApiClientKind::Anthropic));
 
-        let check =
-            SessionManager::check_model_switch_for_session_with_config(&session, &target, &config)
-                .expect("compatibility check");
-
-        assert!(check.allowed);
-    }
-
-    #[test]
-    fn model_switch_different_api_client_blocked_after_conversation_started() {
-        let config = model_switch_test_config();
-        let session = non_empty_session("claude-direct");
-        let target = SessionModelConfig::new("gpt-responses".to_string());
-
-        let check =
-            SessionManager::check_model_switch_for_session_with_config(&session, &target, &config)
-                .expect("compatibility check");
-
-        assert!(!check.allowed);
+        let origins: Vec<_> = session
+            .message_nodes
+            .values()
+            .map(|node| node.message.origin)
+            .collect();
+        assert_eq!(
+            origins,
+            vec![
+                None,
+                Some(LlmApiClientKind::Anthropic),
+                None,
+                Some(LlmApiClientKind::Vertex)
+            ]
+        );
         assert!(
-            check.error_message().contains("same provider API client"),
-            "unexpected error message: {}",
-            check.error_message()
+            assistant_blocks(&session)
+                .iter()
+                .all(|blocks| blocks.len() == 2)
         );
     }
 
-    /// A session whose recorded model was removed from the model selection must be
-    /// allowed to switch to any configured model — there is no API-client
-    /// compatibility left to preserve, and blocking would pin the session
-    /// to an unusable model (headless channels could never recover).
+    /// A session with a conversation moves to another model; when the model
+    /// that gave its answers is no longer configured (here: never was), the
+    /// parts only that provider reads are removed instead.
     #[test]
-    fn model_switch_away_from_a_vanished_model_is_allowed() {
-        let config = model_switch_test_config();
-        let session = non_empty_session("model-removed-from-config");
-        let target = SessionModelConfig::new("claude-direct".to_string());
+    fn a_started_conversation_switches_to_any_model() {
+        let (mut manager, _dir) = build_manager(false);
+        let id = manager.create_session(None).unwrap();
+        commit_messages(
+            &mut manager,
+            &id,
+            vec![Message::new_user("task"), assistant_with_reasoning(None)],
+        );
 
-        let check =
-            SessionManager::check_model_switch_for_session_with_config(&session, &target, &config)
-                .expect("compatibility check");
+        manager
+            .set_session_model_config(&id, Some(SessionModelConfig::new("other-model".into())))
+            .unwrap();
 
-        assert!(check.allowed);
+        let saved = manager.persistence.load_chat_session(&id).unwrap().unwrap();
+        assert_eq!(
+            saved.model_config.as_ref().unwrap().model_name,
+            "other-model"
+        );
+        assert_eq!(
+            assistant_blocks(&saved),
+            vec![vec![ContentBlock::new_text("done")]]
+        );
     }
 
     #[test]
-    fn model_switch_aicore_api_type_participates_in_compatibility() {
-        let config = model_switch_test_config();
-        let session = non_empty_session("gpt-responses");
-        let target = SessionModelConfig::new("gpt-aicore".to_string());
-
-        let check =
-            SessionManager::check_model_switch_for_session_with_config(&session, &target, &config)
-                .expect("compatibility check");
-
-        assert!(check.allowed);
+    fn a_started_conversation_keeps_its_model_set() {
+        let (mut manager, _dir) = build_manager(false);
+        let id = manager.create_session(None).unwrap();
+        commit_messages(&mut manager, &id, vec![Message::new_user("task")]);
+        assert!(manager.set_session_model_config(&id, None).is_err());
     }
 
     /// CLI override (`--use-diff-format`) takes precedence regardless of

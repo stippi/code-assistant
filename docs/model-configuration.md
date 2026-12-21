@@ -56,6 +56,31 @@ Frontends get `UiEvent::UpdateEffort { choice: EffortChoice }` (levels of the
 session's model + the effective level) with the session snapshot, on
 `SessionService::switch_model` and on `SessionService::set_effort`.
 
+## Switching models in a conversation
+
+A session may switch to any configured model, also of another provider,
+after its conversation has started. Answers hold parts only the API that
+produced them can read: thinking signatures, encrypted reasoning
+(`RedactedThinking`), Gemini thought signatures on tool calls, server tool
+blocks. Every assistant message therefore records the API family that gave
+it (`Message::origin`, an `LlmApiClientKind`; the Responses API over HTTP
+and WebSocket count as one family).
+
+- The factory wraps every client in `llm::replay::ReplayGuard`. It names its
+  family (`LLMProvider::replay_origin`), which the agent loop stamps on each
+  answer, and prepares each request's history (`replay::prepare_history`):
+  answers of another family go without those parts, and answers that held
+  nothing else are left out. Text, images, tool calls and results stay, so
+  the new model sees the whole conversation, without the earlier model's
+  reasoning.
+- Answers recorded before origins were kept have none. When the model of a
+  session with a conversation changes, `SessionManager::set_session_model_config`
+  gives them the family of the model in use until then (earlier switches
+  stayed within one family). When that model is no longer configured, their
+  provider-bound parts are removed instead.
+
+The edit format a session locked in at its start stays as it was.
+
 ## Model references
 
 Sessions, `default-model.json` and `--model` refer to a model by key
