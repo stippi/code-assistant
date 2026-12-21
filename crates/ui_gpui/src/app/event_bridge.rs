@@ -30,6 +30,11 @@ impl Gpui {
             if let Err(e) = service.refresh_mcp_server_statuses().await {
                 warn!("Failed to fetch the MCP server states: {e:#}");
             }
+            // Likewise the sessions' armed wakeups and running monitors: the
+            // restore after a restart may have started them already.
+            if let Err(e) = service.refresh_background_work().await {
+                warn!("Failed to fetch the sessions' wakeups and monitors: {e:#}");
+            }
             loop {
                 match subscription.recv().await {
                     Ok(event) => gpui.handle_stream_event(event).await,

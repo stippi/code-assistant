@@ -1370,6 +1370,48 @@ impl SessionService {
         .await
     }
 
+    /// Announce again, per session, the wakeups still to fire and the
+    /// monitors running. A frontend calls this after subscribing: what was
+    /// armed or started before (the restore right after startup) arrived
+    /// while nobody listened, and the sidebar learns of it only this way.
+    pub async fn refresh_background_work(&self) -> Result<()> {
+        self.call_io(move |ctx| async move {
+            let (wakeups, monitors) = {
+                let manager = ctx.manager.lock().await;
+                (
+                    manager
+                        .wakeup_handle()
+                        .map(|h| h.all_armed())
+                        .unwrap_or_default(),
+                    manager
+                        .monitor_handle()
+                        .map(|h| h.all_active())
+                        .unwrap_or_default(),
+                )
+            };
+            for (session_id, wakeups) in wakeups {
+                ctx.events.publish_ui(
+                    &session_id,
+                    UiEvent::UpdateArmedWakeups {
+                        session_id: session_id.clone(),
+                        wakeups,
+                    },
+                );
+            }
+            for (session_id, monitors) in monitors {
+                ctx.events.publish_ui(
+                    &session_id,
+                    UiEvent::UpdateActiveMonitors {
+                        session_id: session_id.clone(),
+                        monitors,
+                    },
+                );
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Switch a built-in tool group (by id) on or off for a session, which its
     /// project's next sessions follow, and fan out the refreshed list.
     /// Mirrors [`set_mcp_server_enabled`].
@@ -3636,6 +3678,61 @@ mod tests {
             event,
             UiEvent::UpdateArmedWakeups { wakeups, .. } if wakeups.len() == 1
         )));
+    }
+
+    #[tokio::test]
+    async fn wakeups_armed_before_a_frontend_subscribed_are_announced_again() {
+        struct NullSink;
+        #[async_trait::async_trait]
+        impl crate::session::wakeup::WakeupSink for NullSink {
+            async fn fire(&self, _session_id: &str, _wakeup_id: u64, _message: &str) {}
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, manager) = test_service_with_manager(tmp.path());
+        let handle = crate::session::wakeup::spawn_wakeup_scheduler(NullSink, None);
+        manager.lock().await.set_wakeup_handle(handle.clone());
+        let armed = service.create_session(None, None).await.unwrap();
+        let idle = service.create_session(None, None).await.unwrap();
+        // Armed again by the restore, before any frontend listened.
+        handle.rearm(
+            armed.clone(),
+            3,
+            chrono::Utc::now() + chrono::TimeDelta::minutes(10),
+            "check".into(),
+        );
+        for _ in 0..100 {
+            if !handle.armed(&armed).is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let mut subscription = service.subscribe();
+        service.refresh_background_work().await.unwrap();
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.session_id.as_deref(), Some(armed.as_str()));
+        match event.payload {
+            crate::session::EventPayload::Ui(UiEvent::UpdateArmedWakeups {
+                session_id,
+                wakeups,
+            }) => {
+                assert_eq!(session_id, armed);
+                assert_eq!(wakeups.len(), 1);
+                assert_eq!(wakeups[0].id, 3);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // Nothing for a session without background work.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), subscription.recv())
+                .await
+                .is_err(),
+            "{idle} got an event"
+        );
     }
 
     #[tokio::test]

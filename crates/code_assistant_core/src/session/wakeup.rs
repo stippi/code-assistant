@@ -210,6 +210,16 @@ impl WakeupHandle {
             .unwrap_or_default()
     }
 
+    /// The wakeups still to fire, per session (soonest first).
+    pub fn all_armed(&self) -> Vec<(String, Vec<ArmedWakeupInfo>)> {
+        self.armed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(session_id, wakeups)| (session_id.clone(), wakeups.clone()))
+            .collect()
+    }
+
     /// Cancel a single wakeup of a session — a session cannot cancel another
     /// session's wakeups.
     pub fn cancel(&self, session_id: String, id: u64) {

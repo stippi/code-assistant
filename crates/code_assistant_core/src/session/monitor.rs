@@ -505,6 +505,16 @@ impl MonitorHandle {
         self.state.lock().unwrap().infos(session_id)
     }
 
+    /// The running monitors, per session (oldest first).
+    pub fn all_active(&self) -> Vec<(String, Vec<ActiveMonitorInfo>)> {
+        let state = self.state.lock().unwrap();
+        state
+            .active
+            .keys()
+            .map(|session_id| (session_id.clone(), state.infos(session_id)))
+            .collect()
+    }
+
     /// Forget the monitors of `session_id` matching `which` (dropping their
     /// stop senders stops their tasks); `true` if any was found.
     fn remove(&self, session_id: &str, which: impl Fn(&ActiveMonitor) -> bool) -> bool {

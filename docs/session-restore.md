@@ -131,6 +131,13 @@ Per session (`RestorePlan` decides, `restore_session_impl` does it):
 A session without an interrupted turn, monitor, job or sub-agent starts no
 turn: restoring only its future wakeups is silent.
 
+The restore runs right after the startup session is connected, often
+before the window subscribed to the event stream, so the events announcing
+the restarted monitors and armed wakeups reach nobody. Having subscribed,
+the GPUI asks for them again (`SessionService::refresh_background_work`),
+like it does for the MCP servers' states: the sidebar shows the sessions as
+scheduled and the viewed session lists its wakeups and monitors.
+
 ### Why sub-agents are reported, not resumed
 
 A background sub-agent's state is more than its conversation: it may have
