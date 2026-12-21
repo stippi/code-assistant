@@ -582,6 +582,7 @@ fn built_in_tools_are_ordered_by_topic_the_same_every_time() {
             "web_fetch",
             "update_plan",
             "spawn_agent",
+            "list_models",
             "schedule_wakeup",
             "cancel_wakeup",
             "name_session",

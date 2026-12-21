@@ -307,15 +307,26 @@ pub struct SubAgentTranscript {
 /// Creates the transcripts of a session's sub-agents (see
 /// [`crate::session::sub_agent_transcripts`]).
 pub trait SubAgentTranscripts: Send + Sync {
-    fn create(&self, agent_id: u64, title: &str) -> Result<SubAgentTranscript>;
+    /// A transcript for sub-agent `agent_id`, which runs with `model`.
+    fn create(
+        &self,
+        agent_id: u64,
+        title: &str,
+        model: &SessionModelConfig,
+    ) -> Result<SubAgentTranscript>;
 }
 
 /// How a sub-agent runs, as asked for in the `spawn_agent` input.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubAgentOptions {
     /// Insist on file references with line ranges in the answer.
     pub require_file_references: bool,
     pub workspace: SubAgentWorkspace,
+    /// The model's key (`provider/id`) to run with; `None` runs the
+    /// parent's model.
+    pub model: Option<String>,
+    /// Reasoning effort to run at; `None` runs at the parent's.
+    pub effort: Option<llm::capabilities::Effort>,
 }
 
 /// Where a sub-agent works, chosen by the main agent per `spawn_agent` call.
@@ -355,6 +366,12 @@ pub trait SubAgentRunner: Send + Sync {
         anyhow::bail!(
             "Background sub-agents are not available here; spawn it without `background`."
         )
+    }
+
+    /// The model's key sub-agents run with unless asked for another: the
+    /// parent's.
+    fn default_model(&self) -> Option<String> {
+        None
     }
 }
 
@@ -513,6 +530,24 @@ impl DefaultSubAgentRunner {
         self
     }
 
+    /// The model a sub-agent runs with, and whether it edits with the
+    /// diff-format tool: the parent's model and effort, unless `options`
+    /// ask for others. A model without the effort level runs at its
+    /// closest one.
+    fn child_model(&self, options: &SubAgentOptions) -> (SessionModelConfig, bool) {
+        let effort = options.effort.or(self.model.effort);
+        match options.model.as_deref() {
+            Some(model) if model != self.model.model_name => (
+                SessionModelConfig::new(model.to_string()).with_effort(effort),
+                llm::provider_config::edit_format_for_model(model).is_diff(),
+            ),
+            _ => (
+                self.model.clone().with_effort(effort),
+                self.session_config.use_diff_blocks,
+            ),
+        }
+    }
+
     fn build_sub_agent_ui(
         &self,
         parent_ui: Arc<dyn UserInterface>,
@@ -529,8 +564,11 @@ impl DefaultSubAgentRunner {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build_agent(
         &self,
+        model: &SessionModelConfig,
+        use_diff_blocks: bool,
         parent_tool_id: &str,
         ui: Arc<dyn UserInterface>,
         permission_handler: Option<Arc<dyn PermissionMediator>>,
@@ -555,13 +593,13 @@ impl DefaultSubAgentRunner {
         let llm_provider = match &self.llm_client_factory {
             Some(factory) => {
                 let factory = factory.clone();
-                let model = self.model.model_name.clone();
+                let model = model.model_name.clone();
                 tokio::task::spawn_blocking(move || factory(&model)).await??
             }
             None => {
                 llm::factory::create_llm_client_from_model(
-                    &self.model.model_name,
-                    self.model.effort,
+                    &model.model_name,
+                    model.effort,
                     None,
                     false,
                     None,
@@ -579,6 +617,7 @@ impl DefaultSubAgentRunner {
         if let Some(path) = project_path {
             session_config.worktree_path = Some(path);
         }
+        session_config.use_diff_blocks = use_diff_blocks;
 
         let command_executor: Box<dyn CommandExecutor> = {
             let base: Box<dyn CommandExecutor> = Box::new(DefaultCommandExecutor);
@@ -632,8 +671,8 @@ impl DefaultSubAgentRunner {
         // Configure for sub-agent use.
         agent.set_tool_scope(tool_scope_for_subagent());
 
-        // Ensure it uses the same model name for prompt selection.
-        agent.set_session_model_config(self.model.clone());
+        // The model it runs with also selects its system prompt.
+        agent.set_session_model_config(model.clone());
 
         // The transcript's id, or a stable one so UI components that key off
         // it don't break.

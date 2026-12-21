@@ -60,8 +60,8 @@ pub const GROUPS: &[ToolGroup] = &[
     ToolGroup {
         id: "sub_agents",
         label: "Sub-agents",
-        description: "Delegate work to sub-agents (spawn_agent)",
-        contains: |name| name == "spawn_agent",
+        description: "Delegate work to sub-agents (spawn_agent, list_models)",
+        contains: |name| matches!(name, "spawn_agent" | "list_models"),
     },
     ToolGroup {
         id: "wakeups",
@@ -308,6 +308,7 @@ mod tests {
         assert!(tagged("web_fetch", "web"));
         assert!(tagged("execute_command", "terminal"));
         assert!(tagged("spawn_agent", "sub_agents"));
+        assert!(tagged("list_models", "sub_agents"));
         assert!(!tagged("read_files", "browser"));
         assert!(
             GROUPS

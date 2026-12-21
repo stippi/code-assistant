@@ -1575,7 +1575,6 @@ impl SessionManager {
                     events: self.events.clone(),
                     tool_registry: self.tool_registry.clone(),
                     config: session_config.clone(),
-                    model: session_state.model_config.clone(),
                 },
             ))),
         );

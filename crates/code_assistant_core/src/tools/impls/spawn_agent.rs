@@ -21,6 +21,13 @@ pub struct SpawnAgentInput {
     /// Where the sub-agent works.
     #[serde(default, skip_serializing_if = "is_shared")]
     pub workspace: SubAgentWorkspace,
+    /// The model the sub-agent runs with (a key from `list_models`, or a
+    /// model's name); `None` runs the caller's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort the sub-agent runs at; `None` runs at the caller's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<llm::capabilities::Effort>,
 }
 
 fn is_shared(workspace: &SubAgentWorkspace) -> bool {
@@ -157,7 +164,11 @@ fn spawn_agent_spec(background: bool) -> ToolSpec {
         "With `copy` or `checkout`, nothing is applied to your working tree: the result names the branch holding ",
         "the sub-agent's changes and the commands to review and apply them. Changes to ignored files stay in the worktree ",
         "and are gone with it. Outside a git project there is no worktree: the sub-agent then works in your tree ",
-        "and the result says so."
+        "and the result says so.\n\n",
+        "A sub-agent runs with your model at your reasoning effort. Pass `model` or `effort` only when the user ",
+        "asked for sub-agents on a particular model or effort (for this task or in general); `list_models` lists the ",
+        "models to choose from, their keys and the effort levels each supports. A model without the level asked for ",
+        "runs at its closest one."
     );
     let description = if background {
         format!("{description}{BACKGROUND_DESCRIPTION}")
@@ -186,6 +197,15 @@ fn spawn_agent_spec(background: bool) -> ToolSpec {
                 "enum": ["shared", "copy", "checkout"],
                 "default": "shared",
                 "description": "Where the sub-agent works: `shared` in your working tree, `copy` in a worktree of its own holding a copy of your tree including ignored files, `checkout` in a worktree without ignored files."
+            },
+            "model": {
+                "type": "string",
+                "description": "The model the sub-agent runs with: a key from `list_models` (`provider/id`). Leave it out to use your own model; set it only when the user asked for a particular model."
+            },
+            "effort": {
+                "type": "string",
+                "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                "description": "Reasoning effort the sub-agent runs at. Leave it out to use your own; set it only when the user asked for one."
             }
         },
         "required": ["instructions"]
@@ -268,9 +288,21 @@ impl Tool for SpawnAgentTool {
             );
         }
 
+        let model = match input.model.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(requested) => {
+                let requested = requested.to_string();
+                let config =
+                    tokio::task::spawn_blocking(llm::provider_config::ConfigurationSystem::load)
+                        .await??;
+                Some(super::list_models::resolve_model(&config, &requested)?)
+            }
+        };
         let options = SubAgentOptions {
             require_file_references: input.require_file_references,
             workspace: input.workspace,
+            model,
+            effort: input.effort,
         };
         if input.background {
             let started = sub_agent_runner

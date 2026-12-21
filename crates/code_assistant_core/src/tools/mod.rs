@@ -173,11 +173,11 @@ pub fn register_interactive_tools(registry: &mut ToolRegistry) {
 pub fn register_default_tools(registry: &mut ToolRegistry, config: &ToolsConfig) {
     use impls::{
         CancelWakeupTool, DeleteFilesTool, EditTool, ExecuteCommandTool, GetSessionContentTool,
-        GlobFilesTool, ListFilesTool, ListProjectsTool, ListSkillsTool, MonitorTool,
-        NameSessionTool, PerplexityAskTool, ReadFilesTool, ReadSkillTool, ReplaceInFileTool,
-        ScheduleWakeupTool, SearchFilesTool, SearchSessionsTool, SpawnAgentTool, StopMonitorTool,
-        UpdatePlanTool, ViewDocumentsTool, ViewImagesTool, WebFetchTool, WebSearchTool,
-        WriteFileTool, WriteStdinTool,
+        GlobFilesTool, ListFilesTool, ListModelsTool, ListProjectsTool, ListSkillsTool,
+        MonitorTool, NameSessionTool, PerplexityAskTool, ReadFilesTool, ReadSkillTool,
+        ReplaceInFileTool, ScheduleWakeupTool, SearchFilesTool, SearchSessionsTool, SpawnAgentTool,
+        StopMonitorTool, UpdatePlanTool, ViewDocumentsTool, ViewImagesTool, WebFetchTool,
+        WebSearchTool, WriteFileTool, WriteStdinTool,
     };
 
     // The order reaches the model: tools that belong together stay together,
@@ -217,6 +217,7 @@ pub fn register_default_tools(registry: &mut ToolRegistry, config: &ToolsConfig)
     // The agent's own work
     registry.register(Box::new(UpdatePlanTool));
     registry.register(Box::new(SpawnAgentTool));
+    registry.register(Box::new(ListModelsTool));
     registry.register(Box::new(ScheduleWakeupTool));
     registry.register(Box::new(CancelWakeupTool));
     registry.register(Box::new(NameSessionTool));

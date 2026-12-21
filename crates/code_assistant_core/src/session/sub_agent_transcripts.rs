@@ -17,18 +17,22 @@ pub struct SessionTranscripts {
     pub events: EventStream,
     pub tool_registry: Arc<crate::tools::core::ToolRegistry>,
     pub config: SessionConfig,
-    pub model: Option<SessionModelConfig>,
 }
 
 impl SubAgentTranscripts for SessionTranscripts {
-    fn create(&self, agent_id: u64, title: &str) -> Result<SubAgentTranscript> {
+    fn create(
+        &self,
+        agent_id: u64,
+        title: &str,
+        model: &SessionModelConfig,
+    ) -> Result<SubAgentTranscript> {
         let session_id =
             crate::persistence::layout::sub_agent_session_id(&self.parent_session_id, agent_id);
         let session = ChatSession::new_empty(
             session_id.clone(),
             format!("Sub-agent #{agent_id}: {title}"),
             self.config.clone(),
-            self.model.clone(),
+            Some(model.clone()),
         );
         let mut persistence = self.persistence.clone();
         persistence.create_chat_session(&session)?;
