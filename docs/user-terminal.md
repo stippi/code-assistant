@@ -86,8 +86,12 @@ finished commands (`CommandTracker`); the output is cleaned for the model
   `terminal::keys`; typed text and what an input method composes (dead keys,
   Option characters) come through the platform text input
   (`EntityInputHandler`). The app's global Escape and Shift/Alt-Enter
-  bindings are claimed by the terminal while it is focused. Terminals stay
-  connected while the app runs, across session switches.
+  bindings are claimed by the terminal while it is focused. Dragging selects
+  text (double click: words, triple click: lines, Shift-click extends), using
+  the emulator's own selection (`Terminal::start_selection`); the app's Copy
+  action (⌘C, Ctrl-C elsewhere) copies it, and without a selection passes the
+  key on, so Ctrl-C still interrupts. Typing clears the selection. Terminals
+  stay connected while the app runs, across session switches.
 - The `suggest_command` card (`tool_cards/suggest_command_card.rs`) sends a
   `RunInTerminalRequest` on an app-wide bus (`shared::run_in_terminal`) that
   the main screen turns into opening the panel and inserting the command.

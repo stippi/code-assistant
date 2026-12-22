@@ -13,17 +13,18 @@ use crate::Gpui;
 use code_assistant_core::session::user_terminal::{UserTerminalHandle, UserTerminalUpdate};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::Copy;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, Sizable, Size};
 use gpui_kit::{
     App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, Pixels, Render, ScrollEvent, SharedString, Task, UTF16Selection,
-    Window, canvas, div, prelude::*, px, rems,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, ScrollEvent,
+    SharedString, Task, UTF16Selection, Window, canvas, div, prelude::*, px, rems,
 };
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-use terminal::{Terminal, TerminalBuilder, keys};
+use terminal::{SelectionKind, Terminal, TerminalBuilder, keys};
 use terminal_view::{TerminalThemeColors, TerminalView};
 
 const FONT_FAMILY: &str = "Menlo";
@@ -79,6 +80,9 @@ pub struct UserTerminalPanel {
     shown: bool,
     terminals: HashMap<String, SessionTerminal>,
     focus_handle: FocusHandle,
+    /// The left mouse button went down in the terminal and is still held:
+    /// moving the mouse extends the selection.
+    selecting: bool,
 }
 
 impl UserTerminalPanel {
@@ -88,6 +92,7 @@ impl UserTerminalPanel {
             shown: false,
             terminals: HashMap::new(),
             focus_handle: cx.focus_handle(),
+            selecting: false,
         }
     }
 
@@ -311,9 +316,10 @@ impl UserTerminalPanel {
         if entry.exited.is_some() {
             return;
         }
-        entry
-            .terminal
-            .update(cx, |terminal, _| terminal.scroll_to_bottom());
+        entry.terminal.update(cx, |terminal, _| {
+            terminal.clear_selection();
+            terminal.scroll_to_bottom();
+        });
         terminal::RemotePty::write(&*entry.remote, bytes);
         cx.notify();
     }
@@ -334,6 +340,76 @@ impl UserTerminalPanel {
         if let Some(bytes) = keys::keystroke_bytes(keystroke, mode) {
             self.send(&bytes, cx);
             cx.stop_propagation();
+        }
+    }
+
+    /// Copy the selected text. Without a selection the keys go on: to the
+    /// shell (Ctrl-C off macOS) or to whatever else handles them.
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.current() else {
+            cx.propagate();
+            return;
+        };
+        let Some(text) = entry.terminal.read(cx).selected_text() else {
+            cx.propagate();
+            return;
+        };
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+        // Where Ctrl-C copies, the next one interrupts again.
+        if !cfg!(target_os = "macos") {
+            entry
+                .terminal
+                .update(cx, |terminal, _| terminal.clear_selection());
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        if let Some(entry) = self.current() {
+            let position = event.position;
+            let kind = match event.click_count {
+                0 | 1 => SelectionKind::Simple,
+                2 => SelectionKind::Word,
+                _ => SelectionKind::Line,
+            };
+            let extend = event.modifiers.shift && kind == SelectionKind::Simple;
+            entry.terminal.update(cx, |terminal, _| {
+                if extend {
+                    terminal.extend_selection(position);
+                } else {
+                    terminal.start_selection(position, kind);
+                }
+            });
+            self.selecting = true;
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.selecting = false;
+            return;
+        }
+        if let Some(entry) = self.current() {
+            let position = event.position;
+            entry
+                .terminal
+                .update(cx, |terminal, _| terminal.extend_selection(position));
+            cx.notify();
         }
     }
 
@@ -517,13 +593,17 @@ impl Render for UserTerminalPanel {
             .key_context("UserTerminal")
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
-            .on_mouse_down(
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                }),
+                cx.listener(|this, _, _, _| this.selecting = false),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.selecting = false),
+            )
+            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             // Keys the app binds globally mean something else in a terminal.
             .on_action(cx.listener(|this, _: &crate::CancelAgent, _, cx| {
                 this.send(b"\x1b", cx);

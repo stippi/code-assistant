@@ -27,7 +27,8 @@ pub mod keys;
 use alacritty_terminal::event::{Event as AlacTermEvent, EventListener, Notify, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
+use alacritty_terminal::index::{Column, Line, Point as AlacPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config as TermConfig, RenderableCursor, TermMode};
@@ -42,6 +43,7 @@ use gpui_kit::{Bounds, Context, EventEmitter, Pixels, Point, Size, Task, px};
 // Re-export types needed by terminal_view for rendering
 pub use alacritty_terminal::grid::Dimensions as AlacDimensions;
 pub use alacritty_terminal::index::{Column as AlacColumn, Line as AlacLine, Point as GridPoint};
+pub use alacritty_terminal::selection::SelectionRange;
 pub use alacritty_terminal::term::cell::{Cell as AlacCell, Flags as AlacCellFlags};
 pub use alacritty_terminal::term::{RenderableCursor as AlacCursor, TermMode as AlacTermMode};
 pub use alacritty_terminal::vte::ansi::CursorShape as AlacCursorShape;
@@ -78,6 +80,17 @@ pub enum Event {
     ChildExit(Option<i32>),
     /// Bell character received.
     Bell,
+}
+
+/// How a selection made with the mouse grows from where it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    /// Cell by cell (a single click and drag).
+    Simple,
+    /// Whole words (a double click).
+    Word,
+    /// Whole lines (a triple click).
+    Line,
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +225,8 @@ pub struct TerminalContent {
     /// Whether the grid cursor sits at column 0 (i.e. on a fresh empty
     /// line after a trailing newline).
     pub cursor_at_line_start: bool,
+    /// The selected cells, in the same coordinates as `cells`.
+    pub selection: Option<SelectionRange>,
 }
 
 impl Default for TerminalContent {
@@ -228,6 +243,7 @@ impl Default for TerminalContent {
             terminal_bounds: TerminalBounds::default(),
             raw_content_lines: 1,
             cursor_at_line_start: true,
+            selection: None,
         }
     }
 }
@@ -572,6 +588,80 @@ impl Terminal {
         self.last_content.display_offset
     }
 
+    // -- Selection --
+
+    /// The grid cell under `position` (window coordinates, as the element
+    /// was last laid out) and the half of it the position is in. Positions
+    /// outside the grid are clamped to its edge.
+    fn grid_point(&self, position: Point<Pixels>, term: &Term<Listener>) -> (AlacPoint, Side) {
+        let bounds = self.last_content.terminal_bounds;
+        let relative = position - bounds.bounds.origin;
+        let last_column = term.last_column().0;
+        let last_line = term.screen_lines().saturating_sub(1) as i32;
+
+        let x = f32::from(relative.x) / f32::from(bounds.cell_width);
+        let (column, side) = if x < 0. {
+            (0, Side::Left)
+        } else if x as usize > last_column {
+            (last_column, Side::Right)
+        } else {
+            let side = if x.fract() < 0.5 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            (x as usize, side)
+        };
+
+        let row = (f32::from(relative.y) / f32::from(bounds.line_height)).floor() as i32;
+        let line = row.clamp(0, last_line) - term.grid().display_offset() as i32;
+        (AlacPoint::new(Line(line), Column(column)), side)
+    }
+
+    /// Start a selection at `position` (window coordinates), replacing any
+    /// earlier one.
+    pub fn start_selection(&mut self, position: Point<Pixels>, kind: SelectionKind) {
+        let term = self.term.clone();
+        let mut term = term.lock_unfair();
+        let (point, side) = self.grid_point(position, &term);
+        let ty = match kind {
+            SelectionKind::Simple => SelectionType::Simple,
+            SelectionKind::Word => SelectionType::Semantic,
+            SelectionKind::Line => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(ty, point, side));
+    }
+
+    /// Move the end of the selection to `position` (window coordinates).
+    /// Without a selection, start one where the cursor is.
+    pub fn extend_selection(&mut self, position: Point<Pixels>) {
+        let term = self.term.clone();
+        let mut term = term.lock_unfair();
+        let (point, side) = self.grid_point(position, &term);
+        match term.selection.as_mut() {
+            Some(selection) => selection.update(point, side),
+            None => {
+                let cursor = term.grid().cursor.point;
+                let mut selection = Selection::new(SelectionType::Simple, cursor, Side::Left);
+                selection.update(point, side);
+                term.selection = Some(selection);
+            }
+        }
+    }
+
+    /// Drop the selection.
+    pub fn clear_selection(&mut self) {
+        self.term.lock_unfair().selection = None;
+    }
+
+    /// The selected text, if anything is selected.
+    pub fn selected_text(&self) -> Option<String> {
+        self.term
+            .lock_unfair()
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
+    }
+
     /// Inject output directly into the terminal emulator (display-only mode).
     /// Also works in PTY mode, but typically used for display-only terminals.
     pub fn write_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
@@ -731,6 +821,7 @@ impl Terminal {
             terminal_bounds: last_content.terminal_bounds,
             raw_content_lines: scrollback + cursor_line + 1,
             cursor_at_line_start: cursor.column.0 == 0,
+            selection: content.selection,
         }
     }
 }
@@ -951,3 +1042,73 @@ fn shell_command_flag() -> &'static str {
 // `terminal_output` crate; re-exported here for the rendering-side consumers.
 use terminal_output::trim_trailing_whitespace;
 pub use terminal_output::{StyledLine, StyledSpan, get_indexed_color_rgb};
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, point, size};
+
+    /// A 40×10 grid of 5×10 px cells whose top left is at (100, 50).
+    fn terminal_with(text: &[u8], cx: &mut TestAppContext) -> Entity<Terminal> {
+        let terminal = cx.new(|cx| TerminalBuilder::new_display_only(None).subscribe(cx));
+        terminal.update(cx, |terminal, cx| {
+            terminal.set_size(TerminalBounds::new(
+                px(10.),
+                px(5.),
+                Bounds::new(point(px(100.), px(50.)), size(px(200.), px(100.))),
+            ));
+            terminal.sync(false, cx);
+            terminal.write_output(text, cx);
+            terminal.sync(false, cx);
+        });
+        terminal
+    }
+
+    /// The middle of a cell.
+    fn cell(column: usize, line: usize) -> Point<Pixels> {
+        point(
+            px(100. + column as f32 * 5. + 1.),
+            px(50. + line as f32 * 10. + 5.),
+        )
+    }
+
+    #[gpui_kit::test]
+    fn dragging_selects_the_cells_in_between(cx: &mut TestAppContext) {
+        let terminal = terminal_with(b"hello world\nsecond line", cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.start_selection(cell(6, 0), SelectionKind::Simple);
+            terminal.extend_selection(cell(11, 0));
+            assert_eq!(terminal.selected_text().as_deref(), Some("world"));
+
+            terminal.sync(false, cx);
+            assert!(terminal.last_content.selection.is_some());
+
+            terminal.extend_selection(cell(6, 1));
+            assert_eq!(terminal.selected_text().as_deref(), Some("world\nsecond"));
+
+            terminal.clear_selection();
+            assert_eq!(terminal.selected_text(), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_click_alone_selects_nothing(cx: &mut TestAppContext) {
+        let terminal = terminal_with(b"hello world", cx);
+        terminal.update(cx, |terminal, _| {
+            terminal.start_selection(cell(2, 0), SelectionKind::Simple);
+            assert_eq!(terminal.selected_text(), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn double_and_triple_clicks_select_words_and_lines(cx: &mut TestAppContext) {
+        let terminal = terminal_with(b"hello world\nsecond line", cx);
+        terminal.update(cx, |terminal, _| {
+            terminal.start_selection(cell(8, 0), SelectionKind::Word);
+            assert_eq!(terminal.selected_text().as_deref(), Some("world"));
+
+            terminal.start_selection(cell(2, 1), SelectionKind::Line);
+            assert_eq!(terminal.selected_text().as_deref(), Some("second line\n"));
+        });
+    }
+}

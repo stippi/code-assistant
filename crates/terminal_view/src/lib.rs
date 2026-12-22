@@ -16,7 +16,9 @@ use gpui_kit::{
     SharedString, Size, Style, Styled, Window, fill, outline, point, px, relative, size,
 };
 use gpui_kit::{Font, FontStyle, FontWeight, TextRun, div};
-use terminal::{AlacCell, AlacCellFlags, GridPoint, IndexedCell, Terminal, TerminalBounds};
+use terminal::{
+    AlacCell, AlacCellFlags, GridPoint, IndexedCell, SelectionRange, Terminal, TerminalBounds,
+};
 
 // Re-exports
 pub use terminal;
@@ -123,6 +125,8 @@ pub struct TerminalThemeColors {
     pub foreground: Hsla,
     pub background: Hsla,
     pub cursor: Hsla,
+    /// Drawn behind selected text.
+    pub selection: Hsla,
     pub ansi_black: Hsla,
     pub ansi_red: Hsla,
     pub ansi_green: Hsla,
@@ -148,6 +152,7 @@ impl Default for TerminalThemeColors {
             foreground: rgba_color(204, 204, 204),
             background: rgba_color(30, 30, 30),
             cursor: rgba_color(204, 204, 204),
+            selection: gpui_kit::hsla(0.58, 0.6, 0.5, 0.35),
             ansi_black: rgba_color(0, 0, 0),
             ansi_red: rgba_color(205, 49, 49),
             ansi_green: rgba_color(13, 188, 121),
@@ -361,6 +366,7 @@ impl CursorLayout {
 pub struct LayoutState {
     batched_text_runs: Vec<BatchedTextRun>,
     rects: Vec<LayoutRect>,
+    selection_rects: Vec<LayoutRect>,
     cursor: Option<CursorLayout>,
     background_color: Hsla,
     dimensions: TerminalBounds,
@@ -491,8 +497,9 @@ impl Element for TerminalElement {
         let last_content = &content.last_content;
 
         // Layout the grid
-        let (rects, text_runs) = layout_grid(
+        let (rects, selection_rects, text_runs) = layout_grid(
             &last_content.cells,
+            last_content.selection,
             &self.theme_colors,
             &font,
             self.font_size,
@@ -540,6 +547,7 @@ impl Element for TerminalElement {
         Some(LayoutState {
             batched_text_runs: text_runs,
             rects,
+            selection_rects,
             cursor: cursor_layout,
             background_color: self.theme_colors.background,
             dimensions: terminal_bounds,
@@ -572,12 +580,17 @@ impl Element for TerminalElement {
                 rect.paint(origin, &layout.dimensions, window);
             }
 
-            // 3. Paint text
+            // 3. Paint the selection
+            for rect in &layout.selection_rects {
+                rect.paint(origin, &layout.dimensions, window);
+            }
+
+            // 4. Paint text
             for batch in &layout.batched_text_runs {
                 batch.paint(origin, &layout.dimensions, window, cx);
             }
 
-            // 4. Paint cursor
+            // 5. Paint cursor
             if let Some(cursor) = &layout.cursor {
                 cursor.paint(
                     origin,
@@ -597,13 +610,15 @@ impl Element for TerminalElement {
 
 fn layout_grid(
     cells: &[IndexedCell],
+    selection: Option<SelectionRange>,
     theme_colors: &TerminalThemeColors,
     font: &Font,
     font_size: Pixels,
     _cell_width: Pixels,
     _terminal_bounds: &TerminalBounds,
-) -> (Vec<LayoutRect>, Vec<BatchedTextRun>) {
+) -> (Vec<LayoutRect>, Vec<LayoutRect>, Vec<BatchedTextRun>) {
     let mut rects: Vec<LayoutRect> = Vec::new();
+    let mut selection_rects: Vec<LayoutRect> = Vec::new();
     let mut text_runs: Vec<BatchedTextRun> = Vec::new();
 
     // Group cells by line.
@@ -619,6 +634,10 @@ fn layout_grid(
     let mut bg_start: Option<(GridPoint, Hsla)> = None;
     let mut bg_count: usize = 0;
 
+    // Selected run on the current line
+    let mut selection_start: Option<(GridPoint, Hsla)> = None;
+    let mut selection_count: usize = 0;
+
     // Text batch tracking
     let mut current_batch: Option<BatchedTextRun> = None;
 
@@ -631,6 +650,8 @@ fn layout_grid(
             // Flush background region
             flush_bg_region(&mut rects, &mut bg_start, bg_count);
             bg_count = 0;
+            flush_bg_region(&mut selection_rects, &mut selection_start, selection_count);
+            selection_count = 0;
 
             // Flush text batch
             flush_text_batch(&mut text_runs, &mut current_batch);
@@ -639,8 +660,22 @@ fn layout_grid(
             screen_row += 1;
         }
 
+        let selected = selection.is_some_and(|range| range.contains(point));
+
         // Remap the point to use the sequential screen row
         let point = GridPoint::new(terminal::AlacLine(screen_row), point.column);
+
+        if selected {
+            if selection_start.is_some() {
+                selection_count += 1;
+            } else {
+                selection_start = Some((point, theme_colors.selection));
+                selection_count = 1;
+            }
+        } else {
+            flush_bg_region(&mut selection_rects, &mut selection_start, selection_count);
+            selection_count = 0;
+        }
 
         // Handle cell flags
         let mut fg = cell.fg;
@@ -726,9 +761,10 @@ fn layout_grid(
 
     // Flush remaining
     flush_bg_region(&mut rects, &mut bg_start, bg_count);
+    flush_bg_region(&mut selection_rects, &mut selection_start, selection_count);
     flush_text_batch(&mut text_runs, &mut current_batch);
 
-    (rects, text_runs)
+    (rects, selection_rects, text_runs)
 }
 
 fn flush_bg_region(

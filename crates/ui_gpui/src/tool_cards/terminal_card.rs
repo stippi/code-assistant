@@ -877,6 +877,7 @@ pub(crate) fn theme_to_terminal_colors(
             foreground: theme.foreground,
             background: theme.background,
             cursor: theme.foreground,
+            selection: theme.selection,
             ..TerminalThemeColors::default()
         }
     } else {
@@ -884,6 +885,7 @@ pub(crate) fn theme_to_terminal_colors(
             foreground: theme.foreground,
             background: theme.background,
             cursor: theme.foreground,
+            selection: theme.selection,
             ansi_black: rgba(30, 30, 30),
             ansi_red: rgba(194, 24, 7),
             ansi_green: rgba(18, 139, 78),
