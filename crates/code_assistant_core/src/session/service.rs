@@ -2024,9 +2024,15 @@ fn discover_review_repos(root: &Path) -> Vec<(PathBuf, String)> {
 mod review_base_tests {
     use super::{ReviewMode, review_base};
 
+    /// Runs git in the scratch repository `dir` with none of the user's own
+    /// git configuration (signing, hooks, templates): a test commit must not
+    /// depend on how the machine is set up.
     fn git(dir: &std::path::Path, args: &[&str]) {
         let ok = process_env::std_command("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(dir)
             .status()
