@@ -1123,6 +1123,12 @@ impl ToolTestFixture {
         }
     }
 
+    /// Run the tools under the session sandbox `policy`.
+    pub fn with_sandbox_policy(mut self, policy: sandbox::SandboxPolicy) -> Self {
+        self.services.sandbox_policy = Some(policy);
+        self
+    }
+
     /// Spill outputs larger than `threshold_bytes` to files.
     pub fn with_spill_threshold(mut self, threshold_bytes: usize) -> Self {
         self.services.output_spill = Some(Arc::new(crate::tools::output_spill::OutputSpill {

@@ -1,6 +1,7 @@
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, Size,
     select::{Select, SelectEvent, SelectItem, SelectState},
+    tooltip::Tooltip,
 };
 use gpui_kit::{Context, Entity, EventEmitter, Focusable, Render, Window, div, prelude::*, px};
 use sandbox::SandboxPolicy;
@@ -113,11 +114,17 @@ impl Focusable for SandboxSelector {
     }
 }
 
+/// What the selector governs: the commands the agent runs, not MCP servers.
+const SANDBOX_TOOLTIP: &str = "Sandbox for the commands the agent runs; MCP servers are not \
+     sandboxed. Full Access: no sandbox, and nothing asks to leave the project.";
+
 impl Render for SandboxSelector {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("sandbox-selector")
             .w_full()
             .text_color(cx.theme().muted_foreground)
+            .tooltip(|window, cx| Tooltip::new(SANDBOX_TOOLTIP).build(window, cx))
             .child(
                 Select::new(&self.dropdown_state)
                     .placeholder("Sandbox Mode")

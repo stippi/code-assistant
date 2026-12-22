@@ -265,8 +265,10 @@ voice mode refuses to connect.
 - `--tui` — terminal interface
 - `--continue-task` — resume from previous session state
 - `--use-diff-format` — alternative diff format for file editing
-- `--sandbox-mode <danger-full-access|read-only|workspace-write>` — command
-  execution sandbox policy (default `danger-full-access`)
+- `--sandbox-mode <danger-full-access|read-only|workspace-write>` — sandbox
+  for the commands the agent runs, not for MCP servers, for new sessions
+  (default `danger-full-access`: no sandbox, and no questions about leaving
+  the project); the input row's sandbox selector changes it per session
 - `--sandbox-network` — with `--sandbox-mode workspace-write`, allow outbound
   network access inside the sandbox
 - `--verbose` / `-v` — detailed logging (repeat for more)

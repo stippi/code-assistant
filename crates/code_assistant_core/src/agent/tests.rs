@@ -446,12 +446,14 @@ async fn test_write_file_outside_root_error_masks_paths() -> Result<()> {
         crate::tools::test_registry(),
     );
 
+    // With a sandbox the write needs approval, and without a mediator it is
+    // refused (under Full Access it would just happen).
     let session_config = SessionConfig {
         init_path: Some(project_root.clone()),
         initial_project: project_name.to_string(),
         tool_syntax: ToolSyntax::Native,
         use_diff_blocks: false,
-        sandbox_policy: SandboxPolicy::DangerFullAccess,
+        sandbox_policy: SandboxPolicy::new_workspace_write(),
         ..SessionConfig::default()
     };
 
@@ -2570,9 +2572,73 @@ async fn test_granted_session_asks_only_once_per_tool() -> Result<()> {
     Ok(())
 }
 
+/// Runs an agent with `sandbox_policy` and the `Bypass` tier whose one tool
+/// call is `execute_command` asking to leave the sandbox. Returns how often
+/// the user was asked.
+async fn run_escalating_command(sandbox_policy: SandboxPolicy) -> Result<usize> {
+    let mock_llm = MockLLMProvider::new(vec![
+        Ok(create_test_response_text("Done.")),
+        Ok(create_test_response(
+            "cmd-1",
+            "execute_command",
+            serde_json::json!({
+                "project": "test",
+                "command_line": "cargo test",
+                "ask_user_approval": true
+            }),
+            "Running the tests",
+        )),
+    ]);
+    let mediator = Arc::new(ScriptedPermissionMediator::new(
+        tools_core::PermissionDecision::GrantedOnce,
+    ));
+    let components = AgentComponents {
+        permission_handler: Some(mediator.clone()),
+        permissions: tools_core::ToolPermissions::new(tools_core::PermissionTier::BypassAll),
+        ..AgentComponents::new(
+            Box::new(mock_llm),
+            Arc::new(MockProjectManager::new()),
+            Arc::new(create_command_executor_mock()),
+            Arc::new(MockUI::default()),
+            Box::new(NoOpStatePersistence),
+            crate::tools::test_registry(),
+        )
+    };
+    let session_config = SessionConfig {
+        sandbox_policy,
+        ..permission_test_session_config()
+    };
+
+    let mut agent = Agent::new(components, session_config);
+    agent.disable_naming_reminders();
+    agent
+        .start_with_task("Please run the test suite".to_string())
+        .await?;
+    Ok(mediator.call_count())
+}
+
+#[tokio::test]
+async fn test_full_access_never_asks_to_leave_the_sandbox() -> Result<()> {
+    assert_eq!(
+        run_escalating_command(SandboxPolicy::DangerFullAccess).await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_sandbox_asks_to_leave_it_in_every_tier() -> Result<()> {
+    assert_eq!(
+        run_escalating_command(SandboxPolicy::new_workspace_write()).await?,
+        1
+    );
+    Ok(())
+}
+
 /// Runs an agent under auto mode whose one tool call is `execute_command`,
 /// asking to leave the sandbox if `escalate`; `verdict` is the reviewer's
 /// answer. Returns the reviewer's requests and how often the user was asked.
+/// The session is sandboxed, so an escalation has something to leave.
 async fn run_auto_mode_command(verdict: &str, escalate: bool) -> Result<(Vec<LLMRequest>, usize)> {
     let mock_llm = MockLLMProvider::new(vec![
         Ok(create_test_response_text("Done.")),
@@ -2614,7 +2680,11 @@ async fn run_auto_mode_command(verdict: &str, escalate: bool) -> Result<(Vec<LLM
         )
     };
 
-    let mut agent = Agent::new(components, permission_test_session_config());
+    let session_config = SessionConfig {
+        sandbox_policy: SandboxPolicy::new_workspace_write(),
+        ..permission_test_session_config()
+    };
+    let mut agent = Agent::new(components, session_config);
     agent.disable_naming_reminders();
     agent
         .start_with_task("Please run the test suite".to_string())

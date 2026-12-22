@@ -283,7 +283,7 @@ impl Tool for ExecuteCommandTool {
                     },
                     "ask_user_approval": {
                         "type": "boolean",
-                        "description": "Set to true if this command should request user approval to run outside the sandbox",
+                        "description": "Set to true if this command must run outside the sandbox (e.g. it needs network access or writes outside the project). The user is asked to approve it while a sandbox is active; without one it has no effect",
                         "default": false
                     },
                     "background": {
@@ -404,8 +404,9 @@ pub(crate) struct PreparedCommand {
 }
 
 /// Resolve the scope and working directory of a command and, when
-/// `ask_user_approval` is set, ask the user to let it run outside the
-/// sandbox. Shared by `execute_command` and `monitor`.
+/// `ask_user_approval` is set and a sandbox is active, ask the user to let
+/// it run outside the sandbox. Under Full Access there is no sandbox to
+/// leave, so nobody is asked. Shared by `execute_command` and `monitor`.
 pub(crate) async fn prepare_command(
     // `&mut` for `Send`: the context is not `Sync`.
     context: &mut ToolContext<'_>,
@@ -439,8 +440,11 @@ pub(crate) async fn prepare_command(
         .map(|dir| project_root.join(dir))
         .unwrap_or_else(|| project_root.clone());
 
+    let unsandboxed = context
+        .extension::<crate::tools::ToolServices>()
+        .is_some_and(crate::tools::ToolServices::unsandboxed);
     let mut bypass_sandbox = false;
-    if ask_user_approval {
+    if ask_user_approval && !unsandboxed {
         let handler = context.permission_handler.ok_or_else(|| {
             anyhow!(
                 "Cannot request user approval: no permission handler configured for {tool_name}"
@@ -1019,6 +1023,68 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_access_runs_an_escalating_command_without_asking() -> Result<()> {
+        let mediator = Arc::new(TestPermissionMediator::new(PermissionDecision::Denied));
+        let mut fixture = ToolTestFixture::with_command_responses(vec![Ok(
+            CommandOutput::success("Command output"),
+        )])
+        .with_sandbox_policy(sandbox::SandboxPolicy::DangerFullAccess)
+        .with_permission_handler(mediator.clone())
+        .with_ui()
+        .with_tool_id("test-tool-full-access".to_string());
+        let mut context = fixture.context();
+
+        let mut input = ExecuteCommandInput {
+            project: "test".to_string(),
+            command_line: "ls".to_string(),
+            working_dir: None,
+            ask_user_approval: true,
+            background: false,
+            tty: None,
+            yield_time_ms: None,
+        };
+
+        let result = ExecuteCommandTool.execute(&mut context, &mut input).await?;
+        assert!(result.success);
+        assert_eq!(mediator.calls(), 0, "nothing to leave, nobody to ask");
+        assert_eq!(fixture.command_executor().get_captured_commands().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_asks_before_an_escalating_command() {
+        let mediator = Arc::new(TestPermissionMediator::new(PermissionDecision::Denied));
+        let mut fixture = ToolTestFixture::with_command_responses(vec![Ok(
+            CommandOutput::success("Command output"),
+        )])
+        .with_sandbox_policy(sandbox::SandboxPolicy::new_workspace_write())
+        .with_permission_handler(mediator.clone())
+        .with_ui()
+        .with_tool_id("test-tool-sandboxed".to_string());
+        let mut context = fixture.context();
+
+        let mut input = ExecuteCommandInput {
+            project: "test".to_string(),
+            command_line: "curl example.com".to_string(),
+            working_dir: None,
+            ask_user_approval: true,
+            background: false,
+            tty: None,
+            yield_time_ms: None,
+        };
+
+        let result = ExecuteCommandTool.execute(&mut context, &mut input).await;
+        assert!(result.is_err(), "the user denied leaving the sandbox");
+        assert_eq!(mediator.calls(), 1);
+        assert!(
+            fixture
+                .command_executor()
+                .get_captured_commands()
+                .is_empty()
+        );
     }
 
     /// Session-mode tests spawn real processes, so they need a project

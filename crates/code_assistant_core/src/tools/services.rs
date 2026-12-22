@@ -66,6 +66,13 @@ pub struct ToolServices {
     /// Where the agent writes tool results too large for the conversation;
     /// the file tools read this session's files there without asking.
     pub output_spill: Option<Arc<crate::tools::output_spill::OutputSpill>>,
+    /// The session's sandbox for the commands the agent runs (not for MCP
+    /// servers, which are never sandboxed). Under Full Access nothing is
+    /// sandboxed, so nothing asks to leave it: commands ignore
+    /// `ask_user_approval` and the file tools reach outside the project
+    /// without asking. `None` where the embedder sets none; the tools then
+    /// ask as with a sandbox.
+    pub sandbox_policy: Option<sandbox::SandboxPolicy>,
 }
 
 impl ToolServices {
@@ -84,7 +91,16 @@ impl ToolServices {
             mcp_resources: None,
             seen_files: Arc::default(),
             output_spill: None,
+            sandbox_policy: None,
         }
+    }
+
+    /// Whether the session runs without a sandbox (Full Access): then no
+    /// tool asks to go beyond one.
+    pub fn unsandboxed(&self) -> bool {
+        self.sandbox_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.requires_restrictions())
     }
 }
 

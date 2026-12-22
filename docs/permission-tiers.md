@@ -5,6 +5,14 @@ tool**. They are orthogonal to the sandbox: the sandbox constrains what a
 command can touch once it runs, the tier decides whether a tool call runs at
 all without confirmation.
 
+The sandbox (*Full Access*, *Read Only*, *Workspace Write*; per session,
+`SessionConfig::sandbox_policy`) covers the commands the agent runs
+(`execute_command`, `monitor`), never MCP servers. The questions about
+leaving it, a command's `ask_user_approval` and the file tools going outside
+the project, are asked only while a sandbox is active: under *Full Access*
+nothing is sandboxed, so nothing asks, in any tier
+(`ToolServices::sandbox_policy`, `ToolServices::unsandboxed`).
+
 ## Tiers
 
 | Tier (serde id) | Behavior |
@@ -95,10 +103,14 @@ parent gave them.
 - **Escalations stay separate**: `execute_command`'s explicit
   `ask_user_approval` (sandbox bypass) keeps using the mediator directly,
   independent of the tier — except under `auto`, where a call the reviewer
-  allowed gets its escalation granted (see above).
-- **Files outside the project**: the file tools ask before reaching a
-  path that leads out of the project (absolute, `..`, or a symlink), in
-  every tier including `bypass-all` — one prompt per call for all such
+  allowed gets its escalation granted (see above). Under *Full Access*
+  there is no sandbox to leave, and the parameter is ignored without
+  asking; it stays in the schema so that switching the sandbox keeps the
+  prompt cache.
+- **Files outside the project**: while a sandbox is active, the file tools
+  ask before reaching a path that leads out of the project (absolute, `..`,
+  or a symlink), in every tier including `bypass-all`; under *Full Access*
+  they reach it without asking — one prompt per call for all such
   paths (`PermissionRequestReason::OutsideProject`, shared helper
   `tools::impls::outside_project`). Reading (`read_files`, `list_files`,
   `search_files`, `glob_files`, `view_images`, `view_documents`) and

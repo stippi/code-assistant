@@ -55,7 +55,8 @@ interacting through the `write_stdin` tool. The design follows Codex's
 - **Sandboxing**: `CommandExecutor::prepare_pty_spawn` returns the argv
   to spawn. `SandboxedCommandExecutor` wraps it in a seatbelt invocation
   (macOS); the profile temp file travels as a `keep_alive` guard on the
-  session. `ask_user_approval` bypasses the sandbox as in classic mode.
+  session. `ask_user_approval` bypasses the sandbox as in classic mode
+  (and asks nothing under Full Access, which has no sandbox).
 - Environments without a session (e.g. MCP server mode) have no
   registry; session mode fails there with a clear error.
 
