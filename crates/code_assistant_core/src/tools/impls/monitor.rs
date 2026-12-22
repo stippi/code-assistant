@@ -118,7 +118,7 @@ impl Tool for MonitorTool {
                     },
                     "ask_user_approval": {
                         "type": "boolean",
-                        "description": "Set to true if this command should request user approval to run outside the sandbox (e.g. for network access)",
+                        "description": "Set to true if this command must run outside the sandbox (e.g. it needs network access or writes outside the project). The user is asked to approve it while a sandbox is active; without one it has no effect",
                         "default": false
                     }
                 },

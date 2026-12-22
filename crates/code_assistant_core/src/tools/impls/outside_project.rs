@@ -1,5 +1,6 @@
 //! Files outside the project a file tool works in: read or written only
-//! after the user approves it.
+//! after the user approves it, unless the session runs without a sandbox
+//! (Full Access).
 
 use crate::tools::core::ToolContext;
 use fs_explorer::CodeExplorer;
@@ -14,15 +15,20 @@ fn grant_key(access: FileAccess) -> String {
 }
 
 /// Ask the user, once for all of `paths`, to let `tool_name` read or write
-/// them outside the project. `Err` carries the message to report for each
-/// refused path.
+/// them outside the project. Without a sandbox (Full Access) the session may
+/// go anywhere, so nobody is asked. `Err` carries the message to report for
+/// each refused path.
 pub(crate) async fn approve(
     context: &mut ToolContext<'_>,
     tool_name: &str,
     access: FileAccess,
     paths: &[PathBuf],
 ) -> Result<(), String> {
-    if paths.is_empty() {
+    if paths.is_empty()
+        || context
+            .extension::<crate::tools::ToolServices>()
+            .is_some_and(crate::tools::ToolServices::unsandboxed)
+    {
         return Ok(());
     }
     let mut paths = paths.to_vec();
@@ -184,6 +190,7 @@ pub(crate) fn explorer_for(path: &Path) -> Box<dyn CodeExplorer> {
 pub(crate) mod tests {
     use super::*;
     use crate::mocks::ToolTestFixture;
+    use sandbox::SandboxPolicy;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
     use tools_core::{PermissionDecision, PermissionMediator, PermissionRequest};
@@ -483,6 +490,62 @@ pub(crate) mod tests {
                 "{tool}: {error}"
             );
             assert!(!written(&dir.path().join("other")), "{tool} wrote anyway");
+        }
+    }
+
+    #[tokio::test]
+    async fn full_access_reads_and_writes_outside_the_project_without_asking() {
+        for (tool, params, expected) in outside_calls() {
+            let (_dir, fixture) = outside_setup();
+            // No mediator: a question would fail the call.
+            let mut fixture = fixture.with_sandbox_policy(SandboxPolicy::DangerFullAccess);
+
+            let output = invoke(&mut fixture, tool, params).await.unwrap();
+
+            assert!(output.contains(expected), "{tool}: {output}");
+        }
+        for (tool, params, written) in outside_writes() {
+            let (dir, fixture) = outside_setup();
+            let mut fixture = fixture.with_sandbox_policy(SandboxPolicy::DangerFullAccess);
+
+            invoke(&mut fixture, tool, params).await.unwrap();
+
+            assert!(written(&dir.path().join("other")), "{tool} did not write");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_still_asks_before_leaving_the_project() {
+        for policy in [
+            SandboxPolicy::ReadOnly,
+            SandboxPolicy::new_workspace_write(),
+        ] {
+            let (_dir, fixture) = outside_setup();
+            let mediator = OutsideAccessMediator::new(PermissionDecision::GrantedOnce);
+            let mut fixture = fixture
+                .with_sandbox_policy(policy.clone())
+                .with_permission_handler(mediator.clone());
+
+            invoke(
+                &mut fixture,
+                "read_files",
+                json!({"paths": ["../other/note.txt"]}),
+            )
+            .await
+            .unwrap();
+            invoke(
+                &mut fixture,
+                "write_file",
+                json!({"path": "../other/new.txt", "content": "written"}),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                *mediator.accesses.lock().unwrap(),
+                vec![FileAccess::Read, FileAccess::Write],
+                "{policy:?}"
+            );
         }
     }
 

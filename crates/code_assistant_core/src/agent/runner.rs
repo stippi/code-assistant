@@ -193,6 +193,7 @@ impl Agent {
             ),
             seen_files,
             output_spill: output_spill.clone(),
+            sandbox_policy: Some(session_config.sandbox_policy.clone()),
         });
 
         let runtime = AgentRuntime::new(AgentRuntimeComponents {

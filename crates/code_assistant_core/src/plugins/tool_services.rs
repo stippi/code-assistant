@@ -28,6 +28,7 @@ pub struct CodeAssistantToolServices {
     pub mcp_resources: Option<Arc<mcp_client::McpResourceServers>>,
     pub seen_files: Arc<crate::tools::seen_files::SeenFiles>,
     pub output_spill: Option<Arc<crate::tools::output_spill::OutputSpill>>,
+    pub sandbox_policy: Option<sandbox::SandboxPolicy>,
 }
 
 impl ToolServicesProvider for CodeAssistantToolServices {
@@ -47,6 +48,7 @@ impl ToolServicesProvider for CodeAssistantToolServices {
             mcp_resources: self.mcp_resources.clone(),
             seen_files: self.seen_files.clone(),
             output_spill: self.output_spill.clone(),
+            sandbox_policy: self.sandbox_policy.clone(),
         })
     }
 
@@ -72,6 +74,7 @@ impl ToolServicesProvider for CodeAssistantToolServices {
             mcp_resources: self.mcp_resources.clone(),
             seen_files: self.seen_files.clone(),
             output_spill: self.output_spill.clone(),
+            sandbox_policy: self.sandbox_policy.clone(),
         })
     }
 }
