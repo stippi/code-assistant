@@ -49,6 +49,16 @@ impl SessionRecord {
         self == &Self::default()
     }
 
+    /// Take out the wakeups to arm again, soonest first (those due already
+    /// fire right away), each once.
+    pub fn take_wakeups(&mut self) -> Vec<RecordedWakeup> {
+        let mut wakeups = std::mem::take(&mut self.wakeups);
+        wakeups.sort_by_key(|w| (w.fires_at, w.id));
+        let mut seen = std::collections::HashSet::new();
+        wakeups.retain(|w| seen.insert(w.id));
+        wakeups
+    }
+
     /// Take in what another record of the same session lists.
     fn merge(&mut self, other: SessionRecord) {
         self.turn_started_at = match (self.turn_started_at, other.turn_started_at) {
@@ -351,13 +361,12 @@ fn claim_file(path: &Path) -> Option<RecordFile> {
     }
 }
 
-/// What to do with a session's record after a restart.
+/// What to do with a session's record after a restart, apart from its
+/// wakeups ([`SessionRecord::take_wakeups`]), which are armed again first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RestorePlan {
     /// The turn was interrupted: continue it.
     pub resume_turn: bool,
-    /// Wakeups to arm again; those due already fire right away.
-    pub wakeups: Vec<RecordedWakeup>,
     /// Monitors to start again, with the time left until their timeout.
     pub restart_monitors: Vec<(RecordedMonitor, std::time::Duration)>,
     /// Monitors whose timeout passed while the app was closed.
@@ -376,10 +385,6 @@ impl RestorePlan {
             resume_turn: record.turn_started_at.is_some() && !running_elsewhere,
             ..Self::default()
         };
-        let mut wakeups = record.wakeups;
-        wakeups.sort_by_key(|w| (w.fires_at, w.id));
-        wakeups.dedup_by_key(|w| w.id);
-        plan.wakeups = wakeups;
         let mut seen = std::collections::HashSet::new();
         for monitor in record.monitors {
             if !seen.insert(monitor.id) {
@@ -612,12 +617,14 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_arms_wakeups_soonest_first_including_overdue_ones() {
+    fn wakeups_are_armed_soonest_first_including_overdue_ones() {
         let now = Utc::now();
-        let record = SessionRecord {
+        let mut record = SessionRecord {
             wakeups: vec![
                 RecordedWakeup::from(&wakeup(2, 300, now)),
                 RecordedWakeup::from(&wakeup(1, -60, now)),
+                // The same wakeup in the records of two earlier processes.
+                RecordedWakeup::from(&wakeup(2, 300, now)),
             ],
             jobs: vec![RecordedJob {
                 id: 9,
@@ -630,9 +637,10 @@ mod tests {
             }],
             ..SessionRecord::default()
         };
-        let plan = RestorePlan::new(record, now, false);
-        let ids: Vec<u64> = plan.wakeups.iter().map(|w| w.id).collect();
+        let ids: Vec<u64> = record.take_wakeups().iter().map(|w| w.id).collect();
         assert_eq!(ids, vec![1, 2]);
+        assert!(record.wakeups.is_empty());
+        let plan = RestorePlan::new(record, now, false);
         assert_eq!(plan.killed_jobs.len(), 1);
         assert_eq!(plan.interrupted_sub_agents.len(), 1);
     }

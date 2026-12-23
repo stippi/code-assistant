@@ -66,11 +66,18 @@ armed wakeups. It receives commands over an mpsc channel:
 - `Arm(Wakeup)` — insert, recompute sleep deadline.
 - `Cancel(WakeupId)` / `CancelSession(session_id)` — remove.
 
-The task loops on `tokio::select!` over the command channel and
-`sleep_until(next_deadline)`. No per-wakeup task spawns; one heap, one
-timer. This mirrors the `SessionWatcher` pattern (single observing task
-emitting into the core) rather than hermes' 60s polling tick — with a heap
-there is no reason to poll.
+The task loops on `tokio::select!` over the command channel and a timer.
+No per-wakeup task spawns; one task, one timer. This mirrors the
+`SessionWatcher` pattern (single observing task emitting into the core).
+
+Deadlines are wall-clock times (`fires_at`), and the timer runs until the
+soonest of them but at most `WALL_CLOCK_CHECK` (15 s) while a wakeup is
+armed. Timers run on the monotonic clock, which on macOS stops while the
+machine sleeps: a timer alone would fire a wakeup that came due during sleep
+only as long after waking as the machine slept. Looking at the wall clock
+every 15 s fires it at most 15 s after waking; wakeups due together fire
+soonest first. The clock is injectable (`spawn_scheduler_with_clock`), so
+tests can let it jump ahead like over a sleep.
 
 The scheduler holds a handle to fire wakeups (see below) — wired the same
 way other cross-component handles are, at service construction time.
@@ -136,7 +143,9 @@ session never settles automatically.
 - **SleepInhibitor**: an armed wakeup holds the wake-lock refcount (armed →
   `agent_started`-equivalent acquire, fired/cancelled → release), otherwise
   the host may sleep through the deadline. Refcounted exactly like running
-  agents.
+  agents. It keeps the machine from idle sleep only; closing the lid still
+  sleeps it, and a wakeup that came due meanwhile fires soon after it wakes
+  (see the scheduler above).
 - **Session deletion**: `SessionManager` cancels the session's wakeups
   (`CancelSession`) when a session is deleted.
 - **Stop-requested / errored sessions**: firing into an errored session

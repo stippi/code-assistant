@@ -75,8 +75,20 @@ the startup session is connected, `restore::spawn_restore` claims the
 records left behind and, unless the user turned it off (below), runs
 `SessionService::restore_after_restart` in the background.
 
-Sessions are restored at most three at a time, the ones worked in last
-first. A session whose turn was resumed keeps its slot until that turn ended
+First the **wakeups** of every session are armed again
+(`SessionRecord::take_wakeups`, `rearm_wakeups_impl`), before anything else
+is restored: one whose time passed while the app was closed fires right
+away instead of waiting until the turns resumed before it ended, and all of
+them are in this run's record at once, so a second restart soon after does
+not lose them. They are armed again with their ids (`WakeupHandle::rearm`);
+the stored `schedule_wakeup` results are taken over by this process
+(`SessionManager::adopt_restored_wakeups`), so frontends show them armed
+instead of lost and they are marked fired as usual. A due one fires once; in
+a session whose turn is resumed below, it may start the turn, and the
+restart's notes then join it.
+
+Then the rest: sessions are restored at most three at a time, the ones
+worked in last first. A session whose turn was resumed keeps its slot until that turn ended
 (or for at most ten minutes), so a restart never starts dozens of turns at
 once. Each session is restored by one command in its own lane: messages
 that arrive meanwhile (a monitor's first event, a due wakeup) wait behind it.
@@ -121,13 +133,6 @@ Per session (`RestorePlan` decides, `restore_session_impl` does it):
    (their changes are kept on their branches, as for any sub-agent whose
    process is gone). The parent agent restarts the work if it still needs
    it.
-7. **Wakeups** are armed again with their ids (`WakeupHandle::rearm`); the
-   stored `schedule_wakeup` results are taken over by this process
-   (`SessionManager::adopt_restored_wakeups`), so frontends show them armed
-   instead of lost and they are marked fired as usual. One whose time
-   passed while the app was closed fires right away, once. Wakeups are armed
-   last, so a due one finds the restored turn running and is queued into it.
-
 A session without an interrupted turn, monitor, job or sub-agent starts no
 turn: restoring only its future wakeups is silent.
 

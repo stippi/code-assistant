@@ -5,7 +5,13 @@
 //!
 //! The scheduler lives in memory; armed wakeups are recorded for the next
 //! start of the app (see [`crate::session::restore`]), which arms them again
-//! — one whose time passed while the app was closed fires right away. Durable
+//! — one whose time passed while the app was closed fires right away.
+//!
+//! Deadlines are kept on the wall clock: the monotonic clock timers run on
+//! stops while the machine sleeps (macOS), so a timer alone would fire a
+//! wakeup that came due during sleep only as long after waking as the
+//! machine slept. The scheduler looks at the wall clock at least every
+//! [`WALL_CLOCK_CHECK`] instead, and fires what is due. Durable
 //! cross-session scheduling is an application concern (see
 //! `docs/session-wakeups.md`). The `schedule_wakeup` result records which
 //! process armed the wakeup and, once it fired, when — so a frontend can
@@ -24,8 +30,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 use tracing::{debug, warn};
+
+/// How often the scheduler looks at the wall clock while a wakeup is armed,
+/// at the longest: a wakeup that came due while the machine slept fires at
+/// most this long after it woke up.
+pub const WALL_CLOCK_CHECK: Duration = Duration::from_secs(15);
+
+/// The wall clock wakeups are scheduled on; tests substitute one that can
+/// jump ahead like it does over a sleep of the machine.
+pub(crate) type WallClock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
+
+fn system_clock() -> WallClock {
+    Arc::new(chrono::Utc::now)
+}
 
 /// Start of the frame of an injected wakeup message, so the agent and the
 /// transcript can tell it from a human message: `[scheduled wakeup #3] …`.
@@ -120,8 +138,6 @@ impl WakeupSink for SessionService {
 struct ArmedWakeup {
     session_id: String,
     id: u64,
-    fire_at: Instant,
-    /// `fire_at` on the wall clock, for frontends.
     fires_at: chrono::DateTime<chrono::Utc>,
     prompt: String,
 }
@@ -152,6 +168,7 @@ pub struct WakeupHandle {
     /// The last id issued per session.
     issued: Arc<Mutex<HashMap<String, u64>>>,
     armed: ArmedBySession,
+    clock: WallClock,
 }
 
 impl WakeupHandle {
@@ -165,12 +182,13 @@ impl WakeupHandle {
             *last = (*last).max(used) + 1;
             *last
         };
+        let delay = chrono::TimeDelta::from_std(delay).unwrap_or(chrono::TimeDelta::MAX);
         let _ = self.tx.send(Command::Arm(ArmedWakeup {
             session_id,
             id,
-            fire_at: Instant::now() + delay,
-            fires_at: chrono::Utc::now()
-                + chrono::TimeDelta::from_std(delay).unwrap_or(chrono::TimeDelta::MAX),
+            fires_at: (self.clock)()
+                .checked_add_signed(delay)
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC),
             prompt,
         }));
         id
@@ -190,11 +208,9 @@ impl WakeupHandle {
             let last = issued.entry(session_id.clone()).or_default();
             *last = (*last).max(id);
         }
-        let delay = (fires_at - chrono::Utc::now()).to_std().unwrap_or_default();
         let _ = self.tx.send(Command::Arm(ArmedWakeup {
             session_id,
             id,
-            fire_at: Instant::now() + delay,
             fires_at,
             prompt,
         }));
@@ -272,18 +288,30 @@ pub fn spawn_restoring_wakeup_scheduler(
     sleep_inhibitor: Option<Arc<SleepInhibitor>>,
     restore: Option<Arc<SessionRestore>>,
 ) -> WakeupHandle {
+    spawn_scheduler_with_clock(sink, sleep_inhibitor, restore, system_clock())
+}
+
+/// [`spawn_restoring_wakeup_scheduler`] on the wall clock `clock`.
+pub(crate) fn spawn_scheduler_with_clock(
+    sink: impl WakeupSink,
+    sleep_inhibitor: Option<Arc<SleepInhibitor>>,
+    restore: Option<Arc<SessionRestore>>,
+    clock: WallClock,
+) -> WakeupHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let armed = ArmedBySession::default();
     let scheduler = Scheduler {
         sink,
         shared: armed.clone(),
         restore,
+        clock: clock.clone(),
     };
     tokio::spawn(run_scheduler(rx, scheduler, sleep_inhibitor));
     WakeupHandle {
         tx,
         issued: Arc::default(),
         armed,
+        clock,
     }
 }
 
@@ -292,6 +320,7 @@ struct Scheduler<S> {
     sink: S,
     shared: ArmedBySession,
     restore: Option<Arc<SessionRestore>>,
+    clock: WallClock,
 }
 
 impl<S: WakeupSink> Scheduler<S> {
@@ -330,7 +359,14 @@ async fn run_scheduler(
     let inhibitor = InhibitorGuard::new(sleep_inhibitor);
 
     loop {
-        let next_deadline = armed.values().map(|w| w.fire_at).min();
+        // Until the soonest deadline, but no longer than the wall clock may
+        // have jumped ahead unnoticed (a sleep of the machine).
+        let next_check = armed.values().map(|w| w.fires_at).min().map(|fires_at| {
+            (fires_at - (scheduler.clock)())
+                .to_std()
+                .unwrap_or_default()
+                .min(WALL_CLOCK_CHECK)
+        });
 
         tokio::select! {
             command = rx.recv() => {
@@ -343,10 +379,8 @@ async fn run_scheduler(
                         // Armed again (after a restart): replaces the old one.
                         armed.retain(|_, w| !(w.session_id == wakeup.session_id && w.id == wakeup.id));
                         debug!(
-                            "Wakeup {} armed for session {} in {:?}",
-                            wakeup.id,
-                            wakeup.session_id,
-                            wakeup.fire_at.saturating_duration_since(Instant::now())
+                            "Wakeup {} armed for session {} at {}",
+                            wakeup.id, wakeup.session_id, wakeup.fires_at
                         );
                         let session_id = wakeup.session_id.clone();
                         armed.insert(next_key.fetch_add(1, Ordering::Relaxed), wakeup);
@@ -364,13 +398,16 @@ async fn run_scheduler(
                 };
                 scheduler.publish_session(&session_id, &armed);
             }
-            _ = sleep_until_or_never(next_deadline) => {
-                let now = Instant::now();
-                let due: Vec<u64> = armed
+            _ = sleep_or_never(next_check) => {
+                let now = (scheduler.clock)();
+                // Soonest first: after a sleep of the machine several may be due.
+                let mut due: Vec<(chrono::DateTime<chrono::Utc>, u64)> = armed
                     .iter()
-                    .filter(|(_, w)| w.fire_at <= now)
-                    .map(|(key, _)| *key)
+                    .filter(|(_, w)| w.fires_at <= now)
+                    .map(|(key, w)| (w.fires_at, *key))
                     .collect();
+                due.sort();
+                let due: Vec<u64> = due.into_iter().map(|(_, key)| key).collect();
                 for key in due {
                     let wakeup = armed.remove(&key).expect("due key was just collected");
                     debug!("Wakeup {} fires for session {}", wakeup.id, wakeup.session_id);
@@ -389,9 +426,9 @@ async fn run_scheduler(
     }
 }
 
-async fn sleep_until_or_never(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
+async fn sleep_or_never(duration: Option<Duration>) {
+    match duration {
+        Some(duration) => tokio::time::sleep(duration).await,
         None => std::future::pending().await,
     }
 }
@@ -484,6 +521,7 @@ mod tests {
             tx,
             issued: Arc::default(),
             armed: Arc::default(),
+            clock: system_clock(),
         };
         let arm = |session: &str, used| {
             handle.arm(session.into(), used, Duration::from_secs(1), "x".into())
@@ -496,10 +534,53 @@ mod tests {
         assert_eq!(arm("s3", 7), 9);
     }
 
+    /// A wall clock that runs with tokio's (paused) time and can jump ahead
+    /// on its own, as it does while the machine sleeps.
+    #[derive(Clone)]
+    struct TestClock {
+        start_wall: chrono::DateTime<chrono::Utc>,
+        start: tokio::time::Instant,
+        slept: Arc<Mutex<chrono::TimeDelta>>,
+    }
+
+    impl TestClock {
+        fn new() -> Self {
+            Self {
+                start_wall: chrono::Utc::now(),
+                start: tokio::time::Instant::now(),
+                slept: Arc::default(),
+            }
+        }
+
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            let elapsed = chrono::TimeDelta::from_std(self.start.elapsed()).unwrap();
+            self.start_wall + elapsed + *self.slept.lock().unwrap()
+        }
+
+        /// The machine sleeps for `duration`: the wall clock moves on,
+        /// timers do not.
+        fn sleep_machine(&self, duration: Duration) {
+            *self.slept.lock().unwrap() += chrono::TimeDelta::from_std(duration).unwrap();
+        }
+
+        fn wall_clock(&self) -> WallClock {
+            let clock = self.clone();
+            Arc::new(move || clock.now())
+        }
+    }
+
     fn recording_scheduler() -> (WakeupHandle, Arc<RecordingSink>) {
-        let sink = Arc::new(RecordingSink::default());
-        let handle = spawn_wakeup_scheduler(sink.clone(), None);
+        let (handle, sink, _) = recording_scheduler_with_clock(None);
         (handle, sink)
+    }
+
+    fn recording_scheduler_with_clock(
+        restore: Option<Arc<SessionRestore>>,
+    ) -> (WakeupHandle, Arc<RecordingSink>, TestClock) {
+        let sink = Arc::new(RecordingSink::default());
+        let clock = TestClock::new();
+        let handle = spawn_scheduler_with_clock(sink.clone(), None, restore, clock.wall_clock());
+        (handle, sink, clock)
     }
 
     /// Let the scheduler task process everything currently queued.
@@ -645,9 +726,8 @@ mod tests {
     async fn rearmed_wakeups_keep_their_ids_and_overdue_ones_fire_at_once() {
         let tmp = tempfile::tempdir().unwrap();
         let restore = SessionRestore::open(tmp.path().to_path_buf());
-        let sink = Arc::new(RecordingSink::default());
-        let handle = spawn_restoring_wakeup_scheduler(sink.clone(), None, Some(restore.clone()));
-        let now = chrono::Utc::now();
+        let (handle, sink, clock) = recording_scheduler_with_clock(Some(restore.clone()));
+        let now = clock.now();
         handle.rearm(
             "s1".into(),
             4,
@@ -677,6 +757,55 @@ mod tests {
         );
         settle().await;
         assert_eq!(restore.record("s1").wakeups.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wakeup_due_while_the_machine_slept_fires_soon_after_it_wakes() {
+        let (handle, sink, clock) = recording_scheduler_with_clock(None);
+        handle.arm("s1".into(), 0, Duration::from_secs(3600), "check".into());
+        handle.arm("s1".into(), 0, Duration::from_secs(1800), "sooner".into());
+        handle.arm(
+            "s1".into(),
+            0,
+            Duration::from_secs(4 * 3600),
+            "later".into(),
+        );
+        settle().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+
+        // Two hours of sleep pass on the wall clock, not on the timers.
+        clock.sleep_machine(Duration::from_secs(2 * 3600));
+        settle().await;
+        tokio::time::advance(WALL_CLOCK_CHECK).await;
+        settle().await;
+
+        // Both due ones fire, soonest first; the other one still waits.
+        assert_eq!(
+            sink.fired.lock().unwrap().clone(),
+            vec![
+                ("s1".to_string(), wakeup_message(2, "sooner")),
+                ("s1".to_string(), wakeup_message(1, "check")),
+            ]
+        );
+        let armed: Vec<u64> = handle.armed("s1").iter().map(|w| w.id).collect();
+        assert_eq!(armed, vec![3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_sleep_of_the_machine_moves_the_deadline_closer() {
+        let (handle, sink, clock) = recording_scheduler_with_clock(None);
+        handle.arm("s1".into(), 0, Duration::from_secs(600), "x".into());
+        settle().await;
+
+        // Ten minutes left; the machine sleeps nine of them.
+        clock.sleep_machine(Duration::from_secs(540));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        settle().await;
+        assert!(sink.fired.lock().unwrap().is_empty());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        assert_eq!(sink.fired.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -15,8 +15,8 @@ use crate::session::monitor::{
     MonitorStart, job_killed_message, monitor_not_restarted_message, monitor_restarted_message,
 };
 use crate::session::restore::{
-    RecordedMonitor, RecordedSubAgent, RestorePlan, SessionRecord, sub_agent_interrupted_error,
-    turn_interrupted_message,
+    RecordedMonitor, RecordedSubAgent, RecordedWakeup, RestorePlan, SessionRecord,
+    sub_agent_interrupted_error, turn_interrupted_message,
 };
 
 /// Sessions restored at the same time. A session whose turn was resumed
@@ -37,6 +37,25 @@ impl SessionService {
     /// turns it started ended (or had their time).
     pub async fn restore_after_restart(&self, records: BTreeMap<String, SessionRecord>) {
         let mut sessions: Vec<(String, SessionRecord)> = records.into_iter().collect();
+        // Wakeups first, in every session: one that came due while the app
+        // was closed fires now, not once the turns resumed before it ended,
+        // and all of them are in this run's record at once — a second
+        // restart soon after does not lose them.
+        for (session_id, record) in &mut sessions {
+            let wakeups = record.take_wakeups();
+            if wakeups.is_empty() {
+                continue;
+            }
+            let rearmed = self
+                .call_session(session_id.clone(), {
+                    let session_id = session_id.clone();
+                    move |ctx| async move { rearm_wakeups_impl(&ctx, &session_id, wakeups).await }
+                })
+                .await;
+            if let Err(e) = rearmed {
+                warn!("Failed to arm the wakeups of session {session_id} again: {e:#}");
+            }
+        }
         // The sessions worked in last come first.
         sessions.sort_by_key(|(_, record)| std::cmp::Reverse(record.turn_started_at));
         futures::stream::iter(sessions)
@@ -92,9 +111,8 @@ async fn restore_session_impl(
         return Ok(false);
     }
     info!(
-        "Restoring session {session_id}: turn resumed: {}, {} wakeup(s), {} monitor(s), {} job(s), {} sub-agent(s)",
+        "Restoring session {session_id}: turn resumed: {}, {} monitor(s), {} job(s), {} sub-agent(s)",
         plan.resume_turn,
-        plan.wakeups.len(),
         plan.restart_monitors.len() + plan.expired_monitors.len(),
         plan.killed_jobs.len(),
         plan.interrupted_sub_agents.len()
@@ -156,40 +174,54 @@ async fn restore_session_impl(
         }
     }
 
-    // Armed last: one that is due fires right away and finds the turn above
-    // running (it waits in this session's lane until then).
-    if !plan.wakeups.is_empty() {
-        let ids: Vec<u64> = plan.wakeups.iter().map(|w| w.id).collect();
-        let (handle, adopted) = {
-            let mut manager = ctx.manager.lock().await;
-            (
-                manager.wakeup_handle().cloned(),
-                manager.adopt_restored_wakeups(session_id, &ids),
-            )
-        };
-        match adopted {
-            Ok(results) => {
-                for result in results {
-                    ctx.notify_session(session_id, tool_status_event(result));
-                }
-            }
-            Err(e) => warn!("Failed to take over the wakeups of session {session_id}: {e:#}"),
-        }
-        match handle {
-            Some(handle) => {
-                for wakeup in plan.wakeups {
-                    handle.rearm(
-                        session_id.to_string(),
-                        wakeup.id,
-                        wakeup.fires_at,
-                        wakeup.prompt,
-                    );
-                }
-            }
-            None => debug!("No wakeup scheduler: the wakeups of {session_id} stay lost"),
-        }
-    }
     Ok(delivered)
+}
+
+/// Arm the wakeups an earlier run of the app left in `session_id` again;
+/// those due already fire right away.
+async fn rearm_wakeups_impl(
+    ctx: &ServiceCtx,
+    session_id: &str,
+    wakeups: Vec<RecordedWakeup>,
+) -> Result<()> {
+    let ids: Vec<u64> = wakeups.iter().map(|w| w.id).collect();
+    let (handle, adopted) = {
+        let mut manager = ctx.manager.lock().await;
+        if let Err(e) = manager.ensure_session_loaded(session_id) {
+            info!("Not arming the wakeups of session {session_id} again: {e:#}");
+            return Ok(());
+        }
+        (
+            manager.wakeup_handle().cloned(),
+            manager.adopt_restored_wakeups(session_id, &ids),
+        )
+    };
+    info!(
+        "Arming {} wakeup(s) of session {session_id} again",
+        wakeups.len()
+    );
+    match adopted {
+        Ok(results) => {
+            for result in results {
+                ctx.notify_session(session_id, tool_status_event(result));
+            }
+        }
+        Err(e) => warn!("Failed to take over the wakeups of session {session_id}: {e:#}"),
+    }
+    match handle {
+        Some(handle) => {
+            for wakeup in wakeups {
+                handle.rearm(
+                    session_id.to_string(),
+                    wakeup.id,
+                    wakeup.fires_at,
+                    wakeup.prompt,
+                );
+            }
+        }
+        None => debug!("No wakeup scheduler: the wakeups of {session_id} stay lost"),
+    }
+    Ok(())
 }
 
 /// Start monitor `monitor` of `session_id` again with the time it had left.
