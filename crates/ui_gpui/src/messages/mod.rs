@@ -43,9 +43,16 @@ pub(crate) fn wall_clock_millis() -> u128 {
         .as_millis()
 }
 
-/// Maximum width of the message content area. On wide viewports, messages
-/// stay centered rather than stretching edge-to-edge for comfortable reading.
-const MAX_MESSAGE_WIDTH: f32 = 720.0;
+/// Keep the existing reading width in compact layouts. In wider panes,
+/// leave 7.5% on either side until the column reaches its maximum width.
+pub(crate) fn column_width(available: Pixels, font_size: Pixels) -> Pixels {
+    let available = available.max(px(0.));
+    (available * 0.85)
+        .max(font_size * 51.)
+        .min(px(1200.))
+        .min(available)
+        .round()
+}
 
 /// How long the "previous user message" button's show condition must hold
 /// before the button appears.
@@ -70,6 +77,11 @@ struct SavedScroll {
 /// in long sessions with many messages — off-screen messages skip render/layout/paint
 /// entirely.
 pub struct MessagesView {
+    last_font_size: Option<Pixels>,
+    /// The width the host lays the conversation out for (see
+    /// [`Self::set_chat_area_width`]); the column follows the list's
+    /// container while unset.
+    chat_area_width: Option<Pixels>,
     message_queue: Arc<Mutex<Vec<Entity<MessageContainer>>>>,
     current_pending_message: Arc<Mutex<Option<String>>>,
     /// Current project (used to detect cross-project tool calls)
@@ -195,6 +207,8 @@ impl MessagesView {
         });
 
         Self {
+            last_font_size: None,
+            chat_area_width: None,
             message_queue,
             current_pending_message: Arc::new(Mutex::new(None)),
             current_project: Arc::new(Mutex::new(String::new())),
@@ -471,6 +485,31 @@ impl MessagesView {
     fn stop_animation(&mut self) {
         self.animation_active.set(false);
         self.smooth_scroll_task = None;
+    }
+
+    /// The width the conversation's column is laid out for: the chat area
+    /// once the sidebars rest, not the width they pass while they animate or
+    /// are dragged. The column then changes once per toggle instead of every
+    /// frame, so rows keep their wrapping while a sidebar slides (the list is
+    /// as wide as the window, see the `messages` container). A changed width
+    /// re-measures the rows: they wrap differently.
+    pub fn set_chat_area_width(&mut self, width: Pixels) {
+        if self
+            .chat_area_width
+            .replace(width)
+            .is_some_and(|old| old != width)
+        {
+            self.list_state.remeasure();
+        }
+    }
+
+    /// The width of the conversation's column (rows and composer).
+    pub fn column_width(&self, font_size: Pixels) -> Pixels {
+        column_width(
+            self.chat_area_width
+                .unwrap_or_else(|| self.list_bounds.get().size.width),
+            font_size,
+        )
     }
 
     fn remeasure_preserving_anchor(&self) {
@@ -969,16 +1008,44 @@ impl Render for MessagesView {
                 .size_full()
                 .bg(cx.theme().popover)
                 .child(
-                    div().flex().flex_col().items_center().gap_2().child(
-                        div()
-                            .text_size(rems(1.125))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Select a session or start a new one from the sidebar"),
-                    ),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .child(
+                            gpui_kit::svg()
+                                .path("icons/message_circle_plus.svg")
+                                .size_8()
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(1.25))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().foreground)
+                                .child("Start a session"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Choose a project or reopen a session in the sidebar."),
+                        ),
                 )
                 .into_any();
         }
 
+        // Zoom can rewrap cached rows even when the window width stays the same.
+        let font_size = cx.theme().font_size;
+        if self
+            .last_font_size
+            .replace(font_size)
+            .is_some_and(|old| old != font_size)
+        {
+            self.list_state.remeasure();
+        }
         let total_items = self.message_queue.lock().unwrap().len();
 
         // The pending message is rendered as an extra item after all messages
@@ -1064,20 +1131,20 @@ impl Render for MessagesView {
                     // Activity indicator (last item)
                     activity_indicator::render_activity_indicator(this, cx)
                 };
-                let scale = cx.theme().font_size / px(16.0);
                 // The list is wider than its viewport (see the `messages`
                 // container), so a narrow column limits the rows, not the
                 // list's width.
-                let mut max_width = px(MAX_MESSAGE_WIDTH * scale);
-                let viewport_width = this.list_bounds.get().size.width;
-                if viewport_width > px(0.) && viewport_width < max_width {
-                    max_width = viewport_width;
-                }
+                let max_width = this.column_width(font_size);
                 let row = div()
                     .w_full()
                     .flex()
                     .justify_center()
-                    .child(div().max_w(max_width).w_full().child(inner))
+                    .child(
+                        div()
+                            .debug_selector(|| "transcript-column".into())
+                            .w(max_width)
+                            .child(inner),
+                    )
                     .into_any_element();
                 frame_profile::timed(frame_profile::ROW, row)
             }),
@@ -1180,6 +1247,7 @@ impl Render for MessagesView {
                 }
             })
             .id("messages")
+            .debug_selector(|| "transcript-viewport".into())
             .relative()
             .flex()
             .flex_col()

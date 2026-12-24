@@ -2,6 +2,7 @@
 //! [`MainScreenTest`](crate::test_support::MainScreenTest).
 
 mod answer_cut_off;
+mod column;
 mod comments;
 mod composer;
 mod end_to_end;

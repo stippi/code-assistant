@@ -740,6 +740,7 @@ impl Gpui {
                 let scaled = gpui_kit::px(16.0 * ui_settings.ui_scale);
                 cx.global_mut::<gpui_kit::component::theme::Theme>()
                     .font_size = scaled;
+                gpui_kit::component::theme::Theme::sync_base(cx);
             }
 
             // Store settings as a GPUI global so entities can access/update them

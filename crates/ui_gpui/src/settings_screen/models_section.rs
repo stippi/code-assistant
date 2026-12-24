@@ -953,15 +953,9 @@ impl Render for ModelsSection {
             .flex_col()
             .gap_3()
             .w_full()
-            .max_w(px(700.))
+            .max_w(super::CONTENT_WIDTH)
             .mx_auto()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().muted_foreground)
-                    .child("MODELS"),
-            )
+            .child(super::heading("Models", cx))
             .child(
                 div()
                     .text_xs()

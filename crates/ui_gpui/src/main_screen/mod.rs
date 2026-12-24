@@ -22,9 +22,9 @@ use crate::messages::MessagesView;
 use code_assistant_core::persistence::ChatMetadata;
 use code_assistant_core::session::lifecycle::SessionLifecycle;
 
+use crate::shared::appearance;
 use crate::shared::plan_banner;
 use crate::shared::settings;
-use crate::shared::theme;
 use crate::{CloseWindow, Gpui, UiSettingsGlobal, WorktreeData};
 
 use about_dialog::{AboutDialog, AboutDialogEvent};
@@ -137,8 +137,9 @@ pub struct MainScreen {
     profile_sweep_task: Option<Task<()>>,
     profile_animation_frames: Vec<Instant>,
 
-    /// UI zoom scale factor (1.0 = 100%, multiplied with the base font size)
-    ui_scale: f32,
+    /// The chat area's width with the sidebars at rest (see
+    /// [`Self::sync_chat_area_width`]).
+    chat_area_width: Option<Pixels>,
     /// Current (persisted) width of the right review sidebar when expanded.
     right_sidebar_width: Pixels,
     /// Whether the user is currently dragging the sidebar's resize handle.
@@ -215,12 +216,6 @@ impl MainScreen {
         let plan_banner_subscription =
             cx.subscribe_in(&plan_banner, window, Self::on_plan_banner_event);
 
-        // Restore saved ui_scale from persisted settings
-        let initial_scale = cx
-            .try_global::<UiSettingsGlobal>()
-            .map(|s| s.0.ui_scale)
-            .unwrap_or(1.0);
-
         // Restore the persisted right-sidebar width (default fallback).
         let initial_sidebar_width = cx
             .try_global::<UiSettingsGlobal>()
@@ -296,7 +291,7 @@ impl MainScreen {
             profile_sweep_task: None,
             profile_animation_frames: Vec::new(),
 
-            ui_scale: initial_scale,
+            chat_area_width: None,
             right_sidebar_width: px(initial_sidebar_width.round()),
             right_sidebar_resizing: false,
             voice_transcript_open: false,
@@ -581,6 +576,41 @@ impl MainScreen {
         }
     }
 
+    /// Tell the conversation the width its column is laid out for, and
+    /// return the column's width. It is the chat area's width with the
+    /// sidebars at rest: an animating sidebar must not change the column on
+    /// every frame, which would re-wrap every row (see
+    /// [`MessagesView::set_chat_area_width`]). A resize drag keeps the width
+    /// it started with until the handle is let go.
+    fn sync_chat_area_width(
+        &mut self,
+        window: &gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> Pixels {
+        let chat_area = match self.chat_area_width {
+            Some(width) if self.right_sidebar_resizing => width,
+            _ => {
+                let left = if self.sidebar_collapsed {
+                    px(0.)
+                } else {
+                    crate::sidebar::sidebar_width(cx)
+                };
+                let right = if self.right_sidebar_collapsed {
+                    px(0.)
+                } else {
+                    self.right_sidebar_width
+                };
+                (window.viewport_size().width - left - right).max(px(0.))
+            }
+        };
+        self.chat_area_width = Some(chat_area);
+        let font_size = cx.theme().font_size;
+        self.messages_view.update(cx, |view, _| {
+            view.set_chat_area_width(chat_area);
+            view.column_width(font_size)
+        })
+    }
+
     /// Current left (project) sidebar animation scale.
     fn sidebar_animation_scale(&self) -> f32 {
         self.left_animator.scale(self.sidebar_collapsed)
@@ -622,76 +652,6 @@ impl MainScreen {
         } else {
             warn!("No Gpui global available");
         }
-    }
-
-    fn on_toggle_theme(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut gpui_kit::Window,
-        cx: &mut Context<Self>,
-    ) {
-        let new_mode = theme::toggle_theme(Some(window), cx);
-
-        // Persist the new theme choice
-        Self::update_settings(cx, |s| {
-            s.theme_mode = match new_mode {
-                gpui_kit::component::theme::ThemeMode::Light => settings::ThemeModeSetting::Light,
-                gpui_kit::component::theme::ThemeMode::Dark => settings::ThemeModeSetting::Dark,
-            };
-        });
-
-        cx.notify();
-    }
-
-    /// Base font size in pixels (matches gpui-component default).
-    const BASE_FONT_SIZE: f32 = 16.0;
-
-    /// Predefined zoom levels (as percentages). Finer steps around 100%,
-    /// coarser towards the extremes.
-    const ZOOM_LEVELS: &[u32] = &[
-        60, 70, 80, 85, 90, 95, 98, 100, 102, 105, 110, 120, 130, 150, 175, 200,
-    ];
-
-    fn on_zoom_in(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut gpui_kit::Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_pct = (self.ui_scale * 100.0).round() as u32;
-        if let Some(&next) = Self::ZOOM_LEVELS.iter().find(|&&l| l > current_pct) {
-            self.ui_scale = next as f32 / 100.0;
-            self.apply_ui_scale(cx);
-            self.save_ui_scale(cx);
-        }
-    }
-
-    fn on_zoom_out(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut gpui_kit::Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_pct = (self.ui_scale * 100.0).round() as u32;
-        if let Some(&prev) = Self::ZOOM_LEVELS.iter().rev().find(|&&l| l < current_pct) {
-            self.ui_scale = prev as f32 / 100.0;
-            self.apply_ui_scale(cx);
-            self.save_ui_scale(cx);
-        }
-    }
-
-    fn apply_ui_scale(&self, cx: &mut Context<Self>) {
-        let scaled = px(Self::BASE_FONT_SIZE * self.ui_scale);
-        cx.global_mut::<gpui_kit::component::theme::Theme>()
-            .font_size = scaled;
-        cx.notify();
-    }
-
-    fn save_ui_scale(&self, cx: &mut Context<Self>) {
-        let scale = self.ui_scale;
-        Self::update_settings(cx, |s| {
-            s.ui_scale = scale;
-        });
     }
 
     // ── Settings persistence helpers ─────────────────────────────────────
@@ -2023,6 +1983,9 @@ impl Render for MainScreen {
         self.tick_sidebar_animations(window, cx);
         let sidebar_scale = self.sidebar_animation_scale();
         let right_sidebar_scale = self.right_sidebar_animation_scale();
+        let left_width = animated_width(crate::sidebar::sidebar_width(cx), sidebar_scale);
+        let right_width = animated_width(self.right_sidebar_width, right_sidebar_scale);
+        let chat_width = self.sync_chat_area_width(window, cx);
         let permission_prompts = self.render_permission_prompts(cx);
         self.sync_question_prompt(window, cx);
         let question_prompt = self.question_prompt.clone();
@@ -2106,85 +2069,16 @@ impl Render for MainScreen {
                                     )
                                     .on_click(cx.listener(Self::on_toggle_project_sidebar)),
                             )
-                            // Theme toggle button
+                            .child(appearance::menu())
                             .child(
                                 div()
-                                    .id("toggle-theme-btn")
-                                    .size(px(28.))
-                                    .rounded_sm()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().muted))
-                                    .child(
-                                        Icon::default()
-                                            .path(SharedString::from(if cx.theme().is_dark() {
-                                                "icons/theme_light.svg"
-                                            } else {
-                                                "icons/theme_dark.svg"
-                                            }))
-                                            .with_size(Size::Small)
-                                            .text_color(cx.theme().muted_foreground),
-                                    )
-                                    .on_click(cx.listener(Self::on_toggle_theme)),
-                            )
-                            // Zoom out button
-                            .child(
-                                div()
-                                    .id("zoom-out-btn")
-                                    .size(px(28.))
-                                    .rounded_sm()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().muted))
-                                    .child(
-                                        Icon::default()
-                                            .path(SharedString::from("icons/zoom_out.svg"))
-                                            .with_size(Size::Small)
-                                            .text_color(cx.theme().muted_foreground),
-                                    )
-                                    .on_click(cx.listener(Self::on_zoom_out)),
-                            )
-                            // Zoom level indicator
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(SharedString::from(format!(
-                                        "{}%",
-                                        (self.ui_scale * 100.0).round() as u32
-                                    ))),
-                            )
-                            // Zoom in button
-                            .child(
-                                div()
-                                    .id("zoom-in-btn")
-                                    .size(px(28.))
-                                    .rounded_sm()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().muted))
-                                    .child(
-                                        Icon::default()
-                                            .path(SharedString::from("icons/zoom_in.svg"))
-                                            .with_size(Size::Small)
-                                            .text_color(cx.theme().muted_foreground),
-                                    )
-                                    .on_click(cx.listener(Self::on_zoom_in)),
-                            )
-                            .child(
-                                div()
-                                    .ml_4()
+                                    .ml_3()
                                     .min_w_0()
                                     .flex()
+                                    .items_center()
+                                    .border_l_1()
+                                    .border_color(cx.theme().border)
+                                    .pl_2()
                                     .child(self.session_title.clone()),
                             ),
                     )
@@ -2281,10 +2175,8 @@ impl Render for MainScreen {
                     // animates; the sidebar keeps its full width inside.
                     .when(sidebar_scale > 0.0, {
                         let sidebar = self.project_sidebar.clone();
-                        let width =
-                            animated_width(crate::sidebar::sidebar_width(cx), sidebar_scale);
                         move |el| {
-                            el.child(div().flex_none().overflow_hidden().w(width).child(
+                            el.child(div().flex_none().overflow_hidden().w(left_width).child(
                                 frame_profile::timed("region.sidebar", sidebar.into_any_element()),
                             ))
                         }
@@ -2298,6 +2190,7 @@ impl Render for MainScreen {
                             .flex_grow(1.0) // Grow to take available space
                             .flex_shrink(1.0) // Allow shrinking if needed
                             .overflow_hidden() // Prevent overflow
+                            .min_w_0()
                             .child(
                                 // Scroll area wrapper: relative container for popover overlay
                                 div()
@@ -2328,9 +2221,13 @@ impl Render for MainScreen {
                             .child(
                                 div()
                                     .flex_none()
-                                    .bg(cx.theme().background)
-                                    .border_t_1()
-                                    .border_color(cx.theme().border)
+                                    .w_full()
+                                    .debug_selector(|| "composer-column".into())
+                                    .max_w(chat_width)
+                                    .mx_auto()
+                                    .px_3()
+                                    .pt_2()
+                                    .pb_4()
                                     // The running monitors and agents,
                                     // above the input and outside the
                                     // scrolling conversation.
@@ -2361,7 +2258,6 @@ impl Render for MainScreen {
                         // The clip animates; the content keeps its full width and
                         // slides in, so text does not re-wrap on every frame.
                         let content_width = self.right_sidebar_width;
-                        let sidebar_width = animated_width(content_width, right_sidebar_scale);
                         let resizing = self.right_sidebar_resizing;
                         let selection_drag = self.selection_drag.clone();
                         let handle_mouse_down =
@@ -2378,7 +2274,7 @@ impl Render for MainScreen {
                                     .flex_none()
                                     .h_full()
                                     .overflow_hidden()
-                                    .w(sidebar_width)
+                                    .w(right_width)
                                     .child(
                                         div()
                                             .h_full()

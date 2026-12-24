@@ -3,9 +3,7 @@
 use super::MessagesView;
 use super::branch_switcher::BranchSwitcherElement;
 use gpui_kit::component::{ActiveTheme, Icon};
-use gpui_kit::{
-    Context, CursorStyle, Entity, SharedString, Window, div, prelude::*, px, rems, rgb,
-};
+use gpui_kit::{Context, CursorStyle, Entity, SharedString, Window, div, prelude::*, px, rems};
 
 /// Render a single message at the given index.
 /// Called by the list's render callback — only for visible items.
@@ -71,12 +69,7 @@ pub fn render_message(
     let node_id = msg.read(cx).node_id();
     let branch_info = msg.read(cx).branch_info();
 
-    // Get the theme colors for user messages
-    let user_accent = if cx.theme().is_dark() {
-        rgb(0x6BD9A8)
-    } else {
-        rgb(0x0A8A55)
-    };
+    let user_accent = cx.theme().primary;
 
     // Create message container with appropriate styling.
     // max_w is applied via the centering wrapper returned at the end.
@@ -86,15 +79,13 @@ pub fn render_message(
     let message_container = if is_user_message {
         div()
             .w_full()
-            .p_3()
             .flex()
             .flex_col()
-            .gap(rems(0.625))
-            .bg(cx.theme().muted)
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded_md()
-            .shadow_xs()
+            .gap_1()
+            .py_3()
+            .px_4()
+            .rounded_xl()
+            .bg(user_accent.opacity(0.09))
     } else {
         div().w_full().px_3().pb_1().flex().flex_col()
     };
@@ -126,7 +117,8 @@ pub fn render_message(
                         )
                         .into_any_element(),
                         div()
-                            .font_weight(gpui_kit::FontWeight(600.0))
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(user_accent)
                             .child("You")
                             .into_any_element(),
@@ -192,9 +184,7 @@ pub fn render_message(
         message_container
     };
 
-    // Wrap user messages in a padding container so the card (with its
-    // border + shadow) sits inset from the max-width boundary without
-    // overflowing via margin.
+    // Keep prompts aligned with the response column.
     if is_user_message {
         div()
             .id(("message-item", msg.entity_id()))

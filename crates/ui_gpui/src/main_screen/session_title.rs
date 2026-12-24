@@ -196,6 +196,7 @@ impl Render for SessionTitle {
             .max_w(px(MAX_WIDTH))
             .border_color(gpui_kit::transparent_black())
             .rounded(cx.theme().radius)
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .cursor_text()
             .text_color(if unnamed {
                 cx.theme().muted_foreground

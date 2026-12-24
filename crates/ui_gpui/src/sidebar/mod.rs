@@ -17,7 +17,7 @@ mod session_order;
 
 pub use session_item::{SessionListItem, SessionListItemEvent};
 
-use crate::shared::segmented_switch::segmented_switch;
+use crate::shared::segmented_switch::wide_switch;
 use crate::shared::settings::SidebarView;
 use code_assistant_core::persistence::ChatMetadata;
 use code_assistant_core::session::instance::SessionActivityState;
@@ -40,7 +40,8 @@ use tracing::debug;
 /// The sidebar's width, which follows the UI font size. Whole pixels, like
 /// every width beside the message list (see its `messages` container).
 pub fn sidebar_width(cx: &App) -> Pixels {
-    px((cx.theme().font_size / px(16.) * 260.).round())
+    let width = 292.;
+    px((cx.theme().font_size / px(16.) * width).round())
 }
 
 /// Events emitted by the SessionSidebar component
@@ -489,18 +490,17 @@ impl SessionSidebar {
         div()
             .flex_none()
             // In line with the rows below: the list's 12px plus a row's 2px.
-            .px(px(14.))
+            .px(gpui_kit::rems(0.875))
             .py(px(8.))
-            .bg(cx.theme().title_bar)
-            .border_b_1()
-            .border_color(cx.theme().sidebar_border)
             .flex()
+            .flex_col_reverse()
+            .pt_4()
             .items_center()
             .justify_between()
             .gap_2()
             .child({
                 let sidebar = cx.entity().downgrade();
-                segmented_switch(
+                wide_switch(
                     "sidebar-view",
                     &[
                         (SidebarView::Inbox, "Active"),
@@ -522,6 +522,8 @@ impl SessionSidebar {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .w_full()
+                    .justify_between()
                     .child(
                         Popover::new("new-session-popover")
                             .anchor(gpui_kit::Anchor::TopRight)
@@ -534,8 +536,9 @@ impl SessionSidebar {
                                             ))
                                             .with_size(Size::Medium),
                                     )
-                                    .ghost()
-                                    .small()
+                                    .primary()
+                                    .label("New session")
+                                    .w(gpui_kit::rems(13.5))
                                     .tooltip("New session"),
                             )
                             .open(self.picker_open)

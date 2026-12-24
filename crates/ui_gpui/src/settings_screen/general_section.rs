@@ -369,15 +369,10 @@ impl Render for GeneralSection {
             .flex_col()
             .gap_4()
             .w_full()
-            .max_w(px(700.))
+            .max_w(super::CONTENT_WIDTH)
+            .mx_auto()
             // Header
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().muted_foreground)
-                    .child("GENERAL"),
-            )
+            .child(super::heading("General", cx))
             // Info
             .child(
                 div()
@@ -390,10 +385,9 @@ impl Render for GeneralSection {
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().foreground)
-                            .child("Theme and zoom controls are available in the titlebar."),
+                        div().text_sm().text_color(cx.theme().foreground).child(
+                            "Use the View menu in the title bar to change the theme or zoom.",
+                        ),
                     )
                     .child(
                         div()
