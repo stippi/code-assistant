@@ -860,12 +860,7 @@ impl SessionService {
     /// then refuses. Loads the session on demand, like the send paths.
     pub async fn is_session_busy(&self, session_id: String) -> Result<bool> {
         self.call_session(session_id.clone(), move |ctx| async move {
-            let mut manager = ctx.manager.lock().await;
-            manager.ensure_session_loaded(&session_id)?;
-            let instance = manager
-                .get_session(&session_id)
-                .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
-            Ok(!instance.get_activity_state().is_terminal())
+            session_busy(&ctx, &session_id).await
         })
         .await
     }
@@ -952,17 +947,24 @@ impl SessionService {
     /// The stop, wait and restart of [`Self::send_queued_message_now`].
     async fn stop_and_send_queued_message(&self, session_id: String) -> Result<()> {
         self.request_stop(session_id.clone()).await?;
-        let ended = tokio::time::timeout(SEND_NOW_WAIT, async {
-            while self.is_session_busy(session_id.clone()).await? {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // The wait runs on the backend runtime: the caller's executor (GPUI)
+        // has no tokio timers. It stays off the session's lane, so commands
+        // for this session are not held up while it waits.
+        let waiting = session_id.clone();
+        self.call_io(move |ctx| async move {
+            let ended = tokio::time::timeout(SEND_NOW_WAIT, async {
+                while session_busy(&ctx, &waiting).await? {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                anyhow::Ok(())
+            })
+            .await;
+            match ended {
+                Ok(result) => result,
+                Err(_) => bail!("The agent did not stop in time. Your message stays queued."),
             }
-            anyhow::Ok(())
         })
-        .await;
-        match ended {
-            Ok(result) => result?,
-            Err(_) => bail!("The agent did not stop in time. Your message stays queued."),
-        }
+        .await?;
         self.call_session(session_id.clone(), move |ctx| async move {
             {
                 let manager = ctx.manager.lock().await;
@@ -1070,6 +1072,22 @@ impl SessionService {
         self.call_control(move |ctx| async move {
             let manager = ctx.manager.lock().await;
             Ok(manager.stop_monitor(&session_id, monitor_id))
+        })
+        .await
+    }
+
+    /// The latest output lines (oldest first, at most
+    /// [`crate::session::monitor::OUTPUT_HISTORY_LINES`]) of a running
+    /// monitor of `session_id` — what it saw, including lines its messages
+    /// left out. `None` when the monitor is not running.
+    pub async fn monitor_output(
+        &self,
+        session_id: String,
+        monitor_id: u64,
+    ) -> Result<Option<Vec<crate::session::monitor::MonitorOutputLine>>> {
+        self.call_io(move |ctx| async move {
+            let manager = ctx.manager.lock().await;
+            Ok(manager.monitor_output(&session_id, monitor_id))
         })
         .await
     }
@@ -2542,6 +2560,17 @@ impl crate::agent::sub_agent::SubAgentSink for SessionService {
     }
 }
 
+/// Whether an agent run is going on in `session_id` (loading the session if
+/// needed).
+async fn session_busy(ctx: &ServiceCtx, session_id: &str) -> Result<bool> {
+    let mut manager = ctx.manager.lock().await;
+    manager.ensure_session_loaded(session_id)?;
+    let instance = manager
+        .get_session(session_id)
+        .ok_or_else(|| anyhow!("Session not found: {session_id}"))?;
+    Ok(!instance.get_activity_state().is_terminal())
+}
+
 async fn resume_session_impl(ctx: &ServiceCtx, session_id: &str) -> Result<()> {
     debug!("ResumeSession requested for {}", session_id);
 
@@ -3130,6 +3159,64 @@ mod tests {
         );
     }
 
+    /// GPUI calls send now from its own executor, which has no tokio timers:
+    /// the wait for the stopped run must happen on the backend runtime.
+    #[test]
+    fn send_now_works_from_outside_the_tokio_runtime() {
+        use crate::session::{TurnDispatch, TurnRequest};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (service, manager) = runtime.block_on(async {
+            test_service_with_llm(
+                tmp.path(),
+                Arc::new(move |_| {
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Ok(Box::new(PendingLLMProvider::default()))
+                    } else {
+                        Ok(Box::new(
+                            MockLLMProvider::new(vec![Ok(create_test_response_text("answered"))])
+                                .streaming(),
+                        ))
+                    }
+                }),
+            )
+        });
+        let (id, _stuck) = runtime.block_on(async {
+            let id = service.create_session(None, None).await.unwrap();
+            let TurnDispatch::Started(stuck) = service
+                .start_turn_if_idle(id.clone(), TurnRequest::text("first"))
+                .await
+                .unwrap()
+            else {
+                panic!("busy")
+            };
+            service
+                .queue_user_message(id.clone(), "do this instead".into(), Vec::new())
+                .await
+                .unwrap();
+            (id, stuck)
+        });
+
+        futures::executor::block_on(service.send_queued_message_now(id.clone())).unwrap();
+
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while service.is_session_busy(id.clone()).await.unwrap() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let manager = manager.lock().await;
+            let instance = manager.get_session(&id).unwrap();
+            assert!(instance.pending_message.lock().unwrap().is_none());
+        });
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_old_turn_handle_does_not_stop_a_new_run() {
         use crate::session::{TurnDispatch, TurnRequest};
@@ -3556,7 +3643,7 @@ mod tests {
         let id = service.create_session(None, None).await.unwrap();
 
         let (output_sink, output) = crate::session::monitor::monitor_output();
-        let mut config = pty_session::PtySpawnConfig::shell_command("sleep 30");
+        let mut config = pty_session::PtySpawnConfig::shell_command("echo ready; sleep 30");
         config.tty = false;
         config.output_sink = Some(output_sink);
         handle.start(
@@ -3564,7 +3651,7 @@ mod tests {
             0,
             crate::session::monitor::MonitorStart {
                 description: "ci".into(),
-                command_line: "sleep 30".into(),
+                command_line: "echo ready; sleep 30".into(),
                 timeout: std::time::Duration::from_secs(60),
                 process: std::sync::Arc::new(pty_session::PtySession::spawn(config).unwrap()),
                 output,
@@ -3579,8 +3666,24 @@ mod tests {
             UiEvent::UpdateActiveMonitors { monitors, .. } if monitors.len() == 1
         )));
 
+        // What it printed can be read back while it runs.
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let output = service.monitor_output(id.clone(), 1).await.unwrap();
+                if output.as_ref().is_some_and(|lines| !lines.is_empty()) {
+                    break output.unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the monitor's output");
+        assert_eq!(output[0].text, "ready");
+        assert_eq!(service.monitor_output(id.clone(), 2).await.unwrap(), None);
+
         assert!(service.stop_monitor(id.clone(), 1).await.unwrap());
-        assert!(!service.stop_monitor(id, 1).await.unwrap());
+        assert!(!service.stop_monitor(id.clone(), 1).await.unwrap());
+        assert_eq!(service.monitor_output(id, 1).await.unwrap(), None);
     }
 
     /// A stored `schedule_wakeup` result for wakeup `wakeup_id`, armed by

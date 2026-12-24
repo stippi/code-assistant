@@ -115,7 +115,8 @@ impl MainScreenTest {
         }
     }
 
-    fn core(&self) -> &TestCore {
+    /// The core behind the screen, for a test made [`Self::with_core`].
+    pub fn core(&self) -> &TestCore {
         self.core.as_ref().expect("a test with a core")
     }
 

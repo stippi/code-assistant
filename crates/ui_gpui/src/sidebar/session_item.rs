@@ -64,8 +64,8 @@ pub struct SessionListItem {
     awaiting_user: Option<AwaitingUser>,
     /// When the session's next wakeup fires, if one is still to fire.
     next_wakeup: Option<chrono::DateTime<chrono::Utc>>,
-    /// A monitor runs in the session.
-    monitored: bool,
+    /// How many monitors run in the session.
+    monitors: usize,
     /// Whether the subtitle names the project; not inside a project folder.
     show_project: bool,
     focus_handle: FocusHandle,
@@ -86,7 +86,7 @@ impl SessionListItem {
             activity_state: SessionActivityState::Idle,
             awaiting_user: None,
             next_wakeup: None,
-            monitored: false,
+            monitors: 0,
             show_project: true,
             focus_handle: cx.focus_handle(),
         }
@@ -142,9 +142,9 @@ impl SessionListItem {
         }
     }
 
-    pub fn set_monitored(&mut self, monitored: bool, cx: &mut Context<Self>) {
-        if self.monitored != monitored {
-            self.monitored = monitored;
+    pub fn set_monitors(&mut self, monitors: usize, cx: &mut Context<Self>) {
+        if self.monitors != monitors {
+            self.monitors = monitors;
             cx.notify();
         }
     }
@@ -173,7 +173,7 @@ impl SessionListItem {
         SessionStatus::resolve(
             &self.activity_state,
             self.awaiting_user,
-            self.next_wakeup.is_some() || self.monitored,
+            self.next_wakeup.is_some() || self.monitors > 0,
         )
     }
 
@@ -190,6 +190,37 @@ impl SessionListItem {
             SessionStatus::Ready if self.is_unread() => Some(Attention::Unread),
             _ => None,
         }
+    }
+
+    /// An eye with the number of monitors running in the session.
+    fn monitors_badge(&self, cx: &Context<Self>) -> impl IntoElement {
+        let count = self.monitors;
+        let color = cx.theme().muted_foreground;
+        div()
+            .id(SharedString::from(format!("monitors-{}", self.metadata.id)))
+            .debug_selector(|| "session-monitors-badge".into())
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .text_size(px(10.))
+            .text_color(color)
+            .child(
+                gpui_kit::svg()
+                    .size(px(11.))
+                    .path("icons/eye.svg")
+                    .text_color(color),
+            )
+            .when(count > 1, |el| {
+                el.child(SharedString::from(count.to_string()))
+            })
+            .tooltip(move |window, cx| {
+                Tooltip::new(match count {
+                    1 => "1 monitor running".to_string(),
+                    n => format!("{n} monitors running"),
+                })
+                .build(window, cx)
+            })
     }
 
     fn git_glyph(&self, cx: &Context<Self>) -> Option<GitGlyph> {
@@ -353,7 +384,7 @@ impl Render for SessionListItem {
                             Self::format_wakeup_time(at.with_timezone(&chrono::Local))
                         )
                     })
-                    .or_else(|| self.monitored.then(|| "Monitoring".to_string())),
+                    .or_else(|| (self.monitors > 0).then(|| "Monitoring".to_string())),
                 cx.theme().muted_foreground,
             ),
             SessionStatus::Failed => (Some("Failed".into()), cx.theme().danger),
@@ -536,14 +567,26 @@ impl Render for SessionListItem {
                                 move || format!("session-title-{id}")
                             })
                             .w_full()
-                            // Long names wrap once, then end in an ellipsis.
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .text_size(gpui_kit::rems(0.84))
-                            .text_color(title_color)
-                            .when(unread, |el| el.font_semibold())
-                            .when(!unread, |el| el.font_medium())
-                            .child(SharedString::from(name)),
+                            .flex()
+                            .items_start()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    // Long names wrap once, then end in
+                                    // an ellipsis.
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .text_size(gpui_kit::rems(0.84))
+                                    .text_color(title_color)
+                                    .when(unread, |el| el.font_semibold())
+                                    .when(!unread, |el| el.font_medium())
+                                    .child(SharedString::from(name)),
+                            )
+                            // Monitors run whatever the agent does: shown
+                            // next to the title, not as the status.
+                            .when(self.monitors > 0, |el| el.child(self.monitors_badge(cx))),
                     )
                     .when(!subtitle.is_empty() || attention.is_some(), |el| {
                         el.child(

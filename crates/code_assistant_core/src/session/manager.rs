@@ -340,6 +340,18 @@ impl SessionManager {
             .is_some_and(|handle| handle.stop(session_id, monitor_id))
     }
 
+    /// The latest output lines of a running monitor of a session, oldest
+    /// first; `None` when it is not running.
+    pub fn monitor_output(
+        &self,
+        session_id: &str,
+        monitor_id: u64,
+    ) -> Option<Vec<crate::session::monitor::MonitorOutputLine>> {
+        self.monitor_handle
+            .as_ref()?
+            .recent_output(session_id, monitor_id)
+    }
+
     /// Install the receiver of background sub-agent results (normally the
     /// [`crate::session::SessionService`]). Wiring layers set this right
     /// after constructing the service; without it, `spawn_agent` cannot run

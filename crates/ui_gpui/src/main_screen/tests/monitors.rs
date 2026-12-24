@@ -1,8 +1,10 @@
 //! Monitors and finished background jobs: a running monitor keeps its
-//! session scheduled, and their notifications are no messages from the user.
+//! session scheduled and shows in the panel above the input (and with an
+//! eye in the sidebar), and their notifications are no messages from the
+//! user.
 
 use crate::test_support::{MainScreenTest, TestCore};
-use code_assistant_core::mocks::MockLLMProvider;
+use code_assistant_core::mocks::{MockLLMProvider, create_test_response_text};
 use code_assistant_core::session::lifecycle::SessionStatus;
 use code_assistant_core::session::monitor::{
     ActiveMonitorInfo, job_exited_message, monitor_event_message,
@@ -41,7 +43,7 @@ fn active(test: &mut MainScreenTest, session_id: &str, monitors: Vec<ActiveMonit
 }
 
 #[gpui_kit::test]
-fn a_running_monitor_shows_in_the_sidebar_and_below_the_transcript(cx: &mut TestAppContext) {
+fn a_running_monitor_shows_in_the_sidebar_and_above_the_input(cx: &mut TestAppContext) {
     let mut test = MainScreenTest::new(cx);
     test.push(UiEvent::UpdateChatList {
         sessions: vec![metadata("viewed"), metadata("other")],
@@ -64,22 +66,118 @@ fn a_running_monitor_shows_in_the_sidebar_and_below_the_transcript(cx: &mut Test
         command_line: "watch-ci 42".into(),
         started_at: now,
         ends_at: now + chrono::Duration::hours(1),
+        ..Default::default()
     };
 
     active(&mut test, "other", vec![monitor.clone()]);
     assert_eq!(status(&mut test, "other"), Some(SessionStatus::Scheduled));
     assert_eq!(status(&mut test, "viewed"), Some(SessionStatus::Ready));
-    // Another session's monitors don't show below this transcript.
+    // The other session's row carries the eye.
+    assert!(test.shows("session-monitors-badge"));
+    // Another session's monitors don't show above this input.
     assert_eq!(shown(&mut test), 0);
+    assert!(!test.shows("monitors-panel-header"));
 
     active(&mut test, "viewed", vec![monitor]);
     assert_eq!(status(&mut test, "viewed"), Some(SessionStatus::Scheduled));
     assert_eq!(shown(&mut test), 1);
+    assert!(test.shows("monitors-panel-header"));
+    // Collapsed: only the summary.
+    assert!(!test.shows("active-monitor"));
+    test.click("monitors-panel-header");
+    assert!(test.shows("active-monitor"));
+    assert!(test.shows("stop-monitor-button"));
 
     // Ended or stopped.
     active(&mut test, "viewed", Vec::new());
     assert_eq!(status(&mut test, "viewed"), Some(SessionStatus::Ready));
     assert_eq!(shown(&mut test), 0);
+    assert!(!test.shows("monitors-panel-header"));
+    active(&mut test, "other", Vec::new());
+    assert!(!test.shows("session-monitors-badge"));
+}
+
+#[gpui_kit::test]
+fn a_monitor_shows_while_the_agent_works(cx: &mut TestAppContext) {
+    let mut test = MainScreenTest::new(cx);
+    test.view_session("viewed");
+    test.receive(
+        "viewed",
+        UiEvent::UpdateSessionActivityState {
+            session_id: "viewed".into(),
+            activity_state:
+                code_assistant_core::session::instance::SessionActivityState::AgentRunning,
+        },
+    );
+    active(
+        &mut test,
+        "viewed",
+        vec![ActiveMonitorInfo {
+            id: 3,
+            description: "server log errors".into(),
+            command_line: "tail -f server.log | grep ERROR".into(),
+            ..Default::default()
+        }],
+    );
+    // Unlike the wakeup line below the transcript, the panel stays.
+    assert!(test.shows("monitors-panel-header"));
+}
+
+// The monitor's command is a POSIX shell line.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_panel_shows_events_and_recent_output_and_stops_a_monitor(cx: &mut TestAppContext) {
+    let llm = MockLLMProvider::new(vec![Ok(create_test_response_text("Noted."))]);
+    let mut test = MainScreenTest::with_core(cx, TestCore::with_monitors(llm.into_factory()));
+    let session_id = test.open_new_session();
+    test.wait_until("the session is shown", |test| {
+        test.gpui.get_current_session_id().as_deref() == Some(session_id.as_str())
+    });
+    test.core().start_monitor(
+        &session_id,
+        "build of main",
+        "echo build started; echo build ok; sleep 60",
+    );
+
+    let view = test.gpui.messages_view.lock().unwrap().clone().unwrap();
+    test.wait_until("the event is counted", |test| {
+        test.cx.update(|_, cx| {
+            view.read(cx)
+                .active_monitors()
+                .first()
+                .is_some_and(|monitor| monitor.events_delivered == 1)
+        })
+    });
+    let monitor = test
+        .cx
+        .update(|_, cx| view.read(cx).active_monitors()[0].clone());
+    assert_eq!(monitor.lines_seen, 2);
+    assert_eq!(monitor.last_event.unwrap().text, "build ok");
+
+    test.click("monitors-panel-header");
+    test.click("monitor-output-button");
+    let panel = test
+        .main_screen
+        .read_with(&test.cx, |screen, _| screen.monitors_panel.clone());
+    test.wait_until("the output is shown", |test| {
+        panel
+            .read_with(&test.cx, |panel, _| panel.shown_output())
+            .is_some()
+    });
+    assert_eq!(
+        panel.read_with(&test.cx, |panel, _| panel.shown_output()),
+        Some(vec!["build started".to_string(), "build ok".to_string()])
+    );
+    assert!(test.shows("monitor-output"));
+
+    test.click("stop-monitor-button");
+    test.wait_until("the monitor is gone", |test| {
+        !test.shows("monitors-panel-header")
+    });
+    assert_eq!(
+        panel.read_with(&test.cx, |panel, _| panel.shown_output()),
+        None
+    );
 }
 
 #[gpui_kit::test]

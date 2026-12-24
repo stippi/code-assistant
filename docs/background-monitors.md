@@ -80,12 +80,35 @@ poll.
 ## Frontends
 
 - `UiEvent::UpdateActiveMonitors` (also in the session snapshot,
-  `active_monitors`) lists the running monitors.
-- GPUI: the sidebar shows an idle session with a monitor as `Scheduled`
-  ("Monitoring"); below the transcript, each monitor gets a line with a
-  *Stop* button (`SessionService::stop_monitor`). Notification messages
-  render as compact lines (`parse_notification_messages`) instead of user
-  bubbles.
+  `active_monitors`) lists the running monitors. Each `ActiveMonitorInfo`
+  carries, besides id, description, command and start/end times, what the
+  monitor did so far: `lines_seen` (output lines, including those a message
+  left out), `events_delivered` (messages to the agent) and `last_event`
+  (`MonitorEventSummary`: when, its last line, how many lines).
+- Starts and stops are published at once; output and events at most once a
+  second per session (`ACTIVITY_PUBLISH_INTERVAL`, a trailing publish
+  carries the latest numbers), so a chatty monitor does not flood the event
+  stream. Publishing happens under the monitor state's lock, so a throttled
+  update can never arrive after the stop that followed it.
+- Each running monitor keeps its latest `OUTPUT_HISTORY_LINES` (500) output
+  lines with their arrival time; `SessionService::monitor_output(session,
+  id)` returns them (`None` once the monitor ended — the `ended` message
+  carries its last lines).
+- GPUI:
+  - Monitors panel above the input, next to the running sub-agents
+    (`main_screen/monitors_panel.rs`): a one-line summary (eye, "2 monitors",
+    the latest event and how long ago) that opens a row per monitor — its
+    number, description, events delivered, running time (tooltip: when the
+    timeout stops it), *Output* and *Stop* buttons, below that its command
+    and latest event. *Output* opens the recent output (fetched again when
+    the monitor printed more), *Stop* calls `SessionService::stop_monitor`.
+    The panel shows whatever the agent does, also while a turn runs.
+  - Sidebar: a session with monitors gets an eye (with the count when
+    there are several) next to its title, whatever its status; an idle one
+    still shows as `Scheduled` ("Monitoring").
+  - Notification messages render as compact lines with the monitor's eye,
+    number and description (`parse_notification_messages`) instead of user
+    bubbles.
 - Wiring: `backend::SessionBackend::start` installs
   `MonitorHandle::new(service, inhibitor)` via
   `SessionManager::set_monitor_handle` next to the wakeup scheduler (GPUI and
