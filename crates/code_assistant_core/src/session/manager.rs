@@ -251,6 +251,10 @@ pub struct SessionManager {
     /// background job exits.
     monitor_handle: Option<crate::session::monitor::MonitorHandle>,
 
+    /// The user's own terminals, by session
+    /// (`crate::session::user_terminal`).
+    user_terminals: HashMap<String, Arc<crate::session::user_terminal::UserTerminal>>,
+
     /// Timers preparing a handoff for long sessions left idle; armed when a
     /// run ends.
     idle_handoff: Option<crate::session::idle_handoff::IdleHandoffTimers>,
@@ -303,6 +307,7 @@ impl SessionManager {
             hooks_factory: None,
             wakeup_handle: None,
             monitor_handle: None,
+            user_terminals: HashMap::new(),
             idle_handoff: None,
             sub_agent_sink: None,
             permission_timeout: None,
@@ -330,6 +335,42 @@ impl SessionManager {
     /// unannounced.
     pub fn set_monitor_handle(&mut self, handle: crate::session::monitor::MonitorHandle) {
         self.monitor_handle = Some(handle);
+    }
+
+    /// The user's terminal of `session_id`, while its shell runs.
+    pub fn user_terminal(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<crate::session::user_terminal::UserTerminal>> {
+        self.user_terminals
+            .get(session_id)
+            .filter(|terminal| !terminal.has_exited())
+            .cloned()
+    }
+
+    /// Install `terminal` as the user's terminal of `session_id`; the one
+    /// before it is closed.
+    pub fn set_user_terminal(
+        &mut self,
+        session_id: &str,
+        terminal: Arc<crate::session::user_terminal::UserTerminal>,
+    ) {
+        if let Some(old) = self.user_terminals.insert(session_id.to_string(), terminal) {
+            old.terminate();
+        }
+    }
+
+    /// Close the user's terminal of `session_id`.
+    pub fn close_user_terminal(&mut self, session_id: &str) {
+        if let Some(terminal) = self.user_terminals.remove(session_id) {
+            terminal.terminate();
+        }
+    }
+
+    /// What the user ran in their terminal since the agent last heard of it,
+    /// as a block for the next message.
+    pub fn take_user_terminal_activity(&self, session_id: &str) -> Option<String> {
+        self.user_terminals.get(session_id)?.take_activity()
     }
 
     /// Stop a monitor of a session without a notification. Returns whether
@@ -1945,6 +1986,9 @@ impl SessionManager {
         }
         if let Some(handle) = &self.monitor_handle {
             handle.stop_session(session_id);
+        }
+        if let Some(terminal) = self.user_terminals.remove(session_id) {
+            terminal.terminate();
         }
         if let Some(timers) = &self.idle_handoff {
             timers.disarm(session_id);

@@ -30,6 +30,7 @@ pub mod service;
 pub mod sleep_inhibitor;
 pub mod sub_agent_transcripts;
 pub mod turn;
+pub mod user_terminal;
 pub mod wakeup;
 pub mod watcher;
 

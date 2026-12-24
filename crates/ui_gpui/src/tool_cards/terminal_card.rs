@@ -867,7 +867,9 @@ fn format_elapsed(secs: u64) -> String {
 // Theme mapping
 // ---------------------------------------------------------------------------
 
-fn theme_to_terminal_colors(theme: &gpui_kit::component::theme::Theme) -> TerminalThemeColors {
+pub(crate) fn theme_to_terminal_colors(
+    theme: &gpui_kit::component::theme::Theme,
+) -> TerminalThemeColors {
     let is_dark = is_dark_theme(theme);
 
     if is_dark {
@@ -875,6 +877,7 @@ fn theme_to_terminal_colors(theme: &gpui_kit::component::theme::Theme) -> Termin
             foreground: theme.foreground,
             background: theme.background,
             cursor: theme.foreground,
+            selection: theme.selection,
             ..TerminalThemeColors::default()
         }
     } else {
@@ -882,6 +885,7 @@ fn theme_to_terminal_colors(theme: &gpui_kit::component::theme::Theme) -> Termin
             foreground: theme.foreground,
             background: theme.background,
             cursor: theme.foreground,
+            selection: theme.selection,
             ansi_black: rgba(30, 30, 30),
             ansi_red: rgba(194, 24, 7),
             ansi_green: rgba(18, 139, 78),

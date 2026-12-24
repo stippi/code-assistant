@@ -118,6 +118,13 @@ pub struct PtySpawnConfig {
     /// When set, every raw output chunk is forwarded here for the session's
     /// whole lifetime (live terminal streaming, independent of polling).
     pub output_sink: Option<Arc<dyn TerminalOutputSink>>,
+    /// Answer cursor position queries (`ESC [ 6 n`) here, since nobody else
+    /// does for an agent's command. Off when a terminal emulator in front of
+    /// the session answers them itself (a user's terminal), or the process
+    /// would read two answers.
+    pub answer_cursor_queries: bool,
+    /// The PTY's initial size (`cols`, `rows`); 80x24 when not set.
+    pub size: Option<(u16, u16)>,
 }
 
 impl PtySpawnConfig {
@@ -130,6 +137,8 @@ impl PtySpawnConfig {
             max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
             keep_alive: None,
             output_sink: None,
+            answer_cursor_queries: true,
+            size: None,
         }
     }
 
@@ -205,8 +214,8 @@ pub struct PtySession {
     terminator: Mutex<Terminator>,
     /// Keeps the PTY master (and thus the PTY itself) alive for the
     /// session's lifetime; dropping it would hang up the child. The Mutex
-    /// exists for `Sync` (and a future `resize()`), not for contention.
-    _master: Option<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
+    /// exists for `Sync` and [`PtySession::resize`], not for contention.
+    master: Option<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
     /// See [`PtySpawnConfig::keep_alive`]. The Mutex exists for `Sync`.
     _keep_alive: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     /// The incomplete end of the last window (a character, CRLF or escape
@@ -253,10 +262,11 @@ impl PtySession {
         exit_rx: watch::Receiver<Option<Option<i32>>>,
     ) -> Result<Self> {
         let pty_system = native_pty_system();
+        let (cols, rows) = config.size.unwrap_or((80, 24));
         let pair = pty_system
             .openpty(PtySize {
-                rows: 24,
-                cols: 80,
+                rows: rows.max(1),
+                cols: cols.max(1),
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -317,7 +327,7 @@ impl PtySession {
         let reader_buffer = buffer.clone();
         let reader_notify = output_notify.clone();
         let reader_sink = config.output_sink.clone();
-        let answer_tx = writer_tx.clone();
+        let answer_tx = config.answer_cursor_queries.then(|| writer_tx.clone());
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             let mut cursor_queries = CursorQueryScanner::default();
@@ -325,8 +335,10 @@ impl PtySession {
                 match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        for _ in 0..cursor_queries.scan(&chunk[..n]) {
-                            let _ = answer_tx.send(cursor_query::ANSWER.to_vec());
+                        if let Some(answer_tx) = &answer_tx {
+                            for _ in 0..cursor_queries.scan(&chunk[..n]) {
+                                let _ = answer_tx.send(cursor_query::ANSWER.to_vec());
+                            }
                         }
                         if let Ok(mut buffer) = reader_buffer.lock() {
                             buffer.append(&chunk[..n]);
@@ -374,7 +386,7 @@ impl PtySession {
                 pgid,
                 killer: Some(Killer::Pty(killer)),
             }),
-            _master: Some(Mutex::new(pair.master)),
+            master: Some(Mutex::new(pair.master)),
             _keep_alive: Mutex::new(config.keep_alive),
             carry: Mutex::new(Vec::new()),
             exit_drained: std::sync::atomic::AtomicBool::new(false),
@@ -455,7 +467,7 @@ impl PtySession {
                 pgid,
                 killer: Some(Killer::Pipe(kill_tx)),
             }),
-            _master: None,
+            master: None,
             _keep_alive: Mutex::new(config.keep_alive),
             carry: Mutex::new(Vec::new()),
             exit_drained: std::sync::atomic::AtomicBool::new(false),
@@ -506,6 +518,25 @@ impl PtySession {
         writer_tx
             .send(bytes.to_vec())
             .map_err(|_| anyhow!("The session's stdin writer has shut down"))
+    }
+
+    /// Change the PTY's size, as a terminal window does when it is resized;
+    /// the child gets `SIGWINCH`. A no-op for pipe sessions.
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        let Some(master) = &self.master else {
+            return Ok(());
+        };
+        let master = master
+            .lock()
+            .map_err(|_| anyhow!("The PTY master lock is poisoned"))?;
+        master
+            .resize(PtySize {
+                rows: rows.max(1),
+                cols: cols.max(1),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| anyhow!("Failed to resize the PTY: {e}"))
     }
 
     /// Wait up to `yield_time`, then return everything the process printed

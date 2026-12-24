@@ -29,6 +29,7 @@
 
 use crate::session::SessionService;
 use crate::session::sleep_inhibitor::SleepInhibitor;
+use crate::session::user_terminal::TERMINAL_FRAME;
 use agent_core::SerializedToolExecution;
 use pty_session::{PtySession, PtySessionManager, TerminalOutputSink};
 use std::collections::{HashMap, VecDeque};
@@ -178,6 +179,9 @@ pub enum NotificationKind {
     MonitorEnded { id: u64 },
     /// Background job `id` (its `write_stdin` session id) exited.
     JobExited { id: u32 },
+    /// A command the agent suggested ran in the user's terminal
+    /// (`crate::session::user_terminal`).
+    TerminalCommand,
     /// The user took control of a browser (the title is its profile).
     BrowserTakenOver,
     /// The user handed a browser back (the title is its profile).
@@ -195,8 +199,8 @@ pub struct ParsedNotification<'a> {
     pub body: &'a str,
 }
 
-/// Parse an injected monitor, background-job or browser-control message;
-/// `None` for any other message.
+/// Parse an injected monitor, background-job, terminal or browser-control
+/// message; `None` for any other message.
 pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_>> {
     let (header, body) = message.split_once('\n').unwrap_or((message, ""));
     let (kind, title) = if let Some(profile) = header.strip_prefix(BROWSER_TAKEN_FRAME) {
@@ -214,6 +218,8 @@ pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_
             },
         };
         (kind, title)
+    } else if let Some(title) = header.strip_prefix(TERMINAL_FRAME) {
+        (NotificationKind::TerminalCommand, title)
     } else {
         let (tag, title) = header.strip_prefix(JOB_FRAME)?.split_once("] ")?;
         let id = tag.strip_suffix(" exited")?.parse().ok()?;
@@ -234,6 +240,7 @@ pub fn parse_notification_messages(message: &str) -> Option<Vec<ParsedNotificati
         [
             MONITOR_FRAME,
             JOB_FRAME,
+            TERMINAL_FRAME,
             BROWSER_TAKEN_FRAME,
             BROWSER_BACK_FRAME,
         ]

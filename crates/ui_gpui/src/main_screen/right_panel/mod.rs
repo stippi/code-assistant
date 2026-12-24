@@ -2,7 +2,8 @@
 //!
 //! The sidebar hosts the [`review_view::ReviewView`], the project's files
 //! ([`files_view::FilesView`]), the session's pull request
-//! ([`pull_request::PullRequestPanel`]) and, with the `browser-panel`
+//! ([`pull_request::PullRequestPanel`]), the user's own terminal
+//! ([`user_terminal::UserTerminalPanel`]) and, with the `browser-panel`
 //! feature, the agent's browser ([`browser::BrowserPanel`]). The title bar
 //! switches between them ([`RightPanelView::ALL`]). The shown view is
 //! remembered per session.
@@ -18,6 +19,7 @@ mod line_selection;
 pub mod pull_request;
 mod repo_picker;
 pub mod review_view;
+pub mod user_terminal;
 
 pub use crate::comments::CommentChange;
 use code_assistant_core::line_comments::LineComment;
@@ -25,6 +27,7 @@ use files_view::FilesView;
 use gpui_kit::{Context, Entity, FocusHandle, Focusable, Render, Window, div, prelude::*};
 use pull_request::PullRequestPanel;
 use review_view::ReviewView;
+use user_terminal::UserTerminalPanel;
 
 /// Which view the right panel is currently showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +35,7 @@ pub enum RightPanelView {
     Review,
     Files,
     PullRequest,
+    Terminal,
     #[cfg(feature = "browser-panel")]
     Browser,
 }
@@ -42,6 +46,7 @@ impl RightPanelView {
         (RightPanelView::Review, "Review"),
         (RightPanelView::Files, "Files"),
         (RightPanelView::PullRequest, "PR"),
+        (RightPanelView::Terminal, "Terminal"),
         #[cfg(feature = "browser-panel")]
         (RightPanelView::Browser, "Browser"),
     ];
@@ -52,6 +57,7 @@ impl RightPanelView {
             RightPanelView::Review => "review",
             RightPanelView::Files => "files",
             RightPanelView::PullRequest => "pull-request",
+            RightPanelView::Terminal => "terminal",
             #[cfg(feature = "browser-panel")]
             RightPanelView::Browser => "browser",
         }
@@ -63,6 +69,7 @@ impl RightPanelView {
         match s {
             "files" => RightPanelView::Files,
             "pull-request" => RightPanelView::PullRequest,
+            "terminal" => RightPanelView::Terminal,
             #[cfg(feature = "browser-panel")]
             "browser" => RightPanelView::Browser,
             _ => RightPanelView::Review,
@@ -75,6 +82,7 @@ pub struct RightPanel {
     review_view: Entity<ReviewView>,
     files_view: Entity<FilesView>,
     pull_request: Entity<PullRequestPanel>,
+    terminal: Entity<UserTerminalPanel>,
     #[cfg(feature = "browser-panel")]
     browser: Entity<browser::BrowserPanel>,
     session_id: Option<String>,
@@ -93,6 +101,7 @@ impl RightPanel {
         let review_view = cx.new(|cx| ReviewView::new(window, cx));
         let files_view = cx.new(|cx| FilesView::new(window, cx));
         let pull_request = cx.new(|cx| PullRequestPanel::new(window, cx));
+        let terminal = cx.new(UserTerminalPanel::new);
         let comment_subscriptions = vec![
             cx.subscribe(&files_view, |_, _, change: &CommentChange, cx| {
                 cx.emit(change.clone())
@@ -105,6 +114,7 @@ impl RightPanel {
             review_view,
             files_view,
             pull_request,
+            terminal,
             #[cfg(feature = "browser-panel")]
             _browser_events: cx.subscribe(&browser, |this, _, event, cx| match event {
                 // The agent started browsing: show it.
@@ -145,6 +155,21 @@ impl RightPanel {
         self.set_active_view(RightPanelView::Files, cx);
         self.files_view
             .update(cx, |v, cx| v.open_path(path, line, cx));
+    }
+
+    /// Show the terminal with `command` (suggested by tool call `tool_id`)
+    /// in its prompt, for the user to run.
+    pub fn run_suggested_command(
+        &mut self,
+        tool_id: String,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_active_view(RightPanelView::Terminal, cx);
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.run_suggestion(tool_id, command, window, cx)
+        });
     }
 
     /// Show where `comment` was made and open it for editing.
@@ -200,7 +225,8 @@ impl RightPanel {
     }
 
     /// The Files and Pull request views follow the session only while
-    /// shown, so a hidden one neither lists, watches nor polls.
+    /// shown, so a hidden one neither lists, watches nor polls; the terminal
+    /// starts a session's shell only once shown.
     fn sync_view_sessions(&mut self, cx: &mut Context<Self>) {
         let shown = |view| {
             (self.active_view == view)
@@ -215,6 +241,11 @@ impl RightPanel {
             .update(cx, |view, cx| view.set_session(files, cx));
         self.pull_request
             .update(cx, |view, cx| view.set_session(pull_request, cx));
+        let terminal_shown = self.active_view == RightPanelView::Terminal;
+        let session_id = self.session_id.clone();
+        self.terminal.update(cx, |view, cx| {
+            view.set_session(session_id, terminal_shown, cx)
+        });
     }
 
     /// Re-request data for the active view.
@@ -240,6 +271,7 @@ impl Render for RightPanel {
             RightPanelView::Review => self.review_view.clone().into_any_element(),
             RightPanelView::Files => self.files_view.clone().into_any_element(),
             RightPanelView::PullRequest => self.pull_request.clone().into_any_element(),
+            RightPanelView::Terminal => self.terminal.clone().into_any_element(),
             #[cfg(feature = "browser-panel")]
             RightPanelView::Browser => self.browser.clone().into_any_element(),
         };

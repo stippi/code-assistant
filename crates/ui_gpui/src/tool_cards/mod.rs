@@ -24,6 +24,7 @@ pub mod inline_renderer;
 pub mod mcp_tool;
 pub mod session_card;
 pub mod sub_agent_line;
+pub mod suggest_command_card;
 pub mod terminal_card;
 pub mod wakeup_renderer;
 

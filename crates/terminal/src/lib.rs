@@ -22,10 +22,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub mod keys;
+
 use alacritty_terminal::event::{Event as AlacTermEvent, EventListener, Notify, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
+use alacritty_terminal::index::{Column, Line, Point as AlacPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config as TermConfig, RenderableCursor, TermMode};
@@ -40,6 +43,7 @@ use gpui_kit::{Bounds, Context, EventEmitter, Pixels, Point, Size, Task, px};
 // Re-export types needed by terminal_view for rendering
 pub use alacritty_terminal::grid::Dimensions as AlacDimensions;
 pub use alacritty_terminal::index::{Column as AlacColumn, Line as AlacLine, Point as GridPoint};
+pub use alacritty_terminal::selection::SelectionRange;
 pub use alacritty_terminal::term::cell::{Cell as AlacCell, Flags as AlacCellFlags};
 pub use alacritty_terminal::term::{RenderableCursor as AlacCursor, TermMode as AlacTermMode};
 pub use alacritty_terminal::vte::ansi::CursorShape as AlacCursorShape;
@@ -76,6 +80,17 @@ pub enum Event {
     ChildExit(Option<i32>),
     /// Bell character received.
     Bell,
+}
+
+/// How a selection made with the mouse grows from where it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    /// Cell by cell (a single click and drag).
+    Simple,
+    /// Whole words (a double click).
+    Word,
+    /// Whole lines (a triple click).
+    Line,
 }
 
 // ---------------------------------------------------------------------------
@@ -210,6 +225,8 @@ pub struct TerminalContent {
     /// Whether the grid cursor sits at column 0 (i.e. on a fresh empty
     /// line after a trailing newline).
     pub cursor_at_line_start: bool,
+    /// The selected cells, in the same coordinates as `cells`.
+    pub selection: Option<SelectionRange>,
 }
 
 impl Default for TerminalContent {
@@ -226,6 +243,7 @@ impl Default for TerminalContent {
             terminal_bounds: TerminalBounds::default(),
             raw_content_lines: 1,
             cursor_at_line_start: true,
+            selection: None,
         }
     }
 }
@@ -247,8 +265,23 @@ enum InternalEvent {
 // ---------------------------------------------------------------------------
 
 enum TerminalType {
-    Pty { pty_tx: Notifier },
+    Pty {
+        pty_tx: Notifier,
+    },
     DisplayOnly,
+    /// The PTY lives elsewhere (e.g. in another process or layer): output is
+    /// injected with [`Terminal::write_raw_output`], input and size changes
+    /// go to the [`RemotePty`].
+    Remote(Arc<dyn RemotePty>),
+}
+
+/// The far end of a terminal whose PTY is owned by someone else.
+pub trait RemotePty: Send + Sync + 'static {
+    /// Bytes for the PTY: typed keys, pasted text, the emulator's replies
+    /// to queries (cursor position, colors).
+    fn write(&self, bytes: &[u8]);
+    /// The grid changed size.
+    fn resize(&self, cols: u16, rows: u16);
 }
 
 /// A terminal backed by the Alacritty terminal emulator.
@@ -509,9 +542,124 @@ impl Terminal {
 
     /// Write bytes to the PTY (no-op in display-only mode).
     pub fn write_to_pty(&self, input: impl Into<std::borrow::Cow<'static, [u8]>>) {
-        if let TerminalType::Pty { pty_tx, .. } = &self.terminal_type {
-            pty_tx.notify(input.into());
+        match &self.terminal_type {
+            TerminalType::Pty { pty_tx, .. } => pty_tx.notify(input.into()),
+            TerminalType::Remote(remote) => remote.write(&input.into()),
+            TerminalType::DisplayOnly => {}
         }
+    }
+
+    /// Feed output from a PTY owned elsewhere, exactly as it came (no
+    /// line-ending conversion: the PTY already did it, and a program in raw
+    /// mode means a bare LF).
+    pub fn write_raw_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        {
+            let mut term = self.term.lock();
+            self.display_processor.advance(&mut *term, bytes);
+        }
+        cx.emit(Event::Wakeup);
+        cx.notify();
+    }
+
+    /// The terminal's modes (application cursor keys, bracketed paste,
+    /// alternate screen, ...), as the program set them.
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock_unfair().mode()
+    }
+
+    /// Scroll the view by `lines` (positive: up, into the history).
+    pub fn scroll_lines(&mut self, lines: i32) {
+        if lines != 0 {
+            self.events.push_back(InternalEvent::Scroll(
+                alacritty_terminal::grid::Scroll::Delta(lines),
+            ));
+        }
+    }
+
+    /// Scroll back to the bottom, where the cursor is.
+    pub fn scroll_to_bottom(&mut self) {
+        self.events.push_back(InternalEvent::Scroll(
+            alacritty_terminal::grid::Scroll::Bottom,
+        ));
+    }
+
+    /// How far the view is scrolled up into the history, in lines.
+    pub fn display_offset(&self) -> usize {
+        self.last_content.display_offset
+    }
+
+    // -- Selection --
+
+    /// The grid cell under `position` (window coordinates, as the element
+    /// was last laid out) and the half of it the position is in. Positions
+    /// outside the grid are clamped to its edge.
+    fn grid_point(&self, position: Point<Pixels>, term: &Term<Listener>) -> (AlacPoint, Side) {
+        let bounds = self.last_content.terminal_bounds;
+        let relative = position - bounds.bounds.origin;
+        let last_column = term.last_column().0;
+        let last_line = term.screen_lines().saturating_sub(1) as i32;
+
+        let x = f32::from(relative.x) / f32::from(bounds.cell_width);
+        let (column, side) = if x < 0. {
+            (0, Side::Left)
+        } else if x as usize > last_column {
+            (last_column, Side::Right)
+        } else {
+            let side = if x.fract() < 0.5 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            (x as usize, side)
+        };
+
+        let row = (f32::from(relative.y) / f32::from(bounds.line_height)).floor() as i32;
+        let line = row.clamp(0, last_line) - term.grid().display_offset() as i32;
+        (AlacPoint::new(Line(line), Column(column)), side)
+    }
+
+    /// Start a selection at `position` (window coordinates), replacing any
+    /// earlier one.
+    pub fn start_selection(&mut self, position: Point<Pixels>, kind: SelectionKind) {
+        let term = self.term.clone();
+        let mut term = term.lock_unfair();
+        let (point, side) = self.grid_point(position, &term);
+        let ty = match kind {
+            SelectionKind::Simple => SelectionType::Simple,
+            SelectionKind::Word => SelectionType::Semantic,
+            SelectionKind::Line => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(ty, point, side));
+    }
+
+    /// Move the end of the selection to `position` (window coordinates).
+    /// Without a selection, start one where the cursor is.
+    pub fn extend_selection(&mut self, position: Point<Pixels>) {
+        let term = self.term.clone();
+        let mut term = term.lock_unfair();
+        let (point, side) = self.grid_point(position, &term);
+        match term.selection.as_mut() {
+            Some(selection) => selection.update(point, side),
+            None => {
+                let cursor = term.grid().cursor.point;
+                let mut selection = Selection::new(SelectionType::Simple, cursor, Side::Left);
+                selection.update(point, side);
+                term.selection = Some(selection);
+            }
+        }
+    }
+
+    /// Drop the selection.
+    pub fn clear_selection(&mut self) {
+        self.term.lock_unfair().selection = None;
+    }
+
+    /// The selected text, if anything is selected.
+    pub fn selected_text(&self) -> Option<String> {
+        self.term
+            .lock_unfair()
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
     }
 
     /// Inject output directly into the terminal emulator (display-only mode).
@@ -622,8 +770,19 @@ impl Terminal {
 
                 self.last_content.terminal_bounds = bounds;
 
-                if let TerminalType::Pty { pty_tx, .. } = &self.terminal_type {
-                    pty_tx.0.send(Msg::Resize(bounds.into())).ok();
+                match &self.terminal_type {
+                    TerminalType::Pty { pty_tx, .. } => {
+                        pty_tx.0.send(Msg::Resize(bounds.into())).ok();
+                    }
+                    TerminalType::Remote(remote) => {
+                        let size: WindowSize = bounds.into();
+                        if (size.num_cols as usize, size.num_lines as usize)
+                            != (term.columns(), term.screen_lines())
+                        {
+                            remote.resize(size.num_cols, size.num_lines);
+                        }
+                    }
+                    TerminalType::DisplayOnly => {}
                 }
 
                 term.resize(bounds);
@@ -662,6 +821,7 @@ impl Terminal {
             terminal_bounds: last_content.terminal_bounds,
             raw_content_lines: scrollback + cursor_line + 1,
             cursor_at_line_start: cursor.column.0 == 0,
+            selection: content.selection,
         }
     }
 }
@@ -770,6 +930,15 @@ impl TerminalBuilder {
         })
     }
 
+    /// Create a terminal for a PTY owned elsewhere: output is injected via
+    /// [`Terminal::write_raw_output`]; typed input, the emulator's replies
+    /// and size changes go to `remote`.
+    pub fn new_remote(scroll_history: Option<usize>, remote: Arc<dyn RemotePty>) -> Self {
+        let mut builder = Self::new_display_only(scroll_history);
+        builder.terminal.terminal_type = TerminalType::Remote(remote);
+        builder
+    }
+
     /// Create a display-only terminal (no PTY). Output is injected via
     /// `Terminal::write_output()`.
     pub fn new_display_only(scroll_history: Option<usize>) -> Self {
@@ -873,3 +1042,73 @@ fn shell_command_flag() -> &'static str {
 // `terminal_output` crate; re-exported here for the rendering-side consumers.
 use terminal_output::trim_trailing_whitespace;
 pub use terminal_output::{StyledLine, StyledSpan, get_indexed_color_rgb};
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, point, size};
+
+    /// A 40×10 grid of 5×10 px cells whose top left is at (100, 50).
+    fn terminal_with(text: &[u8], cx: &mut TestAppContext) -> Entity<Terminal> {
+        let terminal = cx.new(|cx| TerminalBuilder::new_display_only(None).subscribe(cx));
+        terminal.update(cx, |terminal, cx| {
+            terminal.set_size(TerminalBounds::new(
+                px(10.),
+                px(5.),
+                Bounds::new(point(px(100.), px(50.)), size(px(200.), px(100.))),
+            ));
+            terminal.sync(false, cx);
+            terminal.write_output(text, cx);
+            terminal.sync(false, cx);
+        });
+        terminal
+    }
+
+    /// The middle of a cell.
+    fn cell(column: usize, line: usize) -> Point<Pixels> {
+        point(
+            px(100. + column as f32 * 5. + 1.),
+            px(50. + line as f32 * 10. + 5.),
+        )
+    }
+
+    #[gpui_kit::test]
+    fn dragging_selects_the_cells_in_between(cx: &mut TestAppContext) {
+        let terminal = terminal_with(b"hello world\nsecond line", cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.start_selection(cell(6, 0), SelectionKind::Simple);
+            terminal.extend_selection(cell(11, 0));
+            assert_eq!(terminal.selected_text().as_deref(), Some("world"));
+
+            terminal.sync(false, cx);
+            assert!(terminal.last_content.selection.is_some());
+
+            terminal.extend_selection(cell(6, 1));
+            assert_eq!(terminal.selected_text().as_deref(), Some("world\nsecond"));
+
+            terminal.clear_selection();
+            assert_eq!(terminal.selected_text(), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_click_alone_selects_nothing(cx: &mut TestAppContext) {
+        let terminal = terminal_with(b"hello world", cx);
+        terminal.update(cx, |terminal, _| {
+            terminal.start_selection(cell(2, 0), SelectionKind::Simple);
+            assert_eq!(terminal.selected_text(), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn double_and_triple_clicks_select_words_and_lines(cx: &mut TestAppContext) {
+        let terminal = terminal_with(b"hello world\nsecond line", cx);
+        terminal.update(cx, |terminal, _| {
+            terminal.start_selection(cell(8, 0), SelectionKind::Word);
+            assert_eq!(terminal.selected_text().as_deref(), Some("world"));
+
+            terminal.start_selection(cell(2, 1), SelectionKind::Line);
+            assert_eq!(terminal.selected_text().as_deref(), Some("second line\n"));
+        });
+    }
+}

@@ -164,6 +164,7 @@ pub struct MainScreen {
     _session_title_subscription: Subscription,
     _right_panel_subscription: Subscription,
     _open_file_subscription: Subscription,
+    _run_in_terminal_subscription: Subscription,
     _comment_bus_subscription: Subscription,
     _plan_banner_subscription: Subscription,
     _project_sidebar_subscription: Subscription,
@@ -246,6 +247,22 @@ impl MainScreen {
                 this.open_file_in_panel(request.clone(), cx);
             },
         );
+        // "Run in terminal" on a suggested command opens the user's terminal.
+        let run_in_terminal_bus = cx.new(|_| crate::shared::run_in_terminal::RunInTerminalBus);
+        cx.set_global(crate::shared::run_in_terminal::RunInTerminalGlobal(
+            run_in_terminal_bus.clone(),
+        ));
+        let run_in_terminal_subscription = cx.subscribe_in(
+            &run_in_terminal_bus,
+            window,
+            |this: &mut Self,
+             _,
+             request: &crate::shared::run_in_terminal::RunInTerminalRequest,
+             window,
+             cx| {
+                this.run_suggested_command(request.clone(), window, cx);
+            },
+        );
         // Comments made on chat messages change the composer's draft too.
         let comment_bus = cx.new(|_| crate::comments::CommentBus);
         cx.set_global(crate::comments::CommentBusGlobal(comment_bus.clone()));
@@ -310,6 +327,7 @@ impl MainScreen {
             _input_area_subscription: input_area_subscription,
             _right_panel_subscription: right_panel_subscription,
             _open_file_subscription: open_file_subscription,
+            _run_in_terminal_subscription: run_in_terminal_subscription,
             _comment_bus_subscription: comment_bus_subscription,
             _plan_banner_subscription: plan_banner_subscription,
             _project_sidebar_subscription: project_sidebar_subscription,
@@ -432,6 +450,25 @@ impl MainScreen {
         }
         self.right_panel.update(cx, |panel, cx| {
             panel.open_file(request.path, request.line, cx)
+        });
+    }
+
+    /// Put a command the agent suggested into the session's terminal,
+    /// opening the panel on it.
+    fn run_suggested_command(
+        &mut self,
+        request: crate::shared::run_in_terminal::RunInTerminalRequest,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_session_id.is_none() {
+            return;
+        }
+        if self.right_sidebar_collapsed {
+            self.toggle_right_sidebar(cx);
+        }
+        self.right_panel.update(cx, |panel, cx| {
+            panel.run_suggested_command(request.tool_id, request.command, window, cx)
         });
     }
 
