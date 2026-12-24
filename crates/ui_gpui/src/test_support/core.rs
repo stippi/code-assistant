@@ -59,11 +59,13 @@ impl TestCore {
             code_assistant_core::tools::test_registry(),
             events.clone(),
         );
-        // Every model costs $1 per million input and $10 per million
-        // output tokens.
+        // `test/model` has configured prices: $1 per million input and $10
+        // per million output tokens. Other models have none.
         let usage = UsageLedger::with_prices(
             persistence,
-            Arc::new(|_| Some(llm::capabilities::Pricing::flat(1.0, 10.0))),
+            Arc::new(|model| {
+                (model == "test/model").then(|| llm::capabilities::Pricing::flat(1.0, 10.0))
+            }),
         );
         manager.set_usage_ledger(usage.clone());
         let manager = Arc::new(tokio::sync::Mutex::new(manager));
@@ -99,8 +101,8 @@ impl TestCore {
         }
     }
 
-    /// Where the core records usage, priced at $1 per million input and
-    /// $10 per million output tokens.
+    /// Where the core records usage; `test/model` is priced at $1 per
+    /// million input and $10 per million output tokens.
     pub fn usage(&self) -> &Arc<UsageLedger> {
         &self.usage
     }

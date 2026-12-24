@@ -88,68 +88,81 @@ fn usage(input: u32, output: u32) -> llm::Usage {
 }
 
 #[gpui_kit::test]
-fn lists_the_conversations_of_the_period_by_cost(cx: &mut TestAppContext) {
+fn lists_the_conversations_of_the_period_by_tokens(cx: &mut TestAppContext) {
     let mut test = CostsTest::new(cx);
-    let cheap = test.core.create_session();
-    let expensive = test.core.create_session();
+    let small = test.core.create_session();
+    let large = test.core.create_session();
     let ledger = test.core.usage().clone();
-    // $1 for the first, $10 of a sub-agent and $0.50 for the second.
+    // 1M tokens at configured prices ($1) for the first; for the second a
+    // sub-agent's 1M through a provider that reported $0.25, and 2M of a
+    // model without a cost.
     ledger.record(
-        &cheap,
+        &small,
         UsageSource::Agent,
         "test/model",
         &usage(1_000_000, 0),
     );
     ledger.record(
-        &expensive,
+        &large,
         UsageSource::SubAgent,
-        "test/model",
-        &usage(0, 1_000_000),
+        "openrouter/model",
+        &llm::Usage {
+            cost: Some(0.25),
+            ..usage(0, 1_000_000)
+        },
     );
     ledger.record(
-        &expensive,
+        &large,
         UsageSource::Agent,
-        "test/model",
-        &usage(500_000, 0),
+        "local/model",
+        &usage(2_000_000, 0),
     );
+    // Voice mode, in no conversation.
+    ledger.record_voice("openai/gpt-realtime", &usage(500, 500));
 
     test.update(|section, cx| section.reload(cx));
-    test.wait_for_report("both conversations", |report| {
-        report.conversations.len() == 2
+    test.wait_for_report("both conversations and voice", |report| {
+        report.conversations.len() == 3
     });
 
     let (total, order) = test.read(|section| {
         let report = section.report.as_ref().unwrap();
-        let order: Vec<String> = section
-            .rows()
-            .iter()
-            .map(|row| row.session_id.clone())
-            .collect();
-        (report.total.cost, order)
+        let order: Vec<String> = section.rows().iter().map(|row| row.name.clone()).collect();
+        (report.total.clone(), order)
     });
-    assert!((total - 11.5).abs() < 1e-9, "{total}");
-    assert_eq!(order, [expensive.clone(), cheap.clone()]);
-    let sub_agents = test.read(|section| section.rows()[0].sub_agents.cost);
-    assert!((sub_agents - 10.0).abs() < 1e-9);
-    assert_eq!(
-        test.read(|section| format_totals_cost(&section.report.as_ref().unwrap().total)),
-        "$11.50"
-    );
-
-    // Clicking the cost column again sorts the cheapest first.
-    test.update(|section, cx| section.sort_by(SortColumn::Cost, cx));
-    let order: Vec<String> = test.read(|section| {
-        section
-            .rows()
+    assert_eq!(total.tokens(), 4_001_000);
+    assert!((total.reported_cost - 0.25).abs() < 1e-9);
+    assert!((total.configured_cost - 1.0).abs() < 1e-9);
+    assert_eq!(total.uncosted_tokens, 2_001_000);
+    assert_eq!(order.last().map(String::as_str), Some("Voice"));
+    let ids: Vec<String> = test.read(|section| {
+        section.rows()[..2]
             .iter()
             .map(|row| row.session_id.clone())
             .collect()
     });
-    assert_eq!(order, [cheap.clone(), expensive.clone()]);
+    assert_eq!(ids, [large.clone(), small.clone()]);
+    assert_eq!(format_totals_cost(&total), "$1.25*+");
+    assert_eq!(
+        cost_breakdown(&total).unwrap(),
+        "$0.25 reported · $1.00 from configured prices · 50% of tokens without cost"
+    );
+    let sub_agents = test.read(|section| section.rows()[0].sub_agents.reported_cost);
+    assert!((sub_agents - 0.25).abs() < 1e-9);
 
-    // Today holds both; yesterday holds none.
+    // Sorted by cost, the configured $1 comes before the reported $0.25.
+    test.update(|section, cx| section.sort_by(SortColumn::Cost, cx));
+    let ids: Vec<String> = test.read(|section| {
+        section.rows()[..2]
+            .iter()
+            .map(|row| row.session_id.clone())
+            .collect()
+    });
+    assert_eq!(ids, [small.clone(), large.clone()]);
+
+    // Today holds all; yesterday holds none.
     test.update(|section, cx| section.set_kind(PeriodKind::Day, cx));
-    test.wait_for_report("today", |report| report.conversations.len() == 2);
+    test.wait_for_report("today", |report| report.conversations.len() == 3);
     assert_eq!(test.read(|section| section.period.start), today());
     test.update(|section, cx| section.step(false, cx));
     test.wait_for_report("yesterday", |report| report.conversations.is_empty());
@@ -196,19 +209,32 @@ fn amounts_are_short_and_readable() {
     assert_eq!(format_cost(0.004), "<$0.01");
     assert_eq!(format_cost(12.345), "$12.35");
     assert_eq!(format_cost(12_345.6), "$12,346");
-    let unpriced = UsageTotals {
+    let tokens_only = UsageTotals {
         requests: 2,
-        unpriced_requests: 2,
+        input: 100,
+        uncosted_tokens: 100,
         ..Default::default()
     };
-    assert_eq!(format_totals_cost(&unpriced), "—");
-    let partly = UsageTotals {
-        requests: 2,
-        unpriced_requests: 1,
-        cost: 1.0,
+    assert_eq!(format_totals_cost(&tokens_only), "—");
+    assert_eq!(cost_breakdown(&tokens_only), None);
+    let reported = UsageTotals {
+        requests: 1,
+        costed_requests: 1,
+        reported_cost: 1.0,
         ..Default::default()
     };
-    assert_eq!(format_totals_cost(&partly), "$1.00+");
+    assert_eq!(format_totals_cost(&reported), "$1.00");
+    assert_eq!(cost_breakdown(&reported).unwrap(), "$1.00 reported");
+    let configured = UsageTotals {
+        configured_cost: 2.0,
+        reported_cost: 0.0,
+        ..reported
+    };
+    assert_eq!(format_totals_cost(&configured), "$2.00*");
+    assert_eq!(
+        cost_breakdown(&configured).unwrap(),
+        "$2.00 from configured prices"
+    );
 }
 
 #[test]

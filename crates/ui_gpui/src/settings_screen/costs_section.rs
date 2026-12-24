@@ -1,10 +1,12 @@
-//! Costs settings section: what the sessions' LLM requests used and cost in
-//! a day, week or month, as a bar chart and a table of the conversations
-//! that contributed. Read through `SessionService::cost_report`.
+//! Costs settings section: the tokens the sessions' LLM requests (and voice
+//! mode) used in a day, week or month, with their cost where the provider
+//! reported one or the model has configured prices, as a bar chart and a
+//! table of the conversations that contributed. Read through
+//! `SessionService::cost_report`.
 
 use crate::Gpui;
 use code_assistant_core::usage::{
-    ConversationCost, CostPeriod, CostReport, CostSlice, PeriodKind, UsageTotals,
+    ConversationCost, CostPeriod, CostReport, CostSlice, PeriodKind, UsageOwner, UsageTotals,
 };
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::tooltip::Tooltip;
@@ -56,7 +58,7 @@ impl CostsSection {
             period: CostPeriod::containing(PeriodKind::Month, today()),
             report: None,
             error: None,
-            sort: SortColumn::Cost,
+            sort: SortColumn::Tokens,
             descending: true,
             model_names: HashMap::new(),
             load: None,
@@ -143,8 +145,8 @@ impl CostsSection {
             let order = match self.sort {
                 SortColumn::Cost => a
                     .totals
-                    .cost
-                    .total_cmp(&b.totals.cost)
+                    .cost()
+                    .total_cmp(&b.totals.cost())
                     .then_with(|| a.totals.tokens().cmp(&b.totals.tokens())),
                 SortColumn::Tokens => a.totals.tokens().cmp(&b.totals.tokens()),
                 SortColumn::Name => display_name(a)
@@ -274,20 +276,13 @@ impl CostsSection {
                         .child(value),
                 )
         };
-        let mut notes = Vec::new();
-        if total.estimated_requests > 0 {
-            notes.push(format!(
-                "{} of the requests happened before costs were recorded and are \
-                 estimated at today's prices.",
-                format_count(total.estimated_requests)
-            ));
-        }
-        if total.unpriced_requests > 0 {
-            notes.push(format!(
-                "{} requests used models without a known price and count with tokens only.",
-                format_count(total.unpriced_requests)
-            ));
-        }
+        let notes: Vec<String> = cost_breakdown(total)
+            .into_iter()
+            .chain(
+                (total.configured_cost > 0.0)
+                    .then(|| format!("{CONFIGURED_MARK} computed from configured prices")),
+            )
+            .collect();
         div()
             .flex()
             .flex_col()
@@ -302,8 +297,10 @@ impl CostsSection {
                 div()
                     .flex()
                     .gap_6()
-                    .child(stat("Cost", format_totals_cost(total)))
                     .child(stat("Tokens", format_tokens(total.tokens())))
+                    .when(total.has_cost(), |stats| {
+                        stats.child(stat("Cost", format_totals_cost(total)))
+                    })
                     .child(stat("Requests", format_count(total.requests)))
                     .child(stat(
                         "Conversations",
@@ -325,12 +322,8 @@ impl CostsSection {
         kind: PeriodKind,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Bars show cost; without any priced request, tokens.
-        let by_cost = slices.iter().any(|slice| slice.totals.cost > 0.0);
-        let value = |totals: &UsageTotals| match by_cost {
-            true => totals.cost,
-            false => totals.tokens() as f64,
-        };
+        // Bars show tokens: only they are known for every request.
+        let value = |totals: &UsageTotals| totals.tokens() as f64;
         let max = slices
             .iter()
             .map(|slice| value(&slice.totals))
@@ -361,12 +354,15 @@ impl CostsSection {
                             0.0
                         };
                         let height = (share * f64::from(CHART_HEIGHT)) as f32;
-                        let tooltip = format!(
-                            "{}: {} · {} tokens",
+                        let mut tooltip = format!(
+                            "{}: {} tokens",
                             slice_label(slice, kind),
-                            format_totals_cost(&slice.totals),
                             format_tokens(slice.totals.tokens())
                         );
+                        if let Some(cost) = cost_breakdown(&slice.totals) {
+                            tooltip.push_str(" · ");
+                            tooltip.push_str(&cost);
+                        }
                         div()
                             .id(SharedString::from(format!("costs-bar-{i}")))
                             .flex_1()
@@ -499,20 +495,25 @@ impl CostsSection {
             if !row.project.is_empty() {
                 details.push(row.project.clone());
             }
+            if row.owner == UsageOwner::Voice {
+                details.push("voice mode, in no conversation".into());
+            }
+            let part = |label: &str, totals: &UsageTotals| {
+                let mut text = format!("{label} {} tokens", format_tokens(totals.tokens()));
+                if totals.has_cost() {
+                    text.push_str(&format!(" {}", format_totals_cost(totals)));
+                }
+                text
+            };
             if row.sub_agents.requests > 0 {
-                details.push(format!(
-                    "sub-agents {}",
-                    format_totals_cost(&row.sub_agents)
-                ));
+                details.push(part("sub-agents", &row.sub_agents));
             }
             if row.reviewer.requests > 0 {
-                details.push(format!("reviewer {}", format_totals_cost(&row.reviewer)));
-            }
-            if row.deleted {
-                details.push("deleted".into());
+                details.push(part("reviewer", &row.reviewer));
             }
             let session_id = row.session_id.clone();
-            let openable = !row.deleted;
+            let openable = row.owner == UsageOwner::Session;
+            let cost_tooltip = cost_breakdown(&row.totals);
             div()
                 .id(SharedString::from(format!("costs-row-{i}")))
                 .debug_selector(move || format!("costs-row-{i}"))
@@ -574,7 +575,15 @@ impl CostsSection {
                     96.,
                 ))
                 .child(number(format_tokens(row.totals.tokens()), 64.))
-                .child(number(format_totals_cost(&row.totals), 72.))
+                .child(
+                    number(format_totals_cost(&row.totals), 72.)
+                        .id(SharedString::from(format!("costs-cost-{i}")))
+                        .when_some(cost_tooltip, |cell, text| {
+                            cell.tooltip(move |window, cx| {
+                                Tooltip::new(text.clone()).build(window, cx)
+                            })
+                        }),
+                )
                 .child(number(format_share(row), 48.))
         });
 
@@ -588,6 +597,35 @@ impl CostsSection {
             .child(header)
             .children(body)
     }
+}
+
+/// Marks a cost computed from configured prices, not reported by the API.
+const CONFIGURED_MARK: &str = "*";
+
+/// What a cost covers, when there is one: "$1.23 reported · $0.40
+/// configured · 40% of tokens without cost", leaving out the parts that are
+/// zero.
+pub fn cost_breakdown(totals: &UsageTotals) -> Option<String> {
+    if !totals.has_cost() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if totals.reported_cost > 0.0 || totals.configured_cost == 0.0 {
+        parts.push(format!("{} reported", format_cost(totals.reported_cost)));
+    }
+    if totals.configured_cost > 0.0 {
+        parts.push(format!(
+            "{} from configured prices",
+            format_cost(totals.configured_cost)
+        ));
+    }
+    if totals.uncosted_tokens > 0 {
+        parts.push(format!(
+            "{} of tokens without cost",
+            format_percent(totals.uncosted_share())
+        ));
+    }
+    Some(parts.join(" · "))
 }
 
 /// The conversation's title, or a stand-in for untitled ones.
@@ -610,7 +648,7 @@ fn load_model_names() -> HashMap<String, String> {
         .collect()
 }
 
-/// "$12.34", "<$0.01" for a little, "—" without any price.
+/// "$12.34", "<$0.01" for a little.
 pub fn format_cost(cost: f64) -> String {
     if cost <= 0.0 {
         "$0.00".to_string()
@@ -623,27 +661,31 @@ pub fn format_cost(cost: f64) -> String {
     }
 }
 
-/// The cost of `totals`, "—" when none of its requests had a price, with
-/// "+" when some had none.
+/// The known cost of `totals`: "—" when none of its requests had one, with
+/// [`CONFIGURED_MARK`] when part of it comes from configured prices and "+"
+/// when some of its tokens have no cost.
 pub fn format_totals_cost(totals: &UsageTotals) -> String {
-    if totals.requests == 0 {
-        return "$0.00".to_string();
-    }
     if !totals.has_cost() {
         return "—".to_string();
     }
-    let cost = format_cost(totals.cost);
-    match totals.unpriced_requests > 0 {
-        true => format!("{cost}+"),
-        false => cost,
+    let mut text = format_cost(totals.cost());
+    if totals.configured_cost > 0.0 {
+        text.push_str(CONFIGURED_MARK);
     }
+    if totals.uncosted_tokens > 0 {
+        text.push('+');
+    }
+    text
 }
 
+/// The row's share of the period's tokens.
 fn format_share(row: &ConversationCost) -> String {
-    if !row.totals.has_cost() {
-        return "—".to_string();
-    }
-    let percent = row.share * 100.0;
+    format_percent(row.share)
+}
+
+/// "40%", "<1%" for a little.
+fn format_percent(share: f64) -> String {
+    let percent = share * 100.0;
     if percent > 0.0 && percent < 1.0 {
         "<1%".to_string()
     } else {
@@ -781,10 +823,10 @@ impl Render for CostsSection {
                     .child("COSTS"),
             )
             .child(div().text_xs().text_color(theme.muted_foreground).child(
-                "Tokens of every request the conversations, their sub-agents and \
-                         the auto-mode reviewer sent, priced at approximate list prices \
-                         when they were sent. Set a model's prices in model-selection.json \
-                         when your provider bills differently.",
+                "Tokens of every request the conversations, their sub-agents, the \
+                         auto-mode reviewer and voice mode sent. A cost shows where the \
+                         provider reported one, or where the model has prices set in \
+                         model-selection.json (marked *).",
             ))
             .child(self.render_toolbar(cx))
             .child(content)
