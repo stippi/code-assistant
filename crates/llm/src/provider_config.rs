@@ -126,8 +126,8 @@ pub struct ModelConfig {
     /// Extra request fields, merged into every request (JSON Merge Patch)
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub config: serde_json::Value,
-    /// What the model's tokens cost, when the catalog's list prices do not
-    /// apply (a proxy, a contract) or the catalog has none.
+    /// What the model's tokens cost, for requests whose provider reports
+    /// no cost (USD per million tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<crate::capabilities::Pricing>,
 }
@@ -382,22 +382,11 @@ impl ConfigurationSystem {
         Ok(capabilities)
     }
 
-    /// What a model's tokens cost (approximately): the `pricing` the user
-    /// set for it, else the catalog's list prices for the model it is or
-    /// behaves like. A model no longer offered is looked up by the ID in its
-    /// key (`provider/id`). `None` for models without known prices.
+    /// The prices the user set for a model (`pricing` in its selection
+    /// entry), used for requests whose provider reports no cost. `None`
+    /// without one: there are no built-in prices.
     pub fn model_pricing(&self, model_ref: &str) -> Option<crate::capabilities::Pricing> {
-        match self.get_model(model_ref) {
-            Some(model) => model.pricing.or_else(|| {
-                crate::capabilities::catalog_pricing(
-                    model.behaves_like.as_deref().unwrap_or(&model.id),
-                )
-            }),
-            None => {
-                let id = model_ref.split_once('/').map_or(model_ref, |(_, id)| id);
-                crate::capabilities::catalog_pricing(id)
-            }
-        }
+        self.get_model(model_ref).and_then(|model| model.pricing)
     }
 
     /// The context the agent works with for an offered model; compaction
@@ -902,27 +891,20 @@ mod tests {
     }
 
     #[test]
-    fn prices_come_from_the_override_or_the_catalog() {
+    fn only_models_with_configured_prices_have_one() {
         let config = config(vec![
-            ModelConfig::new("hai", "anthropic--claude-4.6-sonnet"),
-            ModelConfig {
-                behaves_like: Some("claude-opus-5".into()),
-                ..ModelConfig::new("anthropic", "proxied-opus")
-            },
             ModelConfig {
                 pricing: Some(crate::capabilities::Pricing::flat(1.0, 2.0)),
                 ..ModelConfig::new("anthropic", "claude-opus-5")
             },
-            ModelConfig::new("local", "some-local-model"),
+            ModelConfig::new("anthropic", "claude-sonnet-5"),
         ]);
         let input = |key: &str| config.model_pricing(key).map(|p| p.rates.input);
-        // A proxy's alias of a catalog model.
-        assert_eq!(input("hai/anthropic--claude-4.6-sonnet"), Some(3.0));
-        assert_eq!(input("anthropic/proxied-opus"), Some(5.0));
         assert_eq!(input("anthropic/claude-opus-5"), Some(1.0));
-        assert_eq!(input("local/some-local-model"), None);
-        // No longer offered: the ID in the key still finds the list price.
-        assert_eq!(input("anthropic/claude-haiku-4-5"), Some(1.0));
+        assert_eq!(input("Claude Opus 5"), Some(1.0), "by name");
+        // No built-in list prices.
+        assert_eq!(input("anthropic/claude-sonnet-5"), None);
+        assert_eq!(input("anthropic/claude-haiku-4-5"), None);
     }
 
     #[test]

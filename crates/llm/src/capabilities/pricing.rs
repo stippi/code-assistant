@@ -1,10 +1,7 @@
-//! What a model's tokens cost, for the cost overview.
-//!
-//! Prices are USD per million tokens, as the providers list them for their
-//! standard tier (no batch or priority discounts, global routing). They are
-//! approximate: proxies, contracts and regional endpoints may bill
-//! differently, which a `pricing` override in `model-selection.json`
-//! corrects (see [`crate::provider_config::ModelConfig::pricing`]).
+//! Token prices the user configured for a model (`pricing` in its
+//! `model-selection.json` entry, see
+//! [`crate::provider_config::ModelConfig::pricing`]), for the cost overview
+//! of requests whose provider reports no cost. USD per million tokens.
 
 use crate::Usage;
 use serde::{Deserialize, Serialize};
@@ -104,6 +101,7 @@ mod tests {
             output_tokens: output,
             cache_creation_input_tokens: cache_write,
             cache_read_input_tokens: cache_read,
+            cost: None,
         }
     }
 

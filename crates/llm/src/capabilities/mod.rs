@@ -53,11 +53,6 @@ pub fn context_budget(model_id: &str) -> u32 {
     }
 }
 
-/// The approximate list prices of `model_id`, when the catalog knows them.
-pub fn catalog_pricing(model_id: &str) -> Option<Pricing> {
-    catalog::lookup(model_id).and_then(|entry| entry.pricing)
-}
-
 /// Output limit requested from Anthropic models. Larger limits need
 /// streaming, which non-streaming side requests (compaction) do not use.
 const ANTHROPIC_MAX_TOKENS_CAP: u32 = 64000;
