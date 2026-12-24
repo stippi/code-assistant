@@ -115,6 +115,10 @@ pub struct SidebarSettings {
     /// The projects' stable order (see `sidebar::project_order`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_order: Vec<String>,
+    /// The sessions' order in the inbox, as the user arranged it (see
+    /// `sidebar::session_order`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox_order: Vec<String>,
 }
 
 fn default_theme_mode() -> ThemeModeSetting {

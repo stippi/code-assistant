@@ -126,6 +126,10 @@ pub struct AgentRuntime {
     /// Set while compacting after a request was rejected for its number of
     /// images: the limit the error named, 0 when it named none.
     rejected_image_limit: Option<usize>,
+    /// Set for the rest of the run once the provider rejected a request
+    /// because the model takes no images: requests carry a note in place
+    /// of each image. A new run tries images again (the model may differ).
+    images_unsupported: bool,
 
     /// Every tool call of the conversation with its outcome.
     journal: ToolJournal,
@@ -209,6 +213,7 @@ impl AgentRuntime {
             conversation: Conversation::default(),
             prompt_projection: PromptProjection::default(),
             rejected_image_limit: None,
+            images_unsupported: false,
             journal: ToolJournal::default(),
             last_stop_reason: None,
             cached_system_prompts: HashMap::new(),
@@ -578,6 +583,7 @@ impl AgentRuntime {
         // works with it.
         self.settle_tool_offer();
         self.last_stop_reason = None;
+        self.images_unsupported = false;
 
         loop {
             self.cancellation.check()?;
@@ -590,6 +596,9 @@ impl AgentRuntime {
 
             // Check for pending user messages and add them to history at start of each iteration
             for pending_blocks in self.get_and_clear_pending_messages() {
+                if self.images_unsupported && images::count_in_blocks(&pending_blocks) > 0 {
+                    self.notify_images_left_out().await;
+                }
                 let text_summary = text_summary_from_blocks(&pending_blocks);
                 debug!("Processing pending user message: {}", text_summary);
                 self.append_message(Message::new_user_content(pending_blocks))?;
@@ -676,6 +685,12 @@ impl AgentRuntime {
                             return Err(e);
                         }
                         refusal_recoveries += 1;
+                        continue;
+                    }
+                    // The request carried no image: the cause lies elsewhere.
+                    RecoveryAction::NoImageInput if self.images_unsupported => return Err(e),
+                    RecoveryAction::NoImageInput => {
+                        self.leave_out_images(&e).await;
                         continue;
                     }
                     RecoveryAction::Fail => return Err(e),
@@ -1379,6 +1394,25 @@ impl AgentRuntime {
         result
     }
 
+    /// The provider rejected the request because the model takes no images:
+    /// leave them out of every request for the rest of the run, without
+    /// compacting. The history keeps them.
+    async fn leave_out_images(&mut self, rejection: &anyhow::Error) {
+        warn!("The model takes no images; leaving them out for this run: {rejection:#}");
+        self.images_unsupported = true;
+        self.notify_images_left_out().await;
+    }
+
+    async fn notify_images_left_out(&self) {
+        let _ = self
+            .send_ui(AgentUiEvent::ShowTransientStatus {
+                message:
+                    "The model does not take images \u{2014} they were left out of the request"
+                        .to_string(),
+            })
+            .await;
+    }
+
     /// Shrinks only the request projection after an oversized-prompt rejection.
     /// Large results become prompt placeholders; otherwise the last exchange is
     /// omitted from the compaction request. Canonical evidence is never removed.
@@ -1797,6 +1831,9 @@ impl AgentRuntime {
                     }
                 }
             }
+        }
+        if self.images_unsupported {
+            images::leave_out_all(&mut messages);
         }
         messages
     }

@@ -48,7 +48,7 @@ pub use read_skill::ReadSkillTool;
 pub use replace_in_file::ReplaceInFileTool;
 pub use search_files::SearchFilesTool;
 pub use search_sessions::SearchSessionsTool;
-pub use spawn_agent::SpawnAgentTool;
+pub use spawn_agent::{ForegroundSpawnAgentTool, SpawnAgentTool};
 pub use suggest_command::SuggestCommandTool;
 pub use update_plan::UpdatePlanTool;
 pub use view_documents::ViewDocumentsTool;

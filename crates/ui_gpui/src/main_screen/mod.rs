@@ -1,9 +1,11 @@
 mod about_dialog;
 pub(crate) mod agents_panel;
 mod mcp_login_prompt;
+pub(crate) mod monitors_panel;
 pub mod project_dialog;
 mod question_prompt;
 pub mod right_panel;
+pub(crate) mod selection_guard;
 pub mod session_title;
 mod status_popover;
 mod titlebar_drag;
@@ -144,6 +146,8 @@ pub struct MainScreen {
     /// Drag anchor: pointer x and sidebar width captured at mouse-down.
     resize_start_x: f32,
     resize_start_width: f32,
+    /// Which side of the right panel a text selection drag started on.
+    selection_drag: selection_guard::DragOrigin,
     /// A held press on empty title bar space, which may move the window.
     titlebar_press: titlebar_drag::Press,
     /// Cached context token limit for the current model (model_name, limit).
@@ -153,6 +157,8 @@ pub struct MainScreen {
     _input_area_subscription: Subscription,
     /// The running agents, above the input.
     agents_panel: Entity<agents_panel::AgentsPanel>,
+    /// The running monitors, above the agents.
+    monitors_panel: Entity<monitors_panel::MonitorsPanel>,
     /// The viewed session's name in the title bar, renamed in place.
     session_title: Entity<session_title::SessionTitle>,
     _session_title_subscription: Subscription,
@@ -180,6 +186,10 @@ impl MainScreen {
         let agents_panel = {
             let messages_view = messages_view.clone();
             cx.new(|cx| agents_panel::AgentsPanel::new(messages_view, cx))
+        };
+        let monitors_panel = {
+            let messages_view = messages_view.clone();
+            cx.new(|cx| monitors_panel::MonitorsPanel::new(messages_view, cx))
         };
 
         // Create the input area
@@ -275,6 +285,7 @@ impl MainScreen {
             project_sidebar,
             messages_view,
             agents_panel,
+            monitors_panel,
             session_title,
             _session_title_subscription: session_title_subscription,
             plan_banner,
@@ -310,6 +321,7 @@ impl MainScreen {
             sidebar_sessions_synced: false,
             resize_start_x: 0.0,
             resize_start_width: 0.0,
+            selection_drag: Default::default(),
             titlebar_press: Default::default(),
             context_limit_cache: None,
             _input_area_subscription: input_area_subscription,
@@ -1305,6 +1317,29 @@ impl MainScreen {
         &self.input_area
     }
 
+    /// Put a message the session gave back (see [`Gpui::return_draft`]) into
+    /// the composer, in front of what the user has typed since.
+    fn offer_returned_draft(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.current_session_id.clone() else {
+            return;
+        };
+        let Some((returned, mut attachments)) = cx
+            .try_global::<Gpui>()
+            .and_then(|gpui| gpui.take_returned_draft(&session_id))
+        else {
+            return;
+        };
+        let (typed, typed_attachments) = self.input_area.read(cx).get_content(cx);
+        let editing = self.input_area.read(cx).editing();
+        let text = crate::app::drafts::join_drafts(&returned, &typed);
+        attachments.extend(typed_attachments);
+        self.input_area.update(cx, |input_area, cx| {
+            input_area.set_content(text.clone(), attachments.clone(), window, cx);
+        });
+        // `set_content` emits no change event, so the draft is saved here.
+        self.save_draft_for_session(&session_id, &text, &attachments, editing, cx);
+    }
+
     /// Put a handoff prepared while the session was idle into the composer,
     /// unless the user has started writing something else.
     fn offer_prepared_handoff(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
@@ -1402,8 +1437,11 @@ impl MainScreen {
                     .tooltip({
                         let description = option.description.clone();
                         move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(description.clone())
-                                .build(window, cx)
+                            crate::shared::tooltip::wrapping_tooltip(
+                                description.clone(),
+                                window,
+                                cx,
+                            )
                         }
                     })
                     .on_click(move |_, _, cx| {
@@ -1700,8 +1738,12 @@ impl Render for MainScreen {
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Get current chat state from global Gpui
-
+        // Get current chat state from global Gpui. Whether the listing
+        // arrived is read first: the listing is stored before the flag, so a
+        // set flag vouches for the sessions read after it.
+        let sessions_loaded = cx
+            .try_global::<Gpui>()
+            .is_some_and(|g| g.chat_sessions_loaded());
         let (
             sessions,
             session_lifecycles,
@@ -1763,9 +1805,6 @@ impl Render for MainScreen {
             sidebar.set_persisted_projects(persisted_projects, cx);
         });
 
-        let sessions_loaded = cx
-            .try_global::<Gpui>()
-            .is_some_and(|g| g.chat_sessions_loaded());
         // Update project sidebar if needed
         if self.sessions != sessions
             || self.session_lifecycles != session_lifecycles
@@ -1779,7 +1818,7 @@ impl Render for MainScreen {
             self.current_session_id = current_session_id.clone();
 
             self.project_sidebar.update(cx, |sidebar, cx| {
-                sidebar.update_sessions(sessions.clone(), session_lifecycles, cx);
+                sidebar.update_sessions(sessions.clone(), session_lifecycles, sessions_loaded, cx);
                 sidebar.set_selected_session(current_session_id.clone(), cx);
             });
 
@@ -1803,6 +1842,7 @@ impl Render for MainScreen {
             title.set_session(current_session_id.clone(), session_name, cx)
         });
 
+        self.offer_returned_draft(window, cx);
         self.offer_prepared_handoff(window, cx);
 
         // Check for pending edit (message editing)
@@ -2032,6 +2072,9 @@ impl Render for MainScreen {
                 window.remove_window();
             })
             .on_action(cx.listener(Self::on_cancel_agent))
+            .capture_action(|_: &gpui_kit::base::input::Copy, window, cx| {
+                selection_guard::copy_tidied(window, cx)
+            })
             .bg(cx.theme().background)
             .track_focus(&self.focus_handle(cx))
             .relative()
@@ -2325,8 +2368,10 @@ impl Render for MainScreen {
                                     .bg(cx.theme().background)
                                     .border_t_1()
                                     .border_color(cx.theme().border)
-                                    // The running agents, above the input
-                                    // and outside the scrolling conversation.
+                                    // The running monitors and agents,
+                                    // above the input and outside the
+                                    // scrolling conversation.
+                                    .child(self.monitors_panel.clone())
                                     .child(self.agents_panel.clone())
                                     .child(frame_profile::timed(
                                         "region.input",
@@ -2355,6 +2400,7 @@ impl Render for MainScreen {
                         let content_width = self.right_sidebar_width;
                         let sidebar_width = animated_width(content_width, right_sidebar_scale);
                         let resizing = self.right_sidebar_resizing;
+                        let selection_drag = self.selection_drag.clone();
                         let handle_mouse_down =
                             cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _window, cx| {
                                 this.right_sidebar_resizing = true;
@@ -2398,7 +2444,9 @@ impl Render for MainScreen {
                                                 gpui_kit::MouseButton::Left,
                                                 handle_mouse_down,
                                             ),
-                                    ),
+                                    )
+                                    // Selection drags stay on their side.
+                                    .child(selection_guard::fence(selection_drag, px(6.))),
                             )
                         }
                     }),

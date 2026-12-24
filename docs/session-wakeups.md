@@ -69,8 +69,9 @@ timer. This mirrors the `SessionWatcher` pattern (single observing task
 emitting into the core) rather than hermes' 60s polling tick — with a heap
 there is no reason to poll.
 
-The scheduler holds a handle to fire wakeups (see below) — wired the same
-way other cross-component handles are, at service construction time.
+The scheduler holds a handle to fire wakeups (see below) — installed with
+the other handles by `backend::SessionBackend::start`, before the service
+handles its first command.
 
 ### Fire path
 

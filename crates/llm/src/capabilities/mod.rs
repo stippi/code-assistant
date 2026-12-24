@@ -23,6 +23,34 @@ use crate::discovery::DiscoveredModel;
 use crate::provider_config::{EditFormat, LlmApiClientKind};
 use serde_json::{Value, json};
 
+/// The context the agent works with by default, for models without a
+/// budget of their own (see [`context_budget`]).
+pub const DEFAULT_CONTEXT_BUDGET: u32 = 200_000;
+
+/// GPT models charge more for input beyond this many tokens.
+const GPT_CONTEXT_BUDGET: u32 = 272_000;
+
+/// Opus and Fable models still work well with somewhat longer contexts.
+const OPUS_CONTEXT_BUDGET: u32 = 300_000;
+
+/// How much context the agent works with for `model_id` when the user set
+/// no limit: compaction starts at a share of it. Many models offer a window
+/// of a million tokens, but long requests cost more and models work less
+/// reliably near the end of such a window, so the window is only used up
+/// to this budget.
+pub fn context_budget(model_id: &str) -> u32 {
+    let id = catalog::lookup(model_id)
+        .map_or(model_id, |entry| entry.id.as_str())
+        .to_ascii_lowercase();
+    if id.contains("gpt-") {
+        GPT_CONTEXT_BUDGET
+    } else if id.contains("opus") || id.contains("fable") {
+        OPUS_CONTEXT_BUDGET
+    } else {
+        DEFAULT_CONTEXT_BUDGET
+    }
+}
+
 /// Output limit requested from Anthropic models. Larger limits need
 /// streaming, which non-streaming side requests (compaction) do not use.
 const ANTHROPIC_MAX_TOKENS_CAP: u32 = 64000;
@@ -91,6 +119,17 @@ impl ModelCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_budgets_follow_the_model_family() {
+        assert_eq!(context_budget("gpt-5.6"), 272_000);
+        assert_eq!(context_budget("openai/gpt-6.3"), 272_000);
+        assert_eq!(context_budget("claude-opus-4-8-20260101"), 300_000);
+        assert_eq!(context_budget("claude-fable-5-1"), 300_000);
+        assert_eq!(context_budget("claude-sonnet-5"), DEFAULT_CONTEXT_BUDGET);
+        assert_eq!(context_budget("gemini-3.5-pro"), DEFAULT_CONTEXT_BUDGET);
+        assert_eq!(context_budget("qwen3.8:27b"), DEFAULT_CONTEXT_BUDGET);
+    }
 
     #[test]
     fn catalog_models_get_their_reasoning_and_output_limit() {

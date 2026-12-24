@@ -18,6 +18,11 @@
 //!   the rest of its output with `write_stdin`. A job the agent saw exit
 //!   itself (a `write_stdin` call stops tracking it) is not reported.
 //!
+//! Browser control changing hands (the browser panel's "Take control" and
+//! "Hand back") is reported with the same frames:
+//! `[browser taken over] <profile>` and `[browser handed back] <profile>`
+//! (see [`crate::session::SessionService::set_browser_control`]).
+//!
 //! Like wakeups, monitors are not persisted: they die with the process (and
 //! with their session). Monitor ids are numbered per session, continuing the
 //! session's history. See `docs/background-monitors.md`.
@@ -53,9 +58,17 @@ const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(300);
 const JOB_EXIT_GRACE: Duration = Duration::from_secs(1);
 /// Command lines in a job notification are cut to this many characters.
 const MAX_TITLE_CHARS: usize = 120;
+/// Each monitor keeps this many of its latest output lines for frontends
+/// ([`MonitorHandle::recent_output`]).
+pub const OUTPUT_HISTORY_LINES: usize = 500;
+/// Frontends hear about new output and events at most this often per
+/// session; a start or stop is published at once.
+const ACTIVITY_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 
 const MONITOR_FRAME: &str = "[monitor #";
 const JOB_FRAME: &str = "[background job ";
+const BROWSER_TAKEN_FRAME: &str = "[browser taken over] ";
+const BROWSER_BACK_FRAME: &str = "[browser handed back] ";
 
 /// The message delivering lines a monitor printed.
 pub fn monitor_event_message(
@@ -100,6 +113,38 @@ pub fn job_exited_message(job_id: u32, command_line: &str, exit_code: Option<i32
     )
 }
 
+/// The message telling the agent that the user took control of its browser
+/// `profile`.
+pub fn browser_taken_over_message(profile: &str) -> String {
+    format!(
+        "{BROWSER_TAKEN_FRAME}{}\nThe user took control of this browser. Your browser tools \
+         refuse to act on it until they hand it back; you will be told when they do. Do not \
+         retry in the meantime.",
+        single_line(profile)
+    )
+}
+
+/// The message telling the agent that the user handed its browser `profile`
+/// back, with what the active tab shows now (`(tab id, url, title)`).
+pub fn browser_handed_back_message(profile: &str, tab: Option<(&str, &str, &str)>) -> String {
+    let shows = match tab {
+        Some((id, url, title)) => format!(" Tab {id} now shows {url} — {}.", single_line(title)),
+        None => String::new(),
+    };
+    format!(
+        "{BROWSER_BACK_FRAME}{}\nThe user handed this browser back to you.{shows} The page may \
+         have changed while they had it: read it again before acting on earlier refs.",
+        single_line(profile)
+    )
+}
+
+/// Whether `message` is a browser-control notice of `kind` (taken over or
+/// handed back) for the browser `profile`.
+pub fn is_browser_notice(message: &str, kind: NotificationKind, profile: &str) -> bool {
+    parse_notification_message(message)
+        .is_some_and(|notice| notice.kind == kind && notice.title == single_line(profile))
+}
+
 fn push_lines(message: &mut String, lines: &[String], omitted: usize) {
     for line in lines {
         message.push('\n');
@@ -137,23 +182,32 @@ pub enum NotificationKind {
     /// A command the agent suggested ran in the user's terminal
     /// (`crate::session::user_terminal`).
     TerminalCommand,
+    /// The user took control of a browser (the title is its profile).
+    BrowserTakenOver,
+    /// The user handed a browser back (the title is its profile).
+    BrowserHandedBack,
 }
 
 /// An injected notification message, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedNotification<'a> {
     pub kind: NotificationKind,
-    /// The monitor's description, or the job's command line.
+    /// The monitor's description, the job's command line, or the browser's
+    /// profile.
     pub title: &'a str,
     /// Everything after the header line; may be empty.
     pub body: &'a str,
 }
 
-/// Parse an injected monitor, background-job or terminal message; `None`
-/// for any other message.
+/// Parse an injected monitor, background-job, terminal or browser-control
+/// message; `None` for any other message.
 pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_>> {
     let (header, body) = message.split_once('\n').unwrap_or((message, ""));
-    let (kind, title) = if let Some(rest) = header.strip_prefix(MONITOR_FRAME) {
+    let (kind, title) = if let Some(profile) = header.strip_prefix(BROWSER_TAKEN_FRAME) {
+        (NotificationKind::BrowserTakenOver, profile)
+    } else if let Some(profile) = header.strip_prefix(BROWSER_BACK_FRAME) {
+        (NotificationKind::BrowserHandedBack, profile)
+    } else if let Some(rest) = header.strip_prefix(MONITOR_FRAME) {
         let (tag, title) = rest.split_once("] ")?;
         let kind = match tag.strip_suffix(" ended") {
             Some(id) => NotificationKind::MonitorEnded {
@@ -183,9 +237,15 @@ pub fn parse_notification_message(message: &str) -> Option<ParsedNotification<'_
 /// any of it is something else.
 pub fn parse_notification_messages(message: &str) -> Option<Vec<ParsedNotification<'_>>> {
     let is_header = |line: &str| {
-        line.starts_with(MONITOR_FRAME)
-            || line.starts_with(JOB_FRAME)
-            || line.starts_with(TERMINAL_FRAME)
+        [
+            MONITOR_FRAME,
+            JOB_FRAME,
+            TERMINAL_FRAME,
+            BROWSER_TAKEN_FRAME,
+            BROWSER_BACK_FRAME,
+        ]
+        .iter()
+        .any(|frame| line.starts_with(frame))
     };
     let mut starts = Vec::new();
     let mut offset = 0;
@@ -252,7 +312,7 @@ impl MonitorEnd {
 }
 
 /// A running monitor, as frontends show it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ActiveMonitorInfo {
     pub id: u64,
     pub description: String,
@@ -260,6 +320,31 @@ pub struct ActiveMonitorInfo {
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// When the timeout stops it.
     pub ends_at: chrono::DateTime<chrono::Utc>,
+    /// Output lines it printed so far (blank lines not counted), including
+    /// those a message left out.
+    pub lines_seen: u64,
+    /// Messages it delivered to the agent so far.
+    pub events_delivered: u64,
+    /// The latest message it delivered.
+    pub last_event: Option<MonitorEventSummary>,
+}
+
+/// The latest message a monitor delivered, in short.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorEventSummary {
+    pub at: chrono::DateTime<chrono::Utc>,
+    /// The last line the message carried; with lines left out, the monitor
+    /// printed more after it.
+    pub text: String,
+    /// How many lines the message carried (left-out ones included).
+    pub lines: usize,
+}
+
+/// One line of a monitor's output, kept for frontends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorOutputLine {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub text: String,
 }
 
 /// Delivers notifications into a session. The production implementation is
@@ -316,8 +401,18 @@ pub struct MonitorStart {
 
 struct ActiveMonitor {
     info: ActiveMonitorInfo,
+    /// Its latest output lines, at most [`OUTPUT_HISTORY_LINES`].
+    output: VecDeque<MonitorOutputLine>,
     /// Only held: dropping it stops the monitor without a notification.
     _stop: oneshot::Sender<()>,
+}
+
+/// When a session's monitors were last published to frontends.
+#[derive(Default)]
+struct PublishThrottle {
+    last: Option<Instant>,
+    /// A publish is already scheduled; later changes ride along.
+    scheduled: bool,
 }
 
 #[derive(Default)]
@@ -326,6 +421,8 @@ struct State {
     issued: HashMap<String, u64>,
     /// Running monitors per session, by id.
     active: HashMap<String, Vec<ActiveMonitor>>,
+    /// Coalesces activity updates per session.
+    throttle: HashMap<String, PublishThrottle>,
 }
 
 impl State {
@@ -338,6 +435,25 @@ impl State {
 
     fn count(&self) -> usize {
         self.active.values().map(Vec::len).sum()
+    }
+
+    fn monitor_mut(&mut self, session_id: &str, id: u64) -> Option<&mut ActiveMonitor> {
+        self.active
+            .get_mut(session_id)?
+            .iter_mut()
+            .find(|monitor| monitor.info.id == id)
+    }
+
+    /// Note that `session_id`'s monitors are published now.
+    fn published(&mut self, session_id: &str) {
+        if self.active.contains_key(session_id) {
+            self.throttle
+                .entry(session_id.to_string())
+                .or_default()
+                .last = Some(Instant::now());
+        } else {
+            self.throttle.remove(session_id);
+        }
     }
 }
 
@@ -366,7 +482,7 @@ impl MonitorHandle {
     pub fn start(&self, session_id: String, used: u64, start: MonitorStart) -> u64 {
         let (stop_tx, stop_rx) = oneshot::channel();
         let now = chrono::Utc::now();
-        let (id, active) = {
+        let id = {
             let mut state = self.state.lock().unwrap();
             let last = state.issued.entry(session_id.clone()).or_default();
             *last = (*last).max(used) + 1;
@@ -385,16 +501,20 @@ impl MonitorHandle {
                         ends_at: now
                             + chrono::TimeDelta::from_std(start.timeout)
                                 .unwrap_or(chrono::TimeDelta::MAX),
+                        ..ActiveMonitorInfo::default()
                     },
+                    output: VecDeque::new(),
                     _stop: stop_tx,
                 });
             if was_idle && let Some(inhibitor) = &self.sleep_inhibitor {
                 inhibitor.monitors_started();
             }
-            (id, state.infos(&session_id))
+            // Published under the lock, so a throttled update computed
+            // earlier can never arrive after this one.
+            self.publish_locked(&mut state, &session_id);
+            id
         };
         debug!("Monitor {id} started for session {session_id}");
-        self.sink.active_changed(&session_id, active);
         tokio::spawn(run_monitor(self.clone(), session_id, id, start, stop_rx));
         id
     }
@@ -415,32 +535,125 @@ impl MonitorHandle {
         self.state.lock().unwrap().infos(session_id)
     }
 
+    /// The latest output lines (at most [`OUTPUT_HISTORY_LINES`], oldest
+    /// first) of monitor `id` of `session_id`; `None` when it is not running.
+    pub fn recent_output(&self, session_id: &str, id: u64) -> Option<Vec<MonitorOutputLine>> {
+        let mut state = self.state.lock().unwrap();
+        let monitor = state.monitor_mut(session_id, id)?;
+        Some(monitor.output.iter().cloned().collect())
+    }
+
     /// Forget the monitors of `session_id` matching `which` (dropping their
     /// stop senders stops their tasks); `true` if any was found.
     fn remove(&self, session_id: &str, which: impl Fn(&ActiveMonitor) -> bool) -> bool {
-        let (removed, active) = {
-            let mut state = self.state.lock().unwrap();
-            let Some(monitors) = state.active.get_mut(session_id) else {
-                return false;
-            };
-            let before = monitors.len();
-            monitors.retain(|monitor| !which(monitor));
-            let removed = monitors.len() < before;
-            if monitors.is_empty() {
-                state.active.remove(session_id);
-            }
-            if removed
-                && state.count() == 0
+        let mut state = self.state.lock().unwrap();
+        let Some(monitors) = state.active.get_mut(session_id) else {
+            return false;
+        };
+        let before = monitors.len();
+        monitors.retain(|monitor| !which(monitor));
+        let removed = monitors.len() < before;
+        if monitors.is_empty() {
+            state.active.remove(session_id);
+        }
+        if removed {
+            if state.count() == 0
                 && let Some(inhibitor) = &self.sleep_inhibitor
             {
                 inhibitor.monitors_stopped();
             }
-            (removed, state.infos(session_id))
-        };
-        if removed {
-            self.sink.active_changed(session_id, active);
+            self.publish_locked(&mut state, session_id);
         }
         removed
+    }
+
+    /// Monitor `id` printed `lines`: keep them for [`Self::recent_output`].
+    fn record_output(&self, session_id: &str, id: u64, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
+        let now = chrono::Utc::now();
+        {
+            let mut state = self.state.lock().unwrap();
+            let Some(monitor) = state.monitor_mut(session_id, id) else {
+                return;
+            };
+            monitor.info.lines_seen += lines.len() as u64;
+            for line in lines {
+                if monitor.output.len() == OUTPUT_HISTORY_LINES {
+                    monitor.output.pop_front();
+                }
+                monitor.output.push_back(MonitorOutputLine {
+                    at: now,
+                    text: line.clone(),
+                });
+            }
+        }
+        self.activity_changed(session_id);
+    }
+
+    /// Monitor `id` is about to deliver a message with `lines` (and
+    /// `omitted` more).
+    fn record_event(&self, session_id: &str, id: u64, lines: &[String], omitted: usize) {
+        {
+            let mut state = self.state.lock().unwrap();
+            let Some(monitor) = state.monitor_mut(session_id, id) else {
+                return;
+            };
+            monitor.info.events_delivered += 1;
+            monitor.info.last_event = Some(MonitorEventSummary {
+                at: chrono::Utc::now(),
+                text: lines.last().cloned().unwrap_or_default(),
+                lines: lines.len() + omitted,
+            });
+        }
+        self.activity_changed(session_id);
+    }
+
+    /// Publish `session_id`'s monitors, at most once per
+    /// [`ACTIVITY_PUBLISH_INTERVAL`]: right away when the last publish is
+    /// that long ago, otherwise once the interval is over.
+    fn activity_changed(&self, session_id: &str) {
+        let due = {
+            let mut state = self.state.lock().unwrap();
+            if !state.active.contains_key(session_id) {
+                return;
+            }
+            let throttle = state.throttle.entry(session_id.to_string()).or_default();
+            if throttle.scheduled {
+                return;
+            }
+            match throttle.last {
+                Some(last) if last.elapsed() < ACTIVITY_PUBLISH_INTERVAL => {
+                    throttle.scheduled = true;
+                    last + ACTIVITY_PUBLISH_INTERVAL
+                }
+                _ => {
+                    self.publish_locked(&mut state, session_id);
+                    return;
+                }
+            }
+        };
+        let handle = self.clone();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(due).await;
+            let mut state = handle.state.lock().unwrap();
+            let Some(throttle) = state.throttle.get_mut(&session_id) else {
+                // All monitors ended meanwhile, and that was published.
+                return;
+            };
+            throttle.scheduled = false;
+            handle.publish_locked(&mut state, &session_id);
+        });
+    }
+
+    /// Tell the sink about `session_id`'s monitors. Called with the state
+    /// locked, so publishes reach frontends in the order of the changes.
+    fn publish_locked(&self, state: &mut State, session_id: &str) {
+        state.published(session_id);
+        self.sink
+            .active_changed(session_id, state.infos(session_id));
     }
 }
 
@@ -607,6 +820,7 @@ async fn run_monitor(
                 }
                 delivered.push_back(now);
                 let Batch { lines, omitted } = batch.take();
+                handle.record_event(&session_id, id, &lines, omitted);
                 handle
                     .sink
                     .deliver(&session_id, &monitor_event_message(id, &description, &lines, omitted))
@@ -614,7 +828,9 @@ async fn run_monitor(
             }
             chunk = output.recv() => match chunk {
                 Some(bytes) => {
-                    batch.extend(lines.push(&bytes));
+                    let new_lines = lines.push(&bytes);
+                    handle.record_output(&session_id, id, &new_lines);
+                    batch.extend(new_lines);
                     if !batch.is_empty() && flush_at.is_none() {
                         flush_at = Some(Instant::now() + BATCH_WINDOW);
                     }
@@ -667,6 +883,8 @@ mod tests {
     struct RecordingSink {
         delivered: Mutex<Vec<(String, String)>>,
         active: Mutex<Vec<(String, Vec<u64>)>>,
+        /// Every published list, in full.
+        published: Mutex<Vec<Vec<ActiveMonitorInfo>>>,
     }
 
     #[async_trait::async_trait]
@@ -683,6 +901,7 @@ mod tests {
                 session_id.to_string(),
                 active.iter().map(|m| m.id).collect(),
             ));
+            self.published.lock().unwrap().push(active);
         }
     }
 
@@ -760,6 +979,25 @@ mod tests {
         assert_eq!(parsed[1].kind, NotificationKind::JobExited { id: 12345 });
         assert_eq!(parse_notification_messages(&format!("hi\n{event}")), None);
 
+        let taken = browser_taken_over_message("work");
+        let back =
+            browser_handed_back_message("work", Some(("t2", "https://example.com/", "Home")));
+        let both = format!("{taken}\n\n{back}");
+        let parsed = parse_notification_messages(&both).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].kind, NotificationKind::BrowserTakenOver);
+        assert_eq!(parsed[0].title, "work");
+        assert!(parsed[0].body.contains("took control"));
+        assert_eq!(parsed[1].kind, NotificationKind::BrowserHandedBack);
+        assert_eq!(parsed[1].title, "work");
+        assert!(
+            parsed[1]
+                .body
+                .contains("Tab t2 now shows https://example.com/ — Home."),
+            "{}",
+            parsed[1].body
+        );
+
         assert_eq!(parse_notification_message("[monitor #x] nope"), None);
         assert_eq!(parse_notification_message("hello"), None);
     }
@@ -809,8 +1047,15 @@ mod tests {
         );
         assert!(delivered[1].ends_with("\nthird"), "{}", delivered[1]);
         assert!(handle.active("s1").is_empty());
+        // Started, its activity (output, events), ended.
         let active = sink.active.lock().unwrap().clone();
-        assert_eq!(active, vec![("s1".into(), vec![1]), ("s1".into(), vec![])]);
+        let (last, running) = active.split_last().unwrap();
+        assert_eq!(last, &("s1".into(), vec![]));
+        assert!(!running.is_empty(), "{active:?}");
+        assert!(
+            running.iter().all(|entry| entry == &("s1".into(), vec![1])),
+            "{active:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -872,6 +1117,90 @@ mod tests {
         handle.stop_session("s2");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(sink.delivered().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn activity_and_recent_output_are_tracked() {
+        let (handle, sink) = recording();
+        let id = handle.start(
+            "s1".into(),
+            0,
+            start(
+                &format!("seq 1 {}; sleep 30", OUTPUT_HISTORY_LINES + 100),
+                Duration::from_secs(60),
+            ),
+        );
+        wait_for("the event", || !sink.delivered().is_empty()).await;
+
+        let info = handle.active("s1").remove(0);
+        assert_eq!(info.lines_seen, OUTPUT_HISTORY_LINES as u64 + 100);
+        assert_eq!(info.events_delivered, 1);
+        let last = info.last_event.unwrap();
+        assert_eq!(last.lines, OUTPUT_HISTORY_LINES + 100);
+        // The message carries the first lines; its last one is what it says.
+        assert_eq!(last.text, MAX_EVENT_LINES.to_string());
+
+        // Bounded: the oldest lines are gone.
+        let output = handle.recent_output("s1", id).unwrap();
+        assert_eq!(output.len(), OUTPUT_HISTORY_LINES);
+        assert_eq!(output[0].text, "101");
+        assert_eq!(
+            output.last().unwrap().text,
+            (OUTPUT_HISTORY_LINES + 100).to_string()
+        );
+        assert_eq!(handle.recent_output("s1", id + 1), None);
+        assert_eq!(handle.recent_output("s2", id), None);
+
+        // Frontends end up with the same numbers.
+        wait_for("the activity publish", || {
+            sink.published
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|list| list.first().is_some_and(|m| m.events_delivered == 1))
+        })
+        .await;
+
+        handle.stop("s1", id);
+        assert_eq!(handle.recent_output("s1", id), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chatty_monitor_is_published_at_most_once_a_second() {
+        let (handle, sink) = recording();
+        // 2 s of a line every 20 ms, delivered in 500 ms batches.
+        let started = std::time::Instant::now();
+        handle.start(
+            "s1".into(),
+            0,
+            start(
+                "i=0; while [ $i -lt 100 ]; do echo $i; i=$((i+1)); sleep 0.02; done; sleep 30",
+                Duration::from_secs(60),
+            ),
+        );
+        wait_for("all lines", || {
+            sink.published
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|list| list.first().is_some_and(|m| m.lines_seen == 100))
+        })
+        .await;
+        let publishes = sink.published.lock().unwrap().len();
+        // The start, then at most one per second (a loaded machine
+        // stretches the loop, so the bound follows the time it took) —
+        // never one per line.
+        let seconds = started.elapsed().as_secs_f64().ceil() as usize;
+        assert!(
+            publishes <= 2 + seconds && publishes < 100,
+            "{publishes} publishes in {seconds}s"
+        );
+        handle.stop_session("s1");
+        assert_eq!(
+            sink.published.lock().unwrap().last(),
+            Some(&Vec::new()),
+            "the stop is published last"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -34,9 +34,7 @@ pub struct SuggestionField {
     pub key: &'static str,
     pub label: &'static str,
     pub placeholder: &'static str,
-    /// Whether the value is a secret. The settings screen does not mask
-    /// suggestion fields yet, so nothing reads it.
-    #[allow(dead_code)]
+    /// Whether the value is a secret: the settings screen masks its input.
     pub is_secret: bool,
     /// Help text shown below the field.
     pub help_text: Option<&'static str>,
@@ -195,7 +193,7 @@ fn hai_proxy_suggestion() -> ProviderSuggestion {
             key: "api_key",
             label: "API Key",
             placeholder: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
-            is_secret: false,
+            is_secret: true,
             help_text: Some("Find your machine-specific API key in the HAI Proxy settings."),
         }],
         providers: vec![
@@ -408,6 +406,18 @@ mod tests {
         assert!(suggestions.iter().any(|s| s.id == "suggestion-anthropic"));
         assert!(suggestions.iter().any(|s| s.id == "suggestion-openai"));
         assert!(suggestions.iter().any(|s| s.id == "suggestion-chatgpt"));
+    }
+
+    #[test]
+    fn every_api_key_field_is_secret() {
+        let env = UserEnvironment { is_sap_user: true };
+        for suggestion in get_suggestions(&env) {
+            for field in &suggestion.required_fields {
+                if field.key == "api_key" {
+                    assert!(field.is_secret, "{}: {}", suggestion.id, field.label);
+                }
+            }
+        }
     }
 
     #[test]

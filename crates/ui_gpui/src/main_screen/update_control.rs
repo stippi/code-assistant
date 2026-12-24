@@ -5,9 +5,9 @@
 use super::MainScreen;
 use crate::Gpui;
 use crate::shared::context_indicator::ContextIndicator;
+use crate::shared::tooltip::wrapping_tooltip;
 use code_assistant_core::updates::{UpdateState, UpdateStatus, UpdateStep};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, Size};
 use gpui_kit::{AnyElement, Context, Hsla, SharedString, div, prelude::*, px};
 use tracing::warn;
@@ -147,7 +147,7 @@ impl MainScreen {
                 .when(self.update_confirm_open, |el| el.bg(cx.theme().muted))
                 .child(mark)
                 .child(SharedString::from(chip.label))
-                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .tooltip(move |window, cx| wrapping_tooltip(tooltip.clone(), window, cx))
                 .when_some(chip.action, |el, action| {
                     el.on_click(cx.listener(move |this, _, _, cx| match action {
                         Action::Download => {

@@ -68,7 +68,7 @@ impl DynTool for McpTool {
 
     async fn invoke<'a>(
         &self,
-        _context: &mut ToolContext<'a>,
+        context: &mut ToolContext<'a>,
         params: &mut Value,
     ) -> Result<Box<dyn AnyOutput>> {
         // Coerce scalars into arrays where the server's schema requires them,
@@ -85,15 +85,20 @@ impl DynTool for McpTool {
                 .into());
             }
         };
-        let mut output = match self
-            .connection
-            .call_tool(&self.remote_name, arguments)
-            .await
-        {
-            Ok(result) => McpToolOutput::from_call_result(&result),
+        // The user's Stop abandons the call. Dropping rmcp's request future
+        // sends the server `notifications/cancelled` for the request.
+        let call = self.connection.call_tool(&self.remote_name, arguments);
+        let result = tokio::select! {
+            biased;
+            _ = context.cancelled() => None,
+            result = call => Some(result),
+        };
+        let mut output = match result {
+            Some(Ok(result)) => McpToolOutput::from_call_result(&result),
             // A dead or failing server degrades to a tool error the agent
             // can react to, never a crashed agent loop.
-            Err(error) => McpToolOutput::transport_error(format!("{error:#}")),
+            Some(Err(error)) => McpToolOutput::transport_error(format!("{error:#}")),
+            None => McpToolOutput::stopped(&self.remote_name),
         };
         // Cap oversized images once, at creation.
         tools_core::render::Render::cap_images(&mut output, tools_core::MAX_IMAGE_EDGE);

@@ -393,12 +393,7 @@ impl WaitStore {
     }
 
     fn save_unlocked(&self, waits: &[Wait]) -> anyhow::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(waits)?)?;
-        std::fs::rename(&tmp, &self.path)?;
+        atomic_file::write(&self.path, serde_json::to_string_pretty(waits)?.as_bytes())?;
         Ok(())
     }
 
