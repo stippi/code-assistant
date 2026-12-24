@@ -175,7 +175,8 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
 ### Voice Mode
 - A global voice agent next to the sessions (`code_assistant_core::voice`):
   a realtime speech model (`llm::realtime`, OpenAI Realtime protocol) with
-  tools only for conversations (list, read, message/create)
+  tools only for conversations (list, read, message/create, answer their
+  open questions)
 - Configured in `<config_dir>/voice.json` (*Settings → Voice*), started from
   the GPUI title bar; driven through `VoiceService`, observed via app-scoped
   `UiEvent::VoiceStatusChanged` / `VoiceTranscript`

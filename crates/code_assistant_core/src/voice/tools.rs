@@ -3,12 +3,14 @@
 //!
 //! Every tool returns at once. `message_conversation` starts or queues a
 //! turn and leaves it running; the agent hears about its end through a
-//! notification.
+//! notification. `get_conversation` shows the questions a conversation's
+//! agent waits on, `answer_question` answers them for the user.
 
 use super::source::OpenRequests;
 use crate::persistence::ChatMetadata;
 use crate::session::SessionService;
 use crate::session::instance::SessionActivityState;
+use crate::session::questions::{OptionChoice, QuestionAnswer, UserQuestionRequest};
 use crate::session_query::{ContentItem, ContentKind, ContentPart, ContentProjection};
 use anyhow::{Context, Result, anyhow, bail};
 use llm::realtime::ToolDefinition;
@@ -25,6 +27,9 @@ pub const MAX_MESSAGE_CHARS: usize = 2_000;
 pub const MAX_TOTAL_CHARS: usize = 16_000;
 const DEFAULT_LIST_LIMIT: usize = 20;
 const MAX_LIST_LIMIT: usize = 50;
+
+/// The state label of a conversation whose agent waits on questions.
+pub const QUESTIONS_LABEL: &str = "waiting for answers to its questions";
 
 /// What a tool call means for the voice agent beyond its output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +114,9 @@ impl VoiceTools {
                 name: "get_conversation".into(),
                 description: "Read a conversation. By default returns its state and the agent's \
                     last message. With full=true returns the last 10 turns, each with the user's \
-                    message and the agent's final message of that turn."
+                    message and the agent's final message of that turn. When the agent waits on \
+                    questions to the user, `open_questions` lists them with their numbered \
+                    options; answer them with answer_question."
                     .into(),
                 parameters: json!({
                     "type": "object",
@@ -118,6 +125,39 @@ impl VoiceTools {
                         "full": { "type": "boolean", "description": "Return the last 10 turns. Default false." }
                     },
                     "required": ["conversation_id"],
+                }),
+            },
+            ToolDefinition {
+                name: "answer_question".into(),
+                description: "Answer the questions a conversation's agent waits on (see \
+                    open_questions of get_conversation), on the user's behalf. Give one answer \
+                    per question, in question order: the chosen options by label or number, \
+                    and/or a comment. A question allowing one option takes at most one; a \
+                    comment alone answers \"something else\". Only pass what the user said; \
+                    never make up an answer. The agent continues once answered."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "conversation_id": { "type": "string" },
+                        "request_id": { "type": "string", "description": "The question round to answer (request_id in open_questions). Default: the oldest open one." },
+                        "answers": {
+                            "type": "array",
+                            "description": "One answer per question, in question order.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "selected": {
+                                        "type": "array",
+                                        "description": "The chosen options, by label or by number (counted from 1).",
+                                        "items": { "type": ["string", "integer"] }
+                                    },
+                                    "comment": { "type": "string", "description": "What the user added, or their own answer when no option fits." }
+                                }
+                            }
+                        }
+                    },
+                    "required": ["conversation_id", "answers"],
                 }),
             },
         ]
@@ -139,6 +179,7 @@ impl VoiceTools {
             "list_projects" => self.list_projects().await,
             "message_conversation" => self.message_conversation(arguments).await,
             "get_conversation" => self.get_conversation(arguments).await,
+            "answer_question" => self.answer_question(arguments).await,
             other => Err(anyhow!("unknown tool {other}")),
         };
         result.unwrap_or_else(ToolOutcome::error)
@@ -284,14 +325,28 @@ impl VoiceTools {
             )
             .await?;
         let states = self.service.session_activity_states().await?;
+        let open_questions = self.service.pending_questions(id.clone()).await?;
         let turns = group_turns(&content.items);
 
+        let mut state = self.state_label(&id, states.get(&id));
+        if !open_questions.is_empty() && !state.starts_with("waiting") {
+            // Asked before voice mode started listening.
+            state = QUESTIONS_LABEL.to_string();
+        }
         let mut output = json!({
             "id": id,
             "title": content.name,
             "project": content.project,
-            "state": self.state_label(&id, states.get(&id)),
+            "state": state,
         });
+        if !open_questions.is_empty() {
+            output["open_questions"] = json!(
+                open_questions
+                    .iter()
+                    .map(question_round_json)
+                    .collect::<Vec<_>>()
+            );
+        }
         if args.full {
             output["turns"] = json!(last_turns(&turns, FULL_TURNS));
         } else {
@@ -305,6 +360,88 @@ impl VoiceTools {
         Ok(ToolOutcome {
             output: output.to_string(),
             effects: vec![ToolEffect::Read(id)],
+        })
+    }
+
+    async fn answer_question(&self, arguments: Value) -> Result<ToolOutcome> {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(default)]
+            selected: Vec<OptionChoice>,
+            #[serde(default)]
+            comment: String,
+        }
+        #[derive(Deserialize)]
+        struct Args {
+            conversation_id: String,
+            request_id: Option<String>,
+            answers: Vec<Answer>,
+        }
+        let args: Args = serde_json::from_value(arguments)?;
+        let id = args.conversation_id;
+        let open = self.service.pending_questions(id.clone()).await?;
+        let wanted = args.request_id.filter(|r| !r.trim().is_empty());
+        let request = match &wanted {
+            Some(request_id) => open.iter().find(|r| &r.request_id == request_id),
+            None => open.first(),
+        }
+        .ok_or_else(|| match &wanted {
+            Some(request_id) => anyhow!(
+                "the questions {request_id} are no longer open (answered, skipped or stopped)"
+            ),
+            None => anyhow!("the conversation has no open questions"),
+        })?;
+        if args.answers.len() != request.questions.len() {
+            bail!(
+                "expected {} answer(s), one per question in order, got {}",
+                request.questions.len(),
+                args.answers.len()
+            );
+        }
+        let answers = request
+            .questions
+            .iter()
+            .zip(args.answers)
+            .enumerate()
+            .map(|(index, (question, answer))| {
+                let selected = answer
+                    .selected
+                    .iter()
+                    .map(|choice| question.option_for(choice).map(|o| o.label.clone()))
+                    .collect::<Result<Vec<_>>>()
+                    .with_context(|| format!("question {}", index + 1))?;
+                Ok(QuestionAnswer {
+                    selected,
+                    comment: answer.comment,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Checked again against the request as it is now; nothing is sent
+        // when it no longer fits.
+        let answers = self
+            .service
+            .answer_pending_questions(id.clone(), request.request_id.clone(), answers)
+            .await?;
+        let given: Vec<Value> = request
+            .questions
+            .iter()
+            .zip(&answers)
+            .map(|(question, answer)| {
+                json!({
+                    "question": question.question,
+                    "selected": answer.selected,
+                    "comment": answer.comment,
+                })
+            })
+            .collect();
+        Ok(ToolOutcome {
+            output: json!({
+                "conversation_id": id,
+                "status": "answered; the agent continues",
+                "answers": given,
+            })
+            .to_string(),
+            effects: vec![ToolEffect::Read(id.clone()), ToolEffect::Touched(id)],
         })
     }
 
@@ -325,6 +462,41 @@ impl VoiceTools {
             ) => "running".into(),
         }
     }
+}
+
+/// An open question round as the model reads it: options numbered from 1,
+/// the way `answer_question` accepts them.
+fn question_round_json(request: &UserQuestionRequest) -> Value {
+    let questions: Vec<Value> = request
+        .questions
+        .iter()
+        .enumerate()
+        .map(|(index, question)| {
+            let options: Vec<Value> = question
+                .options
+                .iter()
+                .enumerate()
+                .map(|(number, option)| {
+                    let mut value = json!({ "number": number + 1, "label": option.label });
+                    if !option.description.is_empty() {
+                        value["description"] = json!(option.description);
+                    }
+                    value
+                })
+                .collect();
+            let mut value = json!({
+                "number": index + 1,
+                "question": question.question,
+                "choose": if question.multi_select { "one or more" } else { "one" },
+                "options": options,
+            });
+            if !question.header.is_empty() {
+                value["topic"] = json!(question.header);
+            }
+            value
+        })
+        .collect();
+    json!({ "request_id": request.request_id, "questions": questions })
 }
 
 /// One exchange: a user message and the agent's last text before the next
