@@ -771,7 +771,9 @@ impl MainScreen {
                     // Persist the edit anchor alongside the text so the editing
                     // banner/truncated view can be restored on reconnect.
                     let editing = self.input_area.read(cx).editing();
-                    self.save_draft_for_session(&session_id, content, attachments, editing, cx);
+                    if let Some(gpui) = cx.try_global::<Gpui>() {
+                        gpui.queue_draft(&session_id, content, attachments.clone(), editing);
+                    }
                     self.report_user_activity(session_id, cx);
                 }
             }
@@ -815,7 +817,7 @@ impl MainScreen {
                 cx.notify();
             }
             InputAreaEvent::ClearDraftRequested => {
-                // Clear draft immediately and synchronously
+                // A pending clear also hides the stored draft on a quick switch.
                 if let Some(session_id) = &self.current_session_id
                     && let Some(gpui) = cx.try_global::<Gpui>()
                 {
@@ -1708,8 +1710,7 @@ impl Render for MainScreen {
             .try_global::<Gpui>()
             .is_some_and(|g| g.chat_sessions_loaded());
         let (
-            sessions,
-            session_lifecycles,
+            listing,
             current_session_id,
             current_activity_state,
             current_model,
@@ -1724,8 +1725,14 @@ impl Render for MainScreen {
             current_builtin_tools,
         ) = if let Some(gpui) = cx.try_global::<Gpui>() {
             (
-                gpui.get_chat_sessions(),
-                gpui.get_session_lifecycles(),
+                {
+                    let sessions = gpui.chat_sessions.lock().unwrap();
+                    let lifecycles = gpui.session_lifecycles.lock().unwrap();
+                    (*sessions != self.sessions
+                        || *lifecycles != self.session_lifecycles
+                        || sessions_loaded && !self.sidebar_sessions_synced)
+                        .then(|| (sessions.clone(), lifecycles.clone()))
+                },
                 gpui.get_current_session_id(),
                 gpui.current_session_activity_state.lock().unwrap().clone(),
                 gpui.get_current_model(),
@@ -1741,8 +1748,7 @@ impl Render for MainScreen {
             )
         } else {
             (
-                Vec::new(),
-                HashMap::new(),
+                None,
                 None,
                 None,
                 None,
@@ -1768,32 +1774,21 @@ impl Render for MainScreen {
             sidebar.set_persisted_projects(persisted_projects, cx);
         });
 
-        // Update project sidebar if needed
-        if self.sessions != sessions
-            || self.session_lifecycles != session_lifecycles
-            || self.current_session_id != current_session_id
-            || (sessions_loaded && !self.sidebar_sessions_synced)
-        {
+        if let Some((sessions, lifecycles)) = listing {
             self.sidebar_sessions_synced = sessions_loaded;
-            let previous_session_id = self.current_session_id.clone();
             self.sessions = sessions.clone();
-            self.session_lifecycles = session_lifecycles.clone();
-            self.current_session_id = current_session_id.clone();
-
+            self.session_lifecycles = lifecycles.clone();
             self.project_sidebar.update(cx, |sidebar, cx| {
-                sidebar.update_sessions(sessions.clone(), session_lifecycles, sessions_loaded, cx);
+                sidebar.update_sessions(sessions, lifecycles, sessions_loaded, cx);
+            });
+        }
+        if self.current_session_id != current_session_id {
+            let previous =
+                std::mem::replace(&mut self.current_session_id, current_session_id.clone());
+            self.project_sidebar.update(cx, |sidebar, cx| {
                 sidebar.set_selected_session(current_session_id.clone(), cx);
             });
-
-            // Handle session change: load draft for new session
-            if previous_session_id != current_session_id {
-                self.handle_session_change(
-                    previous_session_id,
-                    current_session_id.clone(),
-                    window,
-                    cx,
-                );
-            }
+            self.handle_session_change(previous, current_session_id.clone(), window, cx);
         }
 
         let session_name = current_session_id

@@ -17,6 +17,7 @@ use gpui_kit::{
     px,
 };
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 impl InputArea {
     /// The draft's line comments, in the order they were made.
@@ -38,13 +39,13 @@ impl InputArea {
         {
             Some(ix) => ix,
             None => {
-                self.attachments.push(DraftAttachment::LineComments {
+                Arc::make_mut(&mut self.attachments).push(DraftAttachment::LineComments {
                     comments: Vec::new(),
                 });
                 self.attachments.len() - 1
             }
         };
-        match &mut self.attachments[ix] {
+        match &mut Arc::make_mut(&mut self.attachments)[ix] {
             DraftAttachment::LineComments { comments } => comments,
             _ => unreachable!("position matched a LineComments attachment"),
         }
@@ -75,7 +76,7 @@ impl InputArea {
 
     /// Drop an empty comment list, save the draft and tell the panel.
     fn comments_changed(&mut self, cx: &mut Context<Self>) {
-        self.attachments.retain(
+        Arc::make_mut(&mut self.attachments).retain(
             |a| !matches!(a, DraftAttachment::LineComments { comments } if comments.is_empty()),
         );
         if self.comments().is_empty() {

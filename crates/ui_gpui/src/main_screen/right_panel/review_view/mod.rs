@@ -44,7 +44,7 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::select::SelectState;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, Subscription,
-    Task, Window, div, list, prelude::*,
+    Task, Window, div, prelude::*,
 };
 use listing::{BaseOption, ModeOption};
 use std::collections::HashMap;
@@ -480,20 +480,7 @@ impl Render for ReviewView {
                 cx,
             ),
             _ => {
-                let list = list(
-                    self.list.list_state.clone(),
-                    cx.processor(|this: &mut Self, ix: usize, window, cx| {
-                        code_body::render_row(this, ix, window, cx)
-                    }),
-                )
-                .size_full();
-                let code = div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(list)
-                    .children(code_body::render_sticky_header(self, cx));
+                let code = code_body::render_list(self, window, cx);
                 div()
                     .flex_1()
                     .min_h_0()

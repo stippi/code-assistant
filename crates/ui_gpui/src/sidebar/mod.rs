@@ -78,6 +78,7 @@ pub struct SessionSidebar {
     items: HashMap<String, Entity<SessionListItem>>,
     /// Unsettled sessions in display order.
     inbox: Vec<Entity<SessionListItem>>,
+    inbox_list: gpui_kit::ListState,
     /// Stored inbox order: session ids, as the user arranged them.
     inbox_order: Vec<String>,
     /// Project folders in display order, "No project" last.
@@ -123,6 +124,8 @@ impl SessionSidebar {
             lifecycles: HashMap::new(),
             items: HashMap::new(),
             inbox: Vec::new(),
+            inbox_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(128.))
+                .measure_all(),
             inbox_order: settings.inbox_order,
             folders: Vec::new(),
             view: settings.view,
@@ -167,6 +170,35 @@ impl SessionSidebar {
         self.lifecycles = lifecycles;
         self.sync_items(cx);
         self.relayout(cx);
+    }
+
+    /// A metadata event normally changes one existing row. New sessions
+    /// still need the full listing to pick up their lifecycle and subscriptions.
+    pub(crate) fn update_metadata(
+        &mut self,
+        metadata: &ChatMetadata,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(row) = self.items.get(&metadata.id) else {
+            return false;
+        };
+        let Some(old) = self.sessions.iter_mut().find(|s| s.id == metadata.id) else {
+            return false;
+        };
+        if old != metadata {
+            let regroup = old.created_at != metadata.created_at
+                || old.initial_project != metadata.initial_project;
+            let reorder = old.updated_at != metadata.updated_at;
+            *old = metadata.clone();
+            row.update(cx, |item, cx| item.update_metadata(metadata.clone(), cx));
+            if regroup {
+                self.relayout(cx);
+            } else if reorder {
+                self.relayout_folders(cx);
+                cx.notify();
+            }
+        }
+        true
     }
 
     /// One session's lifecycle changed (visited, settled, un-settled).
@@ -264,11 +296,19 @@ impl SessionSidebar {
             let order = self.inbox_order.clone();
             crate::update_ui_settings(cx, |settings| settings.sidebar.inbox_order = order);
         }
-        self.inbox = self
+        let inbox: Vec<_> = self
             .inbox_order
             .iter()
             .filter_map(|id| self.items.get(id).cloned())
             .collect();
+        if self.inbox != inbox {
+            let top = self.inbox_list.logical_scroll_top();
+            self.inbox_list.reset(inbox.len());
+            if top.item_ix < inbox.len() {
+                self.inbox_list.scroll_to(top);
+            }
+            self.inbox = inbox;
+        }
 
         self.relayout_folders(cx);
         cx.notify();
@@ -309,13 +349,17 @@ impl SessionSidebar {
     }
 
     pub fn set_selected_session(&mut self, session_id: Option<String>, cx: &mut Context<Self>) {
-        self.selected_session_id = session_id.clone();
-        for item in self.items.values() {
-            item.update(cx, |item, cx| {
-                let selected = session_id.as_deref() == Some(&item.metadata.id);
-                item.update_selection(selected, cx);
-            });
+        if self.selected_session_id == session_id {
+            return;
         }
+        for id in self.selected_session_id.iter().chain(session_id.iter()) {
+            if let Some(item) = self.items.get(id) {
+                item.update(cx, |item, cx| {
+                    item.update_selection(Some(id) == session_id.as_ref(), cx)
+                });
+            }
+        }
+        self.selected_session_id = session_id;
     }
 
     pub fn update_single_session_activity_state(
@@ -565,15 +609,7 @@ impl SessionSidebar {
             )
     }
 
-    fn render_inbox(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if !self.inbox.is_empty() {
-            return self
-                .inbox
-                .iter()
-                .enumerate()
-                .map(|(index, item)| self.render_inbox_row(index, item, cx))
-                .collect();
-        }
+    fn render_empty_inbox(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.sessions.is_empty() {
             return vec![render_hint("No sessions yet", cx).into_any_element()];
         }
@@ -744,9 +780,29 @@ impl Focusable for SessionSidebar {
 
 impl Render for SessionSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let children = match self.view {
-            SidebarView::Inbox => self.render_inbox(cx),
-            SidebarView::Projects => self.render_folders(cx),
+        let body = div().id("chat-items").px(px(12.)).py(px(6.)).size_full();
+        let body = if self.view == SidebarView::Inbox && !self.inbox.is_empty() {
+            body.child(
+                gpui_kit::list(
+                    self.inbox_list.clone(),
+                    cx.processor(|this: &mut Self, ix: usize, _, cx| {
+                        this.render_inbox_row(ix, &this.inbox[ix], cx)
+                    }),
+                )
+                .size_full(),
+            )
+            .vertical_scrollbar(&self.inbox_list)
+            .into_any_element()
+        } else {
+            let children = match self.view {
+                SidebarView::Inbox => self.render_empty_inbox(cx),
+                SidebarView::Projects => self.render_folders(cx),
+            };
+            body.overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .children(children)
+                .into_any_element()
         };
         div()
             .id("chat-sidebar")
@@ -759,19 +815,6 @@ impl Render for SessionSidebar {
             .flex()
             .flex_col()
             .child(self.render_header(window, cx))
-            .child(
-                div().flex_1().min_h(px(0.)).w_full().child(
-                    div()
-                        .id("chat-items")
-                        .px(px(12.))
-                        .py(px(6.))
-                        .w_full()
-                        .h_full()
-                        .overflow_y_scrollbar()
-                        .flex()
-                        .flex_col()
-                        .children(children),
-                ),
-            )
+            .child(div().flex_1().min_h_0().w_full().child(body))
     }
 }

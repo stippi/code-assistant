@@ -66,6 +66,33 @@ fn a_draft_stays_while_its_reads_fail(cx: &mut TestAppContext) {
     assert_eq!(test.input_text(), "typed before");
 }
 
+#[gpui_kit::test]
+fn pending_attachments_are_readable_and_a_clear_beats_the_timer(cx: &mut TestAppContext) {
+    use code_assistant_core::persistence::DraftAttachment;
+    let mut test = MainScreenTest::new(cx);
+    test.view_session("a");
+    let attachments = vec![DraftAttachment::Text {
+        content: "attached".into(),
+    }];
+    for text in ["one", "two"] {
+        test.gpui
+            .save_draft_for_session("a", text, &attachments, None);
+    }
+    test.cx.run_until_parked();
+    assert!(test.stores.drafts.stored("a").is_none());
+    let latest = test.gpui.load_draft_for_session("a").unwrap();
+    assert_eq!(latest.message, "two");
+    assert_eq!(latest.attachments, attachments);
+    test.gpui.flush_drafts();
+    assert_eq!(test.stores.drafts.stored("a"), Some(latest));
+    test.gpui
+        .save_draft_for_session("a", "three", &attachments, None);
+    test.gpui.clear_draft_for_session("a");
+    assert!(test.gpui.load_draft_for_session("a").is_none());
+    test.settle();
+    assert!(test.stores.drafts.stored("a").is_none());
+}
+
 // --- Returned messages ----------------------------------------------------
 
 fn returned(text: &str) -> UiEvent {

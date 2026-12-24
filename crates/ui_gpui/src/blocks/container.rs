@@ -254,6 +254,14 @@ impl MessageContainer {
         format!("{role}: {}", text.join(" "))
     }
 
+    pub(crate) fn for_each_tool(&self, cx: &gpui_kit::App, mut visit: impl FnMut(&str)) {
+        for element in self.elements.lock().unwrap().iter() {
+            if let Some(tool) = element.read(cx).block.as_tool() {
+                visit(&tool.id);
+            }
+        }
+    }
+
     /// The tool block `tool_id`, if this container has it, for assertions.
     #[cfg(test)]
     pub(crate) fn tool_block(&self, tool_id: &str, cx: &gpui_kit::App) -> Option<ToolUseBlock> {
@@ -889,8 +897,8 @@ impl MessageContainer {
             let mut param_added = false;
 
             element.update(cx, |view, cx| {
-                if let Some(tool) = view.block_mut().as_tool_mut()
-                    && tool.id == tool_id
+                if view.block.as_tool().is_some_and(|tool| tool.id == tool_id)
+                    && let Some(tool) = view.block_mut().as_tool_mut()
                 {
                     tool_found = true;
                     trace!(
@@ -1000,8 +1008,8 @@ impl MessageContainer {
         for element in elements.iter().rev() {
             let mut found = false;
             element.update(cx, |view, cx| {
-                if let Some(tool) = view.block_mut().as_tool_mut()
-                    && tool.id == tool_id
+                if view.block.as_tool().is_some_and(|tool| tool.id == tool_id)
+                    && let Some(tool) = view.block_mut().as_tool_mut()
                 {
                     for param in tool.parameters.iter_mut() {
                         if param.name == name {
@@ -1040,9 +1048,7 @@ impl MessageContainer {
         // Find the tool and mark it as completed
         for element in elements.iter() {
             cx.update_entity(element, |block_view, cx| {
-                if let Some(tool_block) = block_view.block_mut().as_tool_mut()
-                    && tool_block.id == id
-                {
+                if block_view.block.as_tool().is_some_and(|tool| tool.id == id) {
                     block_view.set_generating(false); // Mark as completed (not generating)
                     cx.notify(); // Trigger re-render to show virtual parameters
                 }
@@ -1065,8 +1071,11 @@ impl MessageContainer {
         // Find the tool and append the output chunk
         for element in elements.iter() {
             cx.update_entity(element, |block_view, cx| {
-                if let Some(tool_block) = block_view.block_mut().as_tool_mut()
-                    && tool_block.id == tool_id
+                if block_view
+                    .block
+                    .as_tool()
+                    .is_some_and(|tool| tool.id == tool_id)
+                    && let Some(tool_block) = block_view.block_mut().as_tool_mut()
                 {
                     found = true;
                     // Append to existing output or create new output

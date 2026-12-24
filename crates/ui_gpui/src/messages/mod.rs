@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use scroll::{
-    ANIMATION_FRAME_MS, ANIMATION_IDLE_MS, DAMPING_C, EDGE_SCROLL_FRAME_MS, MIN_DISTANCE_TO_STOP,
-    MIN_SPEED_TO_STOP, SPRING_K, edge_scroll_velocity,
+    ANIMATION_FRAME_MS, DAMPING_C, EDGE_SCROLL_FRAME_MS, MIN_DISTANCE_TO_STOP, MIN_SPEED_TO_STOP,
+    SPRING_K, edge_scroll_velocity,
 };
 
 use super::blocks::MessageContainer;
@@ -90,17 +90,14 @@ pub struct MessagesView {
     pub follow_tail: bool,
 
     // -- Smooth-scroll animation state --
-    /// Running animation task. Dropping it cancels the animation.
-    smooth_scroll_task: Option<Task<()>>,
+    /// Spring velocity in pixels per simulation step.
+    velocity: f32,
+    last_step: Option<Instant>,
     /// Short-lived task that remeasures list rows after markdown parsing catches up.
     height_cache_refresh_task: Option<Task<()>>,
-    /// Shared flag read by the animation loop — set to `false` to request stop.
-    animation_active: Rc<Cell<bool>>,
-    /// The pixel offset we last wrote via the animation loop. Kept in sync
-    /// so the animation can track its own state across frames.
-    last_animation_offset: Rc<Cell<f32>>,
+    animation_active: bool,
     /// Task that ticks the braille spinner animation.
-    _spinner_task: Option<Task<()>>,
+    spinner_task: Option<Task<()>>,
     /// The viewed session's wakeups still to fire, soonest first; shown
     /// below the transcript while the agent is not running.
     armed_wakeups: Vec<ArmedWakeupInfo>,
@@ -162,37 +159,7 @@ impl MessagesView {
         // history rows above the viewport and remap the visual scroll offset.
         let list_state = ListState::new(initial_count, ListAlignment::Top, px(1024.)).measure_all();
 
-        let animation_active: Rc<Cell<bool>> = Rc::new(Cell::new(false));
-        let last_animation_offset: Rc<Cell<f32>> = Rc::new(Cell::new(0.0));
-
-        // Install scroll handler to detect manual user scrolling.
-        scroll::install_scroll_handler(&list_state, &animation_active, cx);
-
-        // Spawn a periodic task that triggers a repaint every 80ms while the
-        // activity indicator is visible. This drives the braille spinner.
-        let activity_for_tick = activity_state.clone();
-
-        let spinner_task = cx.spawn(async move |weak_entity, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                // Only notify when there's an active activity state
-                let should_tick = activity_for_tick
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .is_some_and(|s| !matches!(s, SessionActivityState::Idle));
-                if should_tick {
-                    let ok = weak_entity.update(cx, |_this, cx| {
-                        cx.notify();
-                    });
-                    if ok.is_err() {
-                        break;
-                    }
-                }
-            }
-        });
+        scroll::install_scroll_handler(&list_state, cx);
 
         Self {
             message_queue,
@@ -204,11 +171,11 @@ impl MessagesView {
             focus_handle: cx.focus_handle(),
             list_state,
             follow_tail: true,
-            smooth_scroll_task: None,
+            velocity: 0.,
+            last_step: None,
             height_cache_refresh_task: None,
-            animation_active,
-            last_animation_offset,
-            _spinner_task: Some(spinner_task),
+            animation_active: false,
+            spinner_task: None,
             armed_wakeups: Vec::new(),
             active_monitors: Vec::new(),
             wakeup_refresh_task: None,
@@ -469,28 +436,9 @@ impl MessagesView {
 
     /// Stop any running smooth-scroll animation.
     fn stop_animation(&mut self) {
-        self.animation_active.set(false);
-        self.smooth_scroll_task = None;
-    }
-
-    fn remeasure_preserving_anchor(&self) {
-        let count = self.list_state.item_count();
-        if count == 0 {
-            return;
-        }
-
-        if self.follow_tail {
-            // A following session stays pinned to the bottom across remeasures
-            // (e.g. markdown reflow settling after a restore). Anchor past the
-            // last item so the layout re-reveals the true bottom.
-            self.list_state.reset(count);
-            self.list_state.scroll_to_end();
-            return;
-        }
-
-        let anchor = self.list_state.logical_scroll_top();
-        self.list_state.reset(count);
-        self.list_state.scroll_to(anchor);
+        self.animation_active = false;
+        self.last_step = None;
+        self.velocity = 0.;
     }
 
     fn schedule_height_cache_refresh(&mut self, cx: &mut Context<Self>) {
@@ -503,7 +451,9 @@ impl MessagesView {
                     .await;
 
                 let ok = weak_entity.update(cx, |this, cx| {
-                    this.remeasure_preserving_anchor();
+                    // Layout measures visible rows again. Resetting here
+                    // invalidates every off-screen row on each timer tick.
+                    this.keep_tail_in_view();
                     cx.notify();
                 });
                 if ok.is_err() {
@@ -515,156 +465,48 @@ impl MessagesView {
         self.height_cache_refresh_task = Some(task);
     }
 
-    /// Ensure the spring animation task is running. If it's already running
-    /// the task will naturally pick up the new target (always: scroll to bottom).
     fn ensure_animation_running(&mut self) {
-        if self.animation_active.get() {
-            // Already running — it will keep chasing the bottom.
-            return;
-        }
-        // Flag for restart. Clear the old (completed) task so the render
-        // check `animation_active && smooth_scroll_task.is_none()` will
-        // trigger a new spawn.
-        self.animation_active.set(true);
-        self.smooth_scroll_task = None;
+        self.animation_active = true;
     }
 
-    /// Actually spawn the animation task. Must be called with a `Context<Self>`.
-    ///
-    /// The animation loop has two phases:
-    /// 1. **Active**: spring-damper physics scrolling toward the bottom.
-    /// 2. **Idle**: we've converged to the bottom. Instead of stopping, we
-    ///    keep polling at a lower rate. If new content pushes the bottom
-    ///    further away, we seamlessly resume the spring animation. After
-    ///    `ANIMATION_IDLE_MS` of idling without new movement, we shut down.
-    ///    (A new `scroll_to_bottom()` call will restart us.)
-    fn spawn_animation_task(&mut self, cx: &mut Context<Self>) {
-        // Cancel any prior task.
-        self.smooth_scroll_task = None;
-
-        if !self.animation_active.get() {
+    /// Advance the spring on display frames. The first frame lays out new
+    /// content before we read the target. Bound catch-up after a stall.
+    fn advance_scroll(&mut self, window: &mut Window) {
+        if !self.animation_active {
             return;
         }
-
-        let list_state = self.list_state.clone();
-        let active = self.animation_active.clone();
-        let last_offset = self.last_animation_offset.clone();
-
-        let task = cx.spawn(async move |weak_entity, cx| {
-            let mut velocity: f32 = 0.0;
-            let mut idle_elapsed_ms: u64 = 0;
-
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(ANIMATION_FRAME_MS))
-                    .await;
-
-                if !active.get() {
-                    break;
-                }
-
-                // Compute current position (negative) and target.
-                let current_offset: f32 = list_state.scroll_px_offset_for_scrollbar().y.into();
-
-                let max: f32 = list_state.max_offset_for_scrollbar().y.into();
-
-                // Safety: if max_offset is tiny or zero, the list likely has many
-                // unmeasured items. Using set_offset_from_scrollbar in this state
-                // would scroll to a wrong position. Fall back to reveal_item.
-                if max < 100.0 {
-                    let count = list_state.item_count();
-                    if count > 0 {
-                        list_state.scroll_to_reveal_item(count - 1);
+        let now = Instant::now();
+        if let Some(last) = self.last_step {
+            let elapsed = now.duration_since(last).as_secs_f32();
+            let step = ANIMATION_FRAME_MS as f32 / 1000.;
+            let steps = ((elapsed / step) as u32).min(8);
+            if steps > 0 {
+                self.last_step = Some(now - Duration::from_secs_f32(elapsed % step));
+                let max: f32 = self.list_state.max_offset_for_scrollbar().y.into();
+                let mut y: f32 = self.list_state.scroll_px_offset_for_scrollbar().y.into();
+                for _ in 0..steps {
+                    let distance = y + max;
+                    self.velocity -= SPRING_K * distance + DAMPING_C * self.velocity;
+                    if max < 100.
+                        || distance.abs() < MIN_DISTANCE_TO_STOP
+                            && self.velocity.abs() < MIN_SPEED_TO_STOP
+                        || distance * (distance + self.velocity) <= 0.
+                    {
+                        self.stop_animation();
+                        self.scroll_to_bottom_instant();
+                        return;
                     }
-                    let _ = weak_entity.update(cx, |_this, cx| {
-                        cx.notify();
-                    });
-                    idle_elapsed_ms += ANIMATION_FRAME_MS;
-                    if idle_elapsed_ms >= ANIMATION_IDLE_MS {
-                        break;
-                    }
-                    continue;
+                    y += self.velocity;
                 }
-
-                // Target offset is -max (fully scrolled to bottom). The
-                // scrollbar API returns offset.y as negative.
-                let target: f32 = -max;
-
-                // displacement > 0 means we're above the target (need to scroll down).
-                let displacement = current_offset - target;
-
-                if displacement.abs() < MIN_DISTANCE_TO_STOP && velocity.abs() < MIN_SPEED_TO_STOP {
-                    // We've converged. Snap to exact bottom and enter idle phase.
-                    if displacement.abs() > 0.01 {
-                        // set_offset_from_scrollbar expects negative y (same
-                        // convention as scroll_px_offset_for_scrollbar).
-                        list_state.set_offset_from_scrollbar(gpui_kit::Point {
-                            x: px(0.),
-                            y: px(-max.round()),
-                        });
-                        last_offset.set(-max.round());
-                        let _ = weak_entity.update(cx, |_this, cx| {
-                            cx.notify();
-                        });
-                    }
-
-                    velocity = 0.0;
-                    idle_elapsed_ms += ANIMATION_FRAME_MS;
-
-                    if idle_elapsed_ms >= ANIMATION_IDLE_MS {
-                        // Idle timeout — shut down. Will be restarted by
-                        // the next scroll_to_bottom() call.
-                        break;
-                    }
-                    continue;
-                }
-
-                // We have work to do — reset idle timer.
-                idle_elapsed_ms = 0;
-
-                // Spring-damper physics.
-                let spring_force = -SPRING_K * displacement;
-                let damping_force = -DAMPING_C * velocity;
-                velocity += spring_force + damping_force;
-
-                let mut delta = velocity;
-
-                // Prevent overshooting past the target.
-                if displacement.abs() > f32::EPSILON {
-                    let new_offset = current_offset + delta;
-                    let new_displacement = new_offset - target;
-                    if new_displacement.signum() != displacement.signum() {
-                        // Would overshoot — clamp to exactly the target.
-                        delta = -displacement;
-                    }
-                }
-                if delta.abs() > displacement.abs() {
-                    delta = -displacement;
-                }
-
-                // new_y is the new scroll offset (negative, like
-                // scroll_px_offset_for_scrollbar returns).
-                // set_offset_from_scrollbar expects this same sign convention.
-                let new_y = current_offset + delta;
-                list_state.set_offset_from_scrollbar(gpui_kit::Point {
+                self.list_state.set_offset_from_scrollbar(gpui_kit::Point {
                     x: px(0.),
-                    y: px(new_y.min(0.0)),
+                    y: px(y.min(0.)),
                 });
-                last_offset.set(new_y);
-
-                // Request repaint.
-                let ok = weak_entity.update(cx, |_this, cx| {
-                    cx.notify();
-                });
-                if ok.is_err() {
-                    break;
-                }
             }
-
-            active.set(false);
-        });
-
-        self.smooth_scroll_task = Some(task);
+        } else {
+            self.last_step = Some(now);
+        }
+        window.request_animation_frame();
     }
 
     /// Force-enable follow_tail and kick off smooth scrolling.
@@ -878,7 +720,7 @@ impl MessagesView {
     /// animated.
     #[cfg(test)]
     pub(crate) fn scroll_state(&self) -> (bool, bool) {
-        (self.follow_tail, self.animation_active.get())
+        (self.follow_tail, self.animation_active)
     }
 
     /// Update the pending message for the current session
@@ -960,6 +802,8 @@ impl Render for MessagesView {
         // message list.
         let has_session = self.current_session_id.lock().unwrap().is_some();
         if !has_session {
+            self.stop_animation();
+            self.spinner_task = None;
             return div()
                 .id("messages")
                 .flex()
@@ -1006,6 +850,10 @@ impl Render for MessagesView {
                         | SessionActivityState::Retrying { .. }
                 )
             });
+
+        if !has_activity {
+            self.spinner_task = None;
+        }
 
         // Wakeups still to fire, while nothing else shows that the session
         // goes on. (Running monitors show above the input.)
@@ -1061,7 +909,18 @@ impl Render for MessagesView {
                 } else if index == wakeups_index && has_wakeups {
                     activity_indicator::render_armed_wakeups(this, cx)
                 } else {
-                    // Activity indicator (last item)
+                    // Only schedule another tick when the list draws this row.
+                    if this.spinner_task.is_none() {
+                        this.spinner_task = Some(cx.spawn(async move |view, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(80))
+                                .await;
+                            let _ = view.update(cx, |view, cx| {
+                                view.spinner_task = None;
+                                cx.notify();
+                            });
+                        }));
+                    }
                     activity_indicator::render_activity_indicator(this, cx)
                 };
                 let scale = cx.theme().font_size / px(16.0);
@@ -1083,9 +942,9 @@ impl Render for MessagesView {
             }),
         )
         .flex_grow(1.0)
-        // As wide as the window, whatever the sidebars leave of it: see the
+        // At least as wide as the window, whatever the sidebars leave of it: see the
         // `messages` container below.
-        .w(window.viewport_size().width);
+        .w(crate::shared::list_width(window));
         let message_list =
             frame_profile::timed(frame_profile::LIST, message_list.into_any_element());
 
@@ -1106,11 +965,7 @@ impl Render for MessagesView {
             tracing::trace!("ListState count sync: {} → {}", current_count, item_count);
         }
 
-        // If the animation flag was set but the task hasn't been spawned yet,
-        // spawn it now (we need a Context<Self> to call cx.spawn).
-        if self.animation_active.get() && self.smooth_scroll_task.is_none() {
-            self.spawn_animation_task(cx);
-        }
+        self.advance_scroll(window);
 
         let show_scroll_button = !self.follow_tail && total_items > 0;
         // Decided after layout (see on_children_prepainted below), when the
@@ -1185,7 +1040,7 @@ impl Render for MessagesView {
             .flex_col()
             .items_center()
             .size_full()
-            // The list below is laid out as wide as the window and centered
+            // The list below spans at least the window width and is centered
             // here, so a sidebar opening, closing or being resized changes
             // what this container shows of the list, not the list's width.
             // A width change makes the list (a `measure_all` list) measure
@@ -1589,7 +1444,7 @@ mod tests {
                 view.activate_follow_tail();
                 assert!(view.follow_tail);
                 // Animation should be flagged
-                assert!(view.animation_active.get());
+                assert!(view.animation_active);
             })
             .unwrap();
     }
@@ -1611,7 +1466,7 @@ mod tests {
             .update(cx, |view, _, _| {
                 view.scroll_to_bottom();
                 // Animation should NOT be active because there are no items
-                assert!(!view.animation_active.get());
+                assert!(!view.animation_active);
             })
             .unwrap();
     }
@@ -1633,10 +1488,10 @@ mod tests {
             .update(cx, |view, _, cx| {
                 view.messages_spliced(0, 5, cx);
                 view.ensure_animation_running();
-                assert!(view.animation_active.get());
+                assert!(view.animation_active);
                 view.stop_animation();
-                assert!(!view.animation_active.get());
-                assert!(view.smooth_scroll_task.is_none());
+                assert!(!view.animation_active);
+                assert!(view.last_step.is_none());
             })
             .unwrap();
     }
@@ -1713,7 +1568,7 @@ mod tests {
                 assert!(view.follow_tail);
                 view.messages_spliced(0, 3, cx);
                 // Animation should be flagged because follow_tail is true
-                assert!(view.animation_active.get());
+                assert!(view.animation_active);
             })
             .unwrap();
     }
@@ -1736,7 +1591,7 @@ mod tests {
                 view.follow_tail = false;
                 view.messages_spliced(0, 3, cx);
                 // Animation should NOT be triggered because follow_tail is false
-                assert!(!view.animation_active.get());
+                assert!(!view.animation_active);
             })
             .unwrap();
     }

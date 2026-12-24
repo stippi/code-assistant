@@ -22,6 +22,9 @@ impl Gpui {
             return;
         };
         let gpui = self.clone();
+        let Some(executor) = self.background_executor.lock().unwrap().clone() else {
+            return;
+        };
         self.dispatch(async move {
             let mut subscription = service.subscribe();
             debug!("Event bridge started");
@@ -31,6 +34,12 @@ impl Gpui {
                 warn!("Failed to fetch the MCP server states: {e:#}");
             }
             loop {
+                // Pace this producer only. Commands and the foreground
+                // thread must always be able to enqueue a control event.
+                // The core broadcast is bounded and resyncs on lag below.
+                while gpui.event_receiver.len() >= 512 {
+                    executor.timer(std::time::Duration::from_millis(4)).await;
+                }
                 match subscription.recv().await {
                     Ok(event) => gpui.handle_stream_event(event).await,
                     Err(StreamError::Lagged { missed }) => {

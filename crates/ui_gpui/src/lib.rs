@@ -135,6 +135,7 @@ pub struct RepoReviewData {
 #[derive(Clone)]
 pub struct Gpui {
     message_queue: Arc<Mutex<Vec<Entity<MessageContainer>>>>,
+    transcript_index: Arc<Mutex<app::event_loop::TranscriptIndex>>,
     plan_state: Arc<Mutex<Option<PlanState>>>,
     event_sender: async_channel::Sender<UiEvent>,
     event_receiver: async_channel::Receiver<UiEvent>,
@@ -166,6 +167,7 @@ pub struct Gpui {
     // Injected persistence, and the draft text cache in front of it
     stores: stores::Stores,
     session_drafts: Arc<Mutex<HashMap<String, String>>>,
+    draft_writes: Arc<app::drafts::DraftWrites>,
 
     // Error state management
     current_error: Arc<Mutex<Option<String>>>,
@@ -418,6 +420,7 @@ impl Gpui {
     fn notify_messages_appended(&self, old_len: usize, cx: &mut gpui_kit::AsyncApp) {
         let new_len = self.message_queue.lock().unwrap().len();
         if new_len != old_len {
+            self.index_messages(old_len, cx);
             self.update_messages_view(cx, |view, cx| {
                 view.messages_spliced(old_len, new_len, cx);
                 cx.notify();
@@ -431,6 +434,7 @@ impl Gpui {
     /// same-session resync (stream lag, file-watcher refresh, structural edit)
     /// freezes the visible offset instead of jumping to the bottom.
     fn notify_messages_reset(&self, cx: &mut gpui_kit::AsyncApp) {
+        self.index_messages(0, cx);
         let new_len = self.message_queue.lock().unwrap().len();
         let session_id = self.current_session_id.lock().unwrap().clone();
         self.update_messages_view(cx, |view, cx| {
@@ -462,6 +466,7 @@ impl Gpui {
         queue.retain(|container| cx.update_entity(container, |c, _cx| !c.is_empty()));
         let new_len = queue.len();
         drop(queue);
+        self.index_messages(0, cx);
 
         if new_len != old_len {
             // Full reset since items may have been removed from arbitrary positions.
@@ -491,6 +496,7 @@ impl Gpui {
     fn clear_current_session_state(&self) {
         *self.current_session_id.lock().unwrap() = None;
         self.message_queue.lock().unwrap().clear();
+        *self.transcript_index.lock().unwrap() = Default::default();
         *self.current_session_activity_state.lock().unwrap() = None;
         *self.current_error.lock().unwrap() = None;
         *self.answer_notice.lock().unwrap() = None;
@@ -559,6 +565,7 @@ impl Gpui {
 
         Self {
             message_queue,
+            transcript_index: Default::default(),
             plan_state,
             event_sender,
             event_receiver,
@@ -581,6 +588,7 @@ impl Gpui {
             ))),
             stores,
             session_drafts: Arc::new(Mutex::new(HashMap::new())),
+            draft_writes: Default::default(),
 
             // Error state management
             current_error: Arc::new(Mutex::new(None)),
@@ -751,11 +759,13 @@ impl Gpui {
                 let settings = cx
                     .try_global::<UiSettingsGlobal>()
                     .map(|global| global.0.clone());
-                let ui_state_writes = cx.global::<Gpui>().ui_state.lock().unwrap().take_dirty();
+                let gpui = cx.global::<Gpui>().clone();
+                let ui_state_writes = gpui.ui_state.lock().unwrap().take_dirty();
                 async move {
                     if let Some(settings) = settings {
                         settings.save();
                     }
+                    gpui.flush_drafts();
                     ui_state_writes.write();
                 }
             })

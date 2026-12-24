@@ -7,7 +7,34 @@
 use super::super::Gpui;
 use code_assistant_core::persistence::{DraftAttachment, MessageEdit, SessionDraft};
 use code_assistant_core::ui::UiEvent;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tracing::warn;
+
+struct PendingDraft {
+    message: String,
+    attachments: Arc<Vec<DraftAttachment>>,
+    editing: Option<MessageEdit>,
+}
+
+impl PendingDraft {
+    fn snapshot(&self, session_id: &str) -> SessionDraft {
+        SessionDraft {
+            session_id: session_id.to_owned(),
+            message: self.message.clone(),
+            attachments: self.attachments.as_ref().clone(),
+            editing: self.editing,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DraftWrites {
+    pending: Mutex<HashMap<String, Arc<PendingDraft>>>,
+    // Serializes disk operations only. Typing never takes this lock.
+    writer: Mutex<()>,
+    failed: Mutex<HashMap<String, Arc<PendingDraft>>>,
+}
 
 /// `returned` in front of `typed`, with a blank line between them.
 pub(crate) fn join_drafts(returned: &str, typed: &str) -> String {
@@ -84,97 +111,149 @@ impl Gpui {
         attachments: &[DraftAttachment],
         editing: Option<MessageEdit>,
     ) {
-        let draft = SessionDraft {
-            session_id: session_id.to_string(),
-            message: content.to_string(),
-            attachments: attachments.to_vec(),
-            editing,
-        };
-        let is_empty = draft.is_empty();
-
-        // Update in-memory cache (text only)
-        {
-            let mut drafts = self.session_drafts.lock().unwrap();
-            if is_empty {
-                drafts.remove(session_id);
-            } else {
-                drafts.insert(session_id.to_string(), content.to_string());
-            }
-        }
-
-        let draft_store = self.stores.drafts.clone();
-        let session_drafts = self.session_drafts.clone();
-
-        // On GPUI's executor: callers include the event bridge, which runs
-        // outside any tokio runtime.
-        self.dispatch(async move {
-            // For empty drafts, always try to delete (idempotent)
-            if is_empty {
-                if let Err(e) = draft_store.delete(&draft.session_id) {
-                    warn!(
-                        "Failed to delete draft for session {}: {}",
-                        draft.session_id, e
-                    );
-                }
-                return;
-            }
-
-            // For non-empty content, check cache right before the write to
-            // avoid races with newer edits. Always save when there is an edit
-            // state or attachments, even if the text was cleared.
-            let still_current =
-                session_drafts.lock().unwrap().get(&draft.session_id) == Some(&draft.message);
-
-            if (still_current || !draft.attachments.is_empty() || draft.editing.is_some())
-                && let Err(e) = draft_store.save(&draft)
-            {
-                warn!(
-                    "Failed to save draft for session {}: {}",
-                    draft.session_id, e
-                );
-            }
-        });
+        self.queue_draft(session_id, content, Arc::new(attachments.to_vec()), editing);
     }
 
-    /// Load draft text, attachments and edit state for a session.
-    ///
-    /// Loads the full draft from the store; when that has none (or fails),
-    /// falls back to text that was cached but not yet written.
-    pub fn load_draft_for_session(&self, session_id: &str) -> Option<SessionDraft> {
-        let cached_text = self.session_drafts.lock().unwrap().get(session_id).cloned();
-        let cached_draft = || {
-            cached_text.map(|message| SessionDraft {
-                session_id: session_id.to_string(),
-                message,
-                attachments: Vec::new(),
-                editing: None,
-            })
-        };
+    pub(crate) fn queue_draft(
+        &self,
+        session_id: &str,
+        content: &str,
+        attachments: Arc<Vec<DraftAttachment>>,
+        editing: Option<MessageEdit>,
+    ) {
+        let empty = content.is_empty() && attachments.is_empty() && editing.is_none();
+        let draft = Arc::new(PendingDraft {
+            message: content.to_owned(),
+            attachments,
+            editing,
+        });
+        let mut pending = self.draft_writes.pending.lock().unwrap();
+        let mut cache = self.session_drafts.lock().unwrap();
+        if empty {
+            cache.remove(session_id);
+        } else {
+            cache.insert(session_id.to_owned(), content.to_owned());
+        }
+        let first = pending.insert(session_id.to_owned(), draft).is_none();
+        drop(cache);
+        drop(pending);
+        // One timer per burst. Keep saving during continuous typing and
+        // expedite a clear so a sent draft disappears promptly.
+        if (first || empty)
+            && let Some(executor) = self.background_executor.lock().unwrap().clone()
+        {
+            let session_id = session_id.to_owned();
+            let gpui = self.clone();
+            let timer = executor.timer(if empty {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(250)
+            });
+            executor
+                .spawn(async move {
+                    timer.await;
+                    gpui.flush_draft(&session_id);
+                })
+                .detach();
+        }
+    }
 
+    fn flush_draft(&self, session_id: &str) {
+        let writes = &self.draft_writes;
+        let _writer = writes.writer.lock().unwrap();
+        let Some(pending) = writes.pending.lock().unwrap().get(session_id).cloned() else {
+            return;
+        };
+        let draft = pending.snapshot(session_id);
+        let result = if draft.is_empty() {
+            self.stores.drafts.delete(session_id)
+        } else {
+            self.stores.drafts.save(&draft)
+        };
+        {
+            let mut failed = writes.failed.lock().unwrap();
+            if let Err(e) = result {
+                warn!("Failed to persist draft for session {session_id}: {e}");
+                failed.insert(session_id.to_owned(), pending.clone());
+            } else {
+                failed.remove(session_id);
+            }
+        }
+        let mut queue = writes.pending.lock().unwrap();
+        if queue
+            .get(session_id)
+            .is_some_and(|latest| Arc::ptr_eq(latest, &pending))
+        {
+            queue.remove(session_id);
+        } else {
+            // An edit landed during I/O. It joined this writer's batch.
+            drop(queue);
+            drop(_writer);
+            let gpui = self.clone();
+            let id = session_id.to_owned();
+            self.dispatch(async move { gpui.flush_draft(&id) });
+        }
+    }
+
+    pub(crate) fn flush_drafts(&self) {
+        let sessions: Vec<_> = self
+            .draft_writes
+            .pending
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for session in sessions {
+            self.flush_draft(&session);
+        }
+    }
+
+    /// The pending snapshot includes clears and edits that have not yet
+    /// reached disk. Never restore an older draft over those changes.
+    pub fn load_draft_for_session(&self, session_id: &str) -> Option<SessionDraft> {
+        let pending = self
+            .draft_writes
+            .pending
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned();
+        if let Some(pending) = pending.or_else(|| {
+            self.draft_writes
+                .failed
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .cloned()
+        }) {
+            let draft = pending.snapshot(session_id);
+            return (!draft.is_empty()).then_some(draft);
+        }
         match self.stores.drafts.load(session_id) {
             Ok(Some(draft)) => {
                 self.session_drafts
                     .lock()
                     .unwrap()
-                    .insert(session_id.to_string(), draft.message.clone());
-                Some(draft)
+                    .insert(session_id.to_owned(), draft.message.clone());
+                return Some(draft);
             }
-            Ok(None) => cached_draft(),
-            Err(e) => {
-                warn!("Failed to load draft for session {}: {}", session_id, e);
-                cached_draft()
-            }
+            Ok(None) => {}
+            Err(e) => warn!("Failed to load draft for session {session_id}: {e}"),
         }
+        self.session_drafts
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|message| SessionDraft {
+                session_id: session_id.to_owned(),
+                message: message.clone(),
+                attachments: Vec::new(),
+                editing: None,
+            })
     }
 
-    /// Clear draft for a session from both cache and store.
     pub fn clear_draft_for_session(&self, session_id: &str) {
-        // Remove from in-memory cache FIRST
-        self.session_drafts.lock().unwrap().remove(session_id);
-
-        // Cleared synchronously so it happens before any racing save operations
-        if let Err(e) = self.stores.drafts.delete(session_id) {
-            warn!("Failed to clear draft for session {}: {}", session_id, e);
-        }
+        self.queue_draft(session_id, "", Arc::default(), None);
     }
 }

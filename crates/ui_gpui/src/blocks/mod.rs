@@ -14,7 +14,7 @@ use gpui_kit::{App, ClipboardItem, Context, Entity, FocusHandle, Pixels, SharedS
 use crate::diff::rows::{Span, TextPos};
 use crate::diff::syntax::language_for_path;
 use crate::shared::collapse_animation::CollapseAnimator;
-use crate::tool_cards::diff_prepare::{DiffInput, PreparedDiff, SYNC_DIFF_MAX_BYTES};
+use crate::tool_cards::diff_prepare::{DiffInput, PreparedDiff};
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -373,7 +373,7 @@ impl BlockView {
             return cache.prepared.clone();
         }
 
-        let diff_now = input.byte_len() <= SYNC_DIFF_MAX_BYTES;
+        let diff_now = input.can_diff_inline();
         let prepared = PreparedDiff {
             sections: diff_now.then(|| Rc::new(input.diff())),
             syntax: None,
@@ -1171,7 +1171,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn large_diffs_are_computed_in_the_background(cx: &mut TestAppContext) {
-        let new_text = "let x = 1;\n".repeat(SYNC_DIFF_MAX_BYTES / 10);
+        let new_text = "let x = 1;\n".repeat(200);
         let view = diff_tool_view(
             &[
                 ("path", "notes.txt"),
