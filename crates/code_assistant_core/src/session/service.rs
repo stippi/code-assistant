@@ -3697,6 +3697,7 @@ mod tests {
         let output = crate::tools::impls::wakeup::ScheduleWakeupOutput {
             wakeup_id,
             delay_seconds: 60,
+            schedule: None,
             fires_at: Some(chrono::Utc::now()),
             armed_by: Some(armed_by.to_string()),
             fired_at: None,

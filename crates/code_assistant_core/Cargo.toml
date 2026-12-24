@@ -66,6 +66,8 @@ clap = { version = "4.5", features = ["derive"] }
 
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+# Cron schedules of recurring wakeups
+croner = "5.1"
 dirs = "5.0"
 md5 = "0.7.0"
 # Content addresses of externalized tool results

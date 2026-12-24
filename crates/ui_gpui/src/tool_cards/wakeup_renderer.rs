@@ -251,6 +251,7 @@ mod tests {
         let mut output = ScheduleWakeupOutput {
             wakeup_id: 1,
             delay_seconds,
+            schedule: None,
             fires_at: Some(fires_at.to_utc()),
             armed_by: Some(HERE.to_string()),
             fired_at: None,
