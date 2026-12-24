@@ -15,8 +15,9 @@ mod transport;
 
 pub use aicore::AiCoreConnector;
 pub use events::{
-    ClientEvent, ConversationItem, ErrorCause, ErrorInfo, ResponseInfo, SAMPLE_RATE, ServerEvent,
-    SessionSettings, ToolDefinition, decode_pcm16, encode_pcm16,
+    ClientEvent, ConversationItem, ErrorCause, ErrorInfo, RealtimeInputDetails, RealtimeUsage,
+    ResponseInfo, SAMPLE_RATE, ServerEvent, SessionSettings, ToolDefinition, decode_pcm16,
+    encode_pcm16,
 };
 pub use transport::{RealtimeEndpoint, WsConnector};
 

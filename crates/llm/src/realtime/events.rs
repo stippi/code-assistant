@@ -191,6 +191,37 @@ pub struct ResponseInfo {
     /// Why a response failed or stopped early.
     #[serde(default)]
     pub status_details: Option<Value>,
+    /// What the response used, in `response.done`.
+    #[serde(default)]
+    pub usage: Option<RealtimeUsage>,
+}
+
+/// The tokens a realtime response used. Input counts text and audio,
+/// including the cached part; the API reports no cost.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RealtimeUsage {
+    #[serde(default)]
+    pub input_tokens: u32,
+    #[serde(default)]
+    pub output_tokens: u32,
+    #[serde(default)]
+    pub input_token_details: Option<RealtimeInputDetails>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RealtimeInputDetails {
+    #[serde(default)]
+    pub cached_tokens: u32,
+}
+
+impl RealtimeUsage {
+    pub fn to_usage(&self) -> crate::Usage {
+        let cached = self
+            .input_token_details
+            .as_ref()
+            .map_or(0, |details| details.cached_tokens);
+        crate::Usage::with_cache_in_input(self.input_tokens, self.output_tokens, cached, 0)
+    }
 }
 
 impl ResponseInfo {
@@ -323,6 +354,23 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_finished_response_carries_its_usage() {
+        let text = r#"{"type":"response.done","response":{"id":"r1","status":"completed",
+            "usage":{"total_tokens":300,"input_tokens":250,"output_tokens":50,
+              "input_token_details":{"cached_tokens":200,"text_tokens":50,"audio_tokens":200,
+                "cached_tokens_details":{"text_tokens":20,"audio_tokens":180}},
+              "output_token_details":{"text_tokens":10,"audio_tokens":40}}}}"#;
+        let ServerEvent::ResponseDone { response } = ServerEvent::parse(text).unwrap() else {
+            panic!("not a response.done");
+        };
+        let usage = response.usage.unwrap().to_usage();
+        assert_eq!(usage.input_tokens, 50);
+        assert_eq!(usage.cache_read_input_tokens, 200);
+        assert_eq!(usage.output_tokens, 50);
+        assert_eq!(usage.cost, None);
     }
 
     #[test]

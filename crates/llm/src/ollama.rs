@@ -326,6 +326,7 @@ impl OllamaClient {
                 // Ollama doesn't support caching, so these fields are 0
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
+                cost: None,
             },
             rate_limit_info: None,
             stop_reason,
@@ -510,6 +511,7 @@ impl OllamaClient {
                 // Ollama doesn't support caching, so these fields are 0
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
+                cost: None,
             },
             rate_limit_info: None,
             stop_reason: if stopped_by_callback {

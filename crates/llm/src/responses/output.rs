@@ -114,6 +114,9 @@ pub(crate) struct ResponsesUsage {
     #[serde(default)]
     #[allow(dead_code)]
     output_tokens_details: Option<OutputTokensDetails>,
+    /// What the request cost, as OpenRouter reports it; OpenAI sends none.
+    #[serde(default)]
+    cost: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,12 +150,15 @@ impl ResponsesUsage {
             .as_ref()
             .map(|d| (d.cached_tokens, d.cache_write_tokens))
             .unwrap_or((0, 0));
-        Usage::with_cache_in_input(
-            self.input_tokens,
-            self.output_tokens,
-            cache_read,
-            cache_write,
-        )
+        Usage {
+            cost: self.cost,
+            ..Usage::with_cache_in_input(
+                self.input_tokens,
+                self.output_tokens,
+                cache_read,
+                cache_write,
+            )
+        }
     }
 }
 
@@ -494,6 +500,21 @@ mod tests {
         assert_eq!(converted.cache_read_input_tokens, 700);
         assert_eq!(converted.cache_creation_input_tokens, 200);
         assert_eq!(converted.output_tokens, 50);
+    }
+
+    #[test]
+    fn a_reported_cost_is_kept() {
+        let usage: ResponsesUsage = serde_json::from_value(serde_json::json!({
+            "input_tokens": 194, "output_tokens": 2, "total_tokens": 196,
+            "cost": 0.95, "is_byok": false
+        }))
+        .unwrap();
+        assert_eq!(usage.to_usage().cost, Some(0.95));
+        let plain: ResponsesUsage = serde_json::from_value(serde_json::json!({
+            "input_tokens": 1, "output_tokens": 2, "total_tokens": 3
+        }))
+        .unwrap();
+        assert_eq!(plain.to_usage().cost, None);
     }
 
     #[test]

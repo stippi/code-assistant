@@ -252,7 +252,11 @@ struct OpenAIToolCallDelta {
 
 #[derive(Debug, Deserialize)]
 struct OpenAIPromptTokensDetails {
+    #[serde(default)]
     cached_tokens: u32,
+    /// Tokens written to the prompt cache (OpenRouter).
+    #[serde(default)]
+    cache_write_tokens: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,18 +266,30 @@ struct OpenAIUsage {
     #[allow(dead_code)]
     total_tokens: u32,
     prompt_tokens_details: Option<OpenAIPromptTokensDetails>,
+    /// What the request cost, as OpenRouter reports it (in its credits,
+    /// which are US dollars); other providers send none.
+    #[serde(default)]
+    cost: Option<f64>,
 }
 
 impl OpenAIUsage {
     /// Convert to the provider-independent `Usage`; `prompt_tokens`
     /// includes the cached tokens.
     fn to_usage(&self) -> Usage {
-        let cached = self
+        let (cache_read, cache_write) = self
             .prompt_tokens_details
             .as_ref()
-            .map(|details| details.cached_tokens)
-            .unwrap_or(0);
-        Usage::with_cache_in_input(self.prompt_tokens, self.completion_tokens, cached, 0)
+            .map(|details| (details.cached_tokens, details.cache_write_tokens))
+            .unwrap_or((0, 0));
+        Usage {
+            cost: self.cost,
+            ..Usage::with_cache_in_input(
+                self.prompt_tokens,
+                self.completion_tokens,
+                cache_read,
+                cache_write,
+            )
+        }
     }
 }
 
@@ -1491,8 +1507,33 @@ mod tests {
                 output_tokens: 5,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 80,
+                cost: None,
             }
         );
+    }
+
+    /// OpenRouter adds the request's cost and its cache writes.
+    #[tokio::test]
+    async fn the_cost_openrouter_reports_is_kept() -> Result<()> {
+        let usage = json!({"prompt_tokens": 194, "completion_tokens": 2, "total_tokens": 196,
+            "cost": 0.95, "cost_details": {"upstream_inference_cost": null},
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 100, "audio_tokens": 0}});
+        let response = stream_events(&[
+            chunk(json!({"role": "assistant", "content": "Hi"}), Some("stop")),
+            json!({"object": "chat.completion.chunk", "choices": [], "usage": usage}),
+        ])
+        .await?;
+        assert_eq!(
+            response.usage,
+            Usage {
+                input_tokens: 94,
+                output_tokens: 2,
+                cache_creation_input_tokens: 100,
+                cache_read_input_tokens: 0,
+                cost: Some(0.95),
+            }
+        );
+        Ok(())
     }
 
     #[test]
