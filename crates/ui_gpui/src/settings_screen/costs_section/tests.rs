@@ -1,0 +1,225 @@
+use super::*;
+use crate::test_support::{MockStores, TestCore};
+use code_assistant_core::usage::UsageSource;
+use gpui_kit::component::Root;
+use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// The Costs section in a test window, in front of a real session core.
+struct CostsTest {
+    cx: VisualTestContext,
+    section: Entity<CostsSection>,
+    core: TestCore,
+    _gpui: Gpui,
+}
+
+impl CostsTest {
+    fn new(cx: &mut TestAppContext) -> Self {
+        cx.executor().allow_parking();
+        let core = TestCore::new(Arc::new(|_| anyhow::bail!("no requests in this test")));
+        let gpui = Gpui::new(MockStores::default().stores());
+        gpui.set_session_service(core.service.clone());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            gpui.install(cx);
+        });
+        let section = Rc::new(RefCell::new(None));
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| CostsSection::new(window, cx));
+            *section.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let section = section.take().expect("section built with the window");
+        Self {
+            cx: VisualTestContext::from_window(window.into(), cx),
+            section,
+            core,
+            _gpui: gpui,
+        }
+    }
+
+    fn update<R>(
+        &mut self,
+        f: impl FnOnce(&mut CostsSection, &mut Context<CostsSection>) -> R,
+    ) -> R {
+        self.section.update(&mut self.cx, f)
+    }
+
+    fn read<R>(&mut self, f: impl FnOnce(&CostsSection) -> R) -> R {
+        self.cx.update(|_, cx| f(self.section.read(cx)))
+    }
+
+    /// Render until the section holds a report of `period` that `check`
+    /// accepts.
+    fn wait_for_report(&mut self, what: &str, check: impl Fn(&CostReport) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            self.cx.run_until_parked();
+            self.cx.update(|window, _| window.refresh());
+            self.cx.run_until_parked();
+            let done = self.read(|section| {
+                section.load.is_none()
+                    && section
+                        .report
+                        .as_ref()
+                        .is_some_and(|report| report.period == section.period && check(report))
+            });
+            if done {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+fn usage(input: u32, output: u32) -> llm::Usage {
+    llm::Usage {
+        input_tokens: input,
+        output_tokens: output,
+        ..llm::Usage::zero()
+    }
+}
+
+#[gpui_kit::test]
+fn lists_the_conversations_of_the_period_by_cost(cx: &mut TestAppContext) {
+    let mut test = CostsTest::new(cx);
+    let cheap = test.core.create_session();
+    let expensive = test.core.create_session();
+    let ledger = test.core.usage().clone();
+    // $1 for the first, $10 of a sub-agent and $0.50 for the second.
+    ledger.record(
+        &cheap,
+        UsageSource::Agent,
+        "test/model",
+        &usage(1_000_000, 0),
+    );
+    ledger.record(
+        &expensive,
+        UsageSource::SubAgent,
+        "test/model",
+        &usage(0, 1_000_000),
+    );
+    ledger.record(
+        &expensive,
+        UsageSource::Agent,
+        "test/model",
+        &usage(500_000, 0),
+    );
+
+    test.update(|section, cx| section.reload(cx));
+    test.wait_for_report("both conversations", |report| {
+        report.conversations.len() == 2
+    });
+
+    let (total, order) = test.read(|section| {
+        let report = section.report.as_ref().unwrap();
+        let order: Vec<String> = section
+            .rows()
+            .iter()
+            .map(|row| row.session_id.clone())
+            .collect();
+        (report.total.cost, order)
+    });
+    assert!((total - 11.5).abs() < 1e-9, "{total}");
+    assert_eq!(order, [expensive.clone(), cheap.clone()]);
+    let sub_agents = test.read(|section| section.rows()[0].sub_agents.cost);
+    assert!((sub_agents - 10.0).abs() < 1e-9);
+    assert_eq!(
+        test.read(|section| format_totals_cost(&section.report.as_ref().unwrap().total)),
+        "$11.50"
+    );
+
+    // Clicking the cost column again sorts the cheapest first.
+    test.update(|section, cx| section.sort_by(SortColumn::Cost, cx));
+    let order: Vec<String> = test.read(|section| {
+        section
+            .rows()
+            .iter()
+            .map(|row| row.session_id.clone())
+            .collect()
+    });
+    assert_eq!(order, [cheap.clone(), expensive.clone()]);
+
+    // Today holds both; yesterday holds none.
+    test.update(|section, cx| section.set_kind(PeriodKind::Day, cx));
+    test.wait_for_report("today", |report| report.conversations.len() == 2);
+    assert_eq!(test.read(|section| section.period.start), today());
+    test.update(|section, cx| section.step(false, cx));
+    test.wait_for_report("yesterday", |report| report.conversations.is_empty());
+    assert_eq!(
+        test.read(|section| section.report.as_ref().unwrap().total.requests),
+        0
+    );
+}
+
+#[gpui_kit::test]
+fn opening_a_row_asks_to_open_its_conversation(cx: &mut TestAppContext) {
+    let mut test = CostsTest::new(cx);
+    let id = test.core.create_session();
+    test.core
+        .usage()
+        .record(&id, UsageSource::Agent, "test/model", &usage(10, 10));
+    test.update(|section, cx| section.reload(cx));
+    test.wait_for_report("the conversation", |report| report.conversations.len() == 1);
+
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    let section = test.section.clone();
+    let _subscription = test.cx.update(|_, cx| {
+        cx.subscribe(&section, move |_, event: &CostsSectionEvent, _| {
+            let CostsSectionEvent::OpenSession(id) = event;
+            seen.borrow_mut().push(id.clone());
+        })
+    });
+    let row = test
+        .cx
+        .debug_bounds("costs-row-0")
+        .expect("the row is drawn");
+    test.cx
+        .simulate_click(row.center(), gpui_kit::Modifiers::none());
+    assert_eq!(*opened.borrow(), [id]);
+}
+
+#[test]
+fn amounts_are_short_and_readable() {
+    assert_eq!(format_tokens(950), "950");
+    assert_eq!(format_tokens(12_345), "12k");
+    assert_eq!(format_tokens(4_500_000), "4.5M");
+    assert_eq!(format_tokens(1_200_000_000), "1.2B");
+    assert_eq!(format_cost(0.004), "<$0.01");
+    assert_eq!(format_cost(12.345), "$12.35");
+    assert_eq!(format_cost(12_345.6), "$12,346");
+    let unpriced = UsageTotals {
+        requests: 2,
+        unpriced_requests: 2,
+        ..Default::default()
+    };
+    assert_eq!(format_totals_cost(&unpriced), "—");
+    let partly = UsageTotals {
+        requests: 2,
+        unpriced_requests: 1,
+        cost: 1.0,
+        ..Default::default()
+    };
+    assert_eq!(format_totals_cost(&partly), "$1.00+");
+}
+
+#[test]
+fn periods_are_labelled_by_their_days() {
+    let date = |m, d| chrono::NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+    let day = CostPeriod::containing(PeriodKind::Day, date(12, 24));
+    assert_eq!(period_label(&day), "Thu, Dec 24, 2026");
+    let week = CostPeriod::containing(PeriodKind::Week, date(12, 24));
+    assert_eq!(period_label(&week), "Dec 21 – 27, 2026");
+    let across = CostPeriod::containing(PeriodKind::Week, date(12, 1));
+    assert_eq!(period_label(&across), "Nov 30 – Dec 6, 2026");
+    let month = CostPeriod::containing(PeriodKind::Month, date(12, 24));
+    assert_eq!(period_label(&month), "December 2026");
+}

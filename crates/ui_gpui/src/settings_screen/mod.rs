@@ -1,5 +1,6 @@
 //! Settings screen — full-screen view for configuring providers, models, and general preferences.
 
+mod costs_section;
 mod general_section;
 mod mcp_section;
 mod models_section;
@@ -27,6 +28,7 @@ pub enum SettingsSection {
     Tools,
     McpServers,
     Voice,
+    Costs,
 }
 
 /// Events emitted by the settings screen.
@@ -49,6 +51,8 @@ pub struct SettingsScreen {
     tools_section: Entity<tools_section::ToolsSection>,
     mcp_section: Entity<mcp_section::McpSection>,
     voice_section: Entity<voice_section::VoiceSection>,
+    costs_section: Entity<costs_section::CostsSection>,
+    _costs_subscription: gpui_kit::Subscription,
 }
 
 impl SettingsScreen {
@@ -61,6 +65,15 @@ impl SettingsScreen {
         let tools_section = cx.new(|cx| tools_section::ToolsSection::new(window, cx));
         let mcp_section = cx.new(|cx| mcp_section::McpSection::new(window, cx));
         let voice_section = cx.new(|cx| voice_section::VoiceSection::new(window, cx));
+        let costs_section = cx.new(|cx| costs_section::CostsSection::new(window, cx));
+        let costs_subscription = cx.subscribe(&costs_section, |_, _, event, cx| match event {
+            costs_section::CostsSectionEvent::OpenSession(session_id) => {
+                if let Some(gpui) = cx.try_global::<crate::Gpui>() {
+                    gpui.cmd_load_session(session_id.clone(), None);
+                }
+                cx.emit(SettingsScreenEvent::Close);
+            }
+        });
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -72,6 +85,8 @@ impl SettingsScreen {
             tools_section,
             mcp_section,
             voice_section,
+            costs_section,
+            _costs_subscription: costs_subscription,
         }
     }
 
@@ -116,6 +131,9 @@ impl SettingsScreen {
             SettingsSection::General => {
                 self.general_section
                     .update(cx, |s, cx| s.reload(window, cx));
+            }
+            SettingsSection::Costs => {
+                self.costs_section.update(cx, |s, cx| s.reload(cx));
             }
         }
 
@@ -306,6 +324,12 @@ impl Render for SettingsScreen {
                                         "Voice",
                                         "icons/mic.svg",
                                         cx,
+                                    ))
+                                    .child(self.render_nav_item(
+                                        SettingsSection::Costs,
+                                        "Costs",
+                                        "icons/tag.svg",
+                                        cx,
                                     )),
                             ),
                     )
@@ -339,6 +363,9 @@ impl Render for SettingsScreen {
                                 }
                                 SettingsSection::Voice => {
                                     self.voice_section.clone().into_any_element()
+                                }
+                                SettingsSection::Costs => {
+                                    self.costs_section.clone().into_any_element()
                                 }
                             }),
                     ),
