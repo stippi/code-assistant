@@ -37,6 +37,10 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
     // Clone persistence before it is moved into SessionManager so the
     // filesystem watcher can use it to resolve the sessions directory.
     let persistence_for_watcher = persistence.clone();
+    // What runs in the background of the sessions is recorded, so the next
+    // start of the app can continue it (docs/session-restore.md).
+    let session_restore =
+        code_assistant_core::session::SessionRestore::open(persistence.restore_dir());
 
     let events = EventStream::new();
     // Rebuilds the tool registry from the current configuration at the start
@@ -53,6 +57,9 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
         code_assistant_core::tools::default_registry_for(true),
         events.clone(),
     );
+    // Wakeups, monitors, turns and background sub-agents are recorded for
+    // the next start (the backend gives the record to their handles).
+    session_manager.set_session_restore(session_restore.clone());
     // MCP server status and login prompts show in the Tools menu, which can
     // also restart a server.
     registry_provider.set_event_stream(events.clone());
@@ -142,6 +149,11 @@ pub fn run(config: AgentRunConfig) -> Result<()> {
             });
 
             startup(&service, &gui_for_thread, task).await;
+
+            // Continue what the previous run of the app left in the
+            // background of its sessions: wakeups, monitors, interrupted
+            // turns, and tell the agents what the restart stopped.
+            code_assistant_core::session::restore::spawn_restore(service.clone(), &session_restore);
 
             // Start the filesystem watcher for cross-instance awareness.
             // The watcher runs in the background and emits UI events when

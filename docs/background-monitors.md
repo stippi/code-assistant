@@ -52,9 +52,13 @@ Flood guard: a monitor delivering more than 20 messages within a minute is
 stopped (each message may start a model turn), and told to print only on
 changes.
 
-Lifetime: like wakeups, monitors are in-memory and die with the process;
-ids are numbered per session and continue the session's history
-(`highest_monitor_id`). Sub-agents get no monitors (they would be gone when
+Lifetime: the command dies with the app. A running monitor is recorded with
+what it takes to start it again; the next start of the app runs its command
+again with the same id and the rest of its timeout, and tells the agent with
+`[monitor #3 restarted] …` that lines may have been missed or may repeat
+(`docs/session-restore.md`). Background jobs cannot be restored; the agent
+is told the restart killed them. Ids are numbered per session and continue
+the session's history (`highest_monitor_id`). Sub-agents get no monitors (they would be gone when
 events arrive). A running monitor holds the sleep inhibitor and keeps its
 session from settling automatically.
 

@@ -300,9 +300,13 @@ impl MessageContainer {
                         NotificationKind::MonitorEnded { id } => {
                             (format!("Monitor #{id} ended"), Some(id))
                         }
+                        NotificationKind::MonitorRestarted { id } => {
+                            (format!("Monitor #{id} restarted"), Some(id))
+                        }
                         NotificationKind::JobExited { .. } => {
                             ("Background job finished".into(), None)
                         }
+                        NotificationKind::AppRestarted => ("App restarted".into(), None),
                         NotificationKind::BrowserTakenOver => ("Browser taken over".into(), None),
                         NotificationKind::BrowserHandedBack => ("Browser handed back".into(), None),
                     };

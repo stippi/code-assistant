@@ -116,9 +116,11 @@
 - [x] **Background sub-agents**: `background: true` returns right away; the answer arrives
   later as a user message `[sub-agent #N] finished: …` (or `failed` / `cancelled`), which starts
   a turn when the session is idle and is queued otherwise (`SubAgentSink`,
-  `SessionService::deliver_sub_agent_result`). Background agents end with the session.
-  ACP starts turns only on the client's prompt and has no sink, so there `spawn_agent` is
-  offered without `background` (`ForegroundSpawnAgentTool`, `FrontendTools::prompt_driven`).
+  `SessionService::deliver_sub_agent_result`). Background agents end with the session. One the
+  app's restart stopped is reported to the parent as failed after the restart
+  (`docs/session-restore.md`). ACP starts turns only on the client's prompt and has no sink, so
+  there `spawn_agent` is offered without `background` (`ForegroundSpawnAgentTool`,
+  `FrontendTools::prompt_driven`).
 - [x] **Running sub-agents view**: `UiEvent::UpdateRunningSubAgents` lists the running agents
   (`#id`, title, activity, elapsed). GPUI shows them in a panel above the input, outside the
   scrolling conversation, with Open and Cancel (`main_screen/agents_panel.rs`); in the

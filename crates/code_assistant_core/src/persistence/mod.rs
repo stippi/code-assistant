@@ -892,6 +892,16 @@ impl FileSessionPersistence {
             .join(crate::tools::output_spill::SPILL_DIR_NAME)
     }
 
+    /// Where each process records what to restore after a restart (see
+    /// [`crate::session::restore`]), next to `sessions/`.
+    pub fn restore_dir(&self) -> PathBuf {
+        self.layout
+            .sessions_dir()
+            .parent()
+            .unwrap_or(self.layout.sessions_dir())
+            .join(crate::session::restore::RESTORE_DIR_NAME)
+    }
+
     /// Where the files of each session live.
     pub fn layout(&self) -> &SessionLayout {
         &self.layout

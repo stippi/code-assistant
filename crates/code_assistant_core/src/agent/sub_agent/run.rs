@@ -46,6 +46,26 @@ impl SubAgentRunner for DefaultSubAgentRunner {
 
         let runner = self.clone();
         let tool_id = parent_tool_id.to_string();
+        // Recorded until its result reached the session: a restart stops it,
+        // and the session is told so afterwards.
+        if let Some(restore) = &self.restore {
+            let title = listing
+                .0
+                .running
+                .list()
+                .into_iter()
+                .find(|agent| agent.id == agent_id)
+                .map(|agent| agent.title)
+                .unwrap_or_default();
+            restore.sub_agent_started(
+                &background.session_id,
+                crate::session::restore::RecordedSubAgent {
+                    id: agent_id,
+                    tool_id: tool_id.clone(),
+                    title,
+                },
+            );
+        }
         tokio::spawn(async move {
             let result = runner
                 .run_child(
@@ -88,12 +108,15 @@ impl SubAgentRunner for DefaultSubAgentRunner {
                     &background.session_id,
                     FinishedSubAgent {
                         agent_id,
-                        tool_id,
+                        tool_id: tool_id.clone(),
                         outcome,
                         ui_output,
                     },
                 )
                 .await;
+            if let Some(restore) = &runner.restore {
+                restore.sub_agent_ended(&background.session_id, &tool_id);
+            }
         });
 
         Ok(BackgroundStart {

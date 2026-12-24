@@ -1428,6 +1428,48 @@ impl SessionService {
         .await
     }
 
+    /// Announce again, per session, the wakeups still to fire and the
+    /// monitors running. A frontend calls this after subscribing: what was
+    /// armed or started before (the restore right after startup) arrived
+    /// while nobody listened, and the sidebar learns of it only this way.
+    pub async fn refresh_background_work(&self) -> Result<()> {
+        self.call_io(move |ctx| async move {
+            let (wakeups, monitors) = {
+                let manager = ctx.manager.lock().await;
+                (
+                    manager
+                        .wakeup_handle()
+                        .map(|h| h.all_armed())
+                        .unwrap_or_default(),
+                    manager
+                        .monitor_handle()
+                        .map(|h| h.all_active())
+                        .unwrap_or_default(),
+                )
+            };
+            for (session_id, wakeups) in wakeups {
+                ctx.events.publish_ui(
+                    &session_id,
+                    UiEvent::UpdateArmedWakeups {
+                        session_id: session_id.clone(),
+                        wakeups,
+                    },
+                );
+            }
+            for (session_id, monitors) in monitors {
+                ctx.events.publish_ui(
+                    &session_id,
+                    UiEvent::UpdateActiveMonitors {
+                        session_id: session_id.clone(),
+                        monitors,
+                    },
+                );
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Switch a built-in tool group (by id) on or off for a session, which its
     /// project's next sessions follow, and fan out the refreshed list.
     /// Mirrors [`set_mcp_server_enabled`].
@@ -2225,6 +2267,9 @@ async fn append_and_run(
         let cancellation = options.cancellation();
         // Claim the cross-process writer before touching the conversation.
         manager.reserve_agent_run(session_id, cancellation.clone())?;
+        if matches!(options.task, RunTask::Answer) {
+            manager.note_turn_started(session_id);
+        }
         let prepared: Result<_> = (|| {
             let node_id = manager
                 .add_user_message(session_id, content_blocks, edited_node_id)
@@ -2627,6 +2672,9 @@ async fn start_agent_impl(ctx: &ServiceCtx, session_id: &str, options: RunOption
     let mut manager = ctx.manager.lock().await;
     let cancellation = options.cancellation();
     manager.reserve_agent_run(session_id, cancellation.clone())?;
+    if matches!(options.task, RunTask::Answer) {
+        manager.note_turn_started(session_id);
+    }
     let result = schedule_agent_impl(ctx, &mut manager, session_id, options, cancellation.clone());
     if let Err(error) = &result {
         manager.finish_failed_setup(session_id, &cancellation, format!("{error:#}"));
@@ -2854,6 +2902,7 @@ pub use files::{
 mod lifecycle;
 mod new_context;
 mod pull_requests;
+mod restore;
 
 #[cfg(test)]
 mod recovery_tests;
@@ -3655,6 +3704,7 @@ mod tests {
                 timeout: std::time::Duration::from_secs(60),
                 process: std::sync::Arc::new(pty_session::PtySession::spawn(config).unwrap()),
                 output,
+                launch: None,
             },
         );
 
@@ -3765,6 +3815,61 @@ mod tests {
             event,
             UiEvent::UpdateArmedWakeups { wakeups, .. } if wakeups.len() == 1
         )));
+    }
+
+    #[tokio::test]
+    async fn wakeups_armed_before_a_frontend_subscribed_are_announced_again() {
+        struct NullSink;
+        #[async_trait::async_trait]
+        impl crate::session::wakeup::WakeupSink for NullSink {
+            async fn fire(&self, _session_id: &str, _wakeup_id: u64, _message: &str) {}
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, manager) = test_service_with_manager(tmp.path());
+        let handle = crate::session::wakeup::spawn_wakeup_scheduler(NullSink, None);
+        manager.lock().await.set_wakeup_handle(handle.clone());
+        let armed = service.create_session(None, None).await.unwrap();
+        let idle = service.create_session(None, None).await.unwrap();
+        // Armed again by the restore, before any frontend listened.
+        handle.rearm(
+            armed.clone(),
+            3,
+            chrono::Utc::now() + chrono::TimeDelta::minutes(10),
+            "check".into(),
+        );
+        for _ in 0..100 {
+            if !handle.armed(&armed).is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let mut subscription = service.subscribe();
+        service.refresh_background_work().await.unwrap();
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.session_id.as_deref(), Some(armed.as_str()));
+        match event.payload {
+            crate::session::EventPayload::Ui(UiEvent::UpdateArmedWakeups {
+                session_id,
+                wakeups,
+            }) => {
+                assert_eq!(session_id, armed);
+                assert_eq!(wakeups.len(), 1);
+                assert_eq!(wakeups[0].id, 3);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // Nothing for a session without background work.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), subscription.recv())
+                .await
+                .is_err(),
+            "{idle} got an event"
+        );
     }
 
     #[tokio::test]

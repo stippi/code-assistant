@@ -105,6 +105,7 @@ impl TestCore {
             timeout: std::time::Duration::from_secs(600),
             process: Arc::new(pty_session::PtySession::spawn(config).expect("monitor spawned")),
             output,
+            launch: None,
         };
         handle.start(session_id.to_string(), 0, start)
     }

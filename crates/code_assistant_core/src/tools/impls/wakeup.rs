@@ -11,8 +11,8 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Upper bound on the delay: wakeups are in-memory and die with the process,
-/// so far-future deadlines are better served by application-level schedulers.
+/// Upper bound on the delay: far-future deadlines are better served by
+/// application-level schedulers.
 const MAX_DELAY_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -58,7 +58,8 @@ impl Render for ScheduleWakeupOutput {
     fn render(&self, _tracker: &mut ResourcesTracker) -> String {
         format!(
             "Wakeup #{} armed: this session will be woken with your prompt in {} seconds. \
-             It is not persisted — it is lost if the application exits.",
+             If the app restarts meanwhile, it is armed again; if its time passed while the \
+             app was closed, it fires when the app starts again.",
             self.wakeup_id, self.delay_seconds
         )
     }
@@ -88,7 +89,8 @@ impl Tool for ScheduleWakeupTool {
             description: "Schedule a wakeup for this session: after the given delay, a new turn \
                 is started with your prompt injected as a message (prefixed '[scheduled wakeup #<id>]'). \
                 Use it to check back on long-running or external work instead of polling. \
-                Wakeups are not persisted: they are lost when the application exits."
+                Wakeups survive a restart of the app; one whose time passed while the app was \
+                closed fires when it starts again."
                 .into(),
             parameters_schema: serde_json::json!({
                 "type": "object",

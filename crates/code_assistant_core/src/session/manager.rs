@@ -259,6 +259,10 @@ pub struct SessionManager {
     /// can only spawn sub-agents they wait for.
     sub_agent_sink: Option<Arc<dyn crate::agent::sub_agent::SubAgentSink>>,
 
+    /// Records running turns and background sub-agents for the next start
+    /// of the app; `None` records nothing.
+    session_restore: Option<Arc<crate::session::restore::SessionRestore>>,
+
     /// If set, an unanswered permission prompt fails closed after this long
     /// (see [`SessionPermissionMediator`]). Left `None` for interactive
     /// frontends; set by embedders that run unattended lanes (channels,
@@ -305,6 +309,7 @@ impl SessionManager {
             monitor_handle: None,
             idle_handoff: None,
             sub_agent_sink: None,
+            session_restore: None,
             permission_timeout: None,
             events,
         }
@@ -330,6 +335,68 @@ impl SessionManager {
     /// unannounced.
     pub fn set_monitor_handle(&mut self, handle: crate::session::monitor::MonitorHandle) {
         self.monitor_handle = Some(handle);
+    }
+
+    /// The wakeup scheduler handle, if installed.
+    pub fn wakeup_handle(&self) -> Option<&crate::session::wakeup::WakeupHandle> {
+        self.wakeup_handle.as_ref()
+    }
+
+    /// The monitor handle, if installed.
+    pub fn monitor_handle(&self) -> Option<&crate::session::monitor::MonitorHandle> {
+        self.monitor_handle.as_ref()
+    }
+
+    /// Install the record of what to restore after the app restarts (see
+    /// [`crate::session::restore`]): running turns and background
+    /// sub-agents are recorded there. Wakeups and monitors are recorded by
+    /// their own handles, given the same record.
+    pub fn set_session_restore(&mut self, restore: Arc<crate::session::restore::SessionRestore>) {
+        self.session_restore = Some(restore);
+    }
+
+    /// The record of what to restore after the app restarts, if installed.
+    pub fn session_restore(&self) -> Option<Arc<crate::session::restore::SessionRestore>> {
+        self.session_restore.clone()
+    }
+
+    /// A turn answering the user starts in `session_id`: recorded, so the
+    /// next start of the app continues it if it is cut off. Its end — of any
+    /// kind — clears the record; quitting the app does not.
+    pub(crate) fn note_turn_started(&self, session_id: &str) {
+        if let Some(restore) = &self.session_restore {
+            restore.turn_started(session_id);
+        }
+    }
+
+    fn note_turn_ended(&self, session_id: &str) {
+        if let Some(restore) = &self.session_restore {
+            restore.turn_ended(session_id);
+        }
+    }
+
+    /// The command executor a session's commands run with: `base`, inside
+    /// the sandbox the session's policy asks for.
+    pub(crate) fn session_command_executor(
+        &self,
+        session_id: &str,
+        base: Box<dyn CommandExecutor>,
+    ) -> Result<Box<dyn CommandExecutor>> {
+        let instance = self
+            .active_sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
+        let policy = &instance.session.config.sandbox_policy;
+        Ok(if policy.requires_restrictions() {
+            Box::new(SandboxedCommandExecutor::new(
+                base,
+                policy.clone(),
+                Some(instance.sandbox_context.clone()),
+                Some(session_id.to_string()),
+            ))
+        } else {
+            base
+        })
     }
 
     /// Stop a monitor of a session without a notification. Returns whether
@@ -588,6 +655,9 @@ impl SessionManager {
         }
         instance.agent_lock = None;
         instance.sleep_guard = None;
+        if let Some(restore) = &self.session_restore {
+            restore.turn_ended(session_id);
+        }
         let state = if cancellation.is_cancelled() {
             crate::session::instance::SessionActivityState::Idle
         } else {
@@ -1269,6 +1339,7 @@ impl SessionManager {
             .map(|r| r.cancellation.clone())
             .unwrap_or_default();
         self.reserve_agent_run(session_id, cancellation.clone())?;
+        self.note_turn_started(session_id);
         let instance = self.active_sessions.get(session_id).unwrap();
         let run_config = RunConfig {
             session: instance.session.config.clone(),
@@ -1445,6 +1516,7 @@ impl SessionManager {
         let sub_agent_llm = run_config.sub_agent_llm;
         let github = run_config.github;
         let idle_handoff = self.idle_handoff.clone();
+        let session_restore = self.session_restore.clone();
         let pending_message_for_task = pending_message_ref.clone();
 
         // Broadcast the initial state change
@@ -1568,6 +1640,7 @@ impl SessionManager {
                 })
             }))
             .with_llm_client_factory_if(sub_agent_llm)
+            .with_restore(self.session_restore.clone())
             .with_transcripts(Some(Arc::new(
                 crate::session::sub_agent_transcripts::SessionTranscripts {
                     parent_session_id: session_id.to_string(),
@@ -1789,6 +1862,13 @@ impl SessionManager {
                         && !cancellation.is_cancelled()
                         && (notifications.is_some() || message.is_some());
                     (!leftover).then(|| {
+                        // The turn ended (answered, failed or stopped): a
+                        // restart has nothing to continue. Before going
+                        // idle, so the record of a run started right after
+                        // is not cleared.
+                        if let Some(restore) = &session_restore {
+                            restore.turn_ended(&session_id_clone);
+                        }
                         // Release before going idle: a dispatch observing idle can acquire it.
                         drop(run_guards.take());
                         // `{:#}` includes the causes: the top-level context alone
@@ -1949,6 +2029,9 @@ impl SessionManager {
         if let Some(timers) = &self.idle_handoff {
             timers.disarm(session_id);
         }
+        if let Some(restore) = &self.session_restore {
+            restore.forget(session_id);
+        }
 
         // Delete from persistence
         self.persistence.delete_chat_session(session_id)?;
@@ -1973,7 +2056,65 @@ impl SessionManager {
     pub fn terminate_session_agent(&mut self, session_id: &str) {
         if let Some(session) = self.active_sessions.get_mut(session_id) {
             session.terminate_agent();
+            self.note_turn_ended(session_id);
         }
+    }
+
+    /// Take over the `schedule_wakeup` results of wakeups `ids`, which a
+    /// process before the restart armed and this one arms again: they name
+    /// this process from now on, so they are neither shown as lost nor kept
+    /// from being marked as fired. Returns the results' new UI data.
+    pub fn adopt_restored_wakeups(
+        &mut self,
+        session_id: &str,
+        ids: &[u64],
+    ) -> Result<Vec<crate::ui::ui_events::ToolResultData>> {
+        use crate::tools::core::{Render, ResourcesTracker};
+        use crate::tools::impls::wakeup::ScheduleWakeupOutput;
+
+        let here = crate::session::wakeup::process_instance();
+        let mut adopted = Vec::new();
+        let session = self.persistence.update_entry(session_id, |session| {
+            for exec in &mut session.tool_executions {
+                if exec.tool_name != "schedule_wakeup" {
+                    continue;
+                }
+                let Ok(mut output) =
+                    serde_json::from_value::<ScheduleWakeupOutput>(exec.result_json.clone())
+                else {
+                    continue;
+                };
+                if !ids.contains(&output.wakeup_id)
+                    || output.fired_at.is_some()
+                    || output.armed_by.as_deref() == Some(here)
+                {
+                    continue;
+                }
+                output.armed_by = Some(here.to_string());
+                exec.result_json = serde_json::to_value(&output)?;
+                adopted.push((exec.tool_request.id.clone(), output));
+            }
+            Ok(())
+        })?;
+        if let Some(instance) = self.active_sessions.get_mut(session_id) {
+            instance.session = session;
+        }
+        Ok(adopted
+            .into_iter()
+            .map(|(tool_id, output)| {
+                let mut tracker = ResourcesTracker::new();
+                crate::ui::ui_events::ToolResultData {
+                    tool_id,
+                    status: crate::ui::ToolStatus::Success,
+                    message: Some(output.status()),
+                    output: Some(output.render_for_ui(&mut tracker)),
+                    styled_output: None,
+                    duration_seconds: None,
+                    images: Vec::new(),
+                    output_deferred: false,
+                }
+            })
+            .collect())
     }
 
     /// Record in the stored result of `schedule_wakeup` that wakeup
@@ -2107,6 +2248,14 @@ impl SessionManager {
                 output_deferred: false,
             }
         }))
+    }
+
+    /// Whether a session (or a sub-agent's transcript) of this id is stored.
+    pub fn session_exists(&self, session_id: &str) -> bool {
+        self.persistence
+            .layout()
+            .journal(session_id)
+            .is_ok_and(|journal| journal.exists())
     }
 
     /// Get an active session instance by ID.

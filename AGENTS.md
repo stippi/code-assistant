@@ -196,6 +196,18 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
   `SessionService::monitor_output`); GPUI shows them in a panel above the
   input and with an eye in the sidebar; see `docs/background-monitors.md`
 
+### Session Restore
+- What runs in a session's background (the turn, wakeups, monitors,
+  background jobs and sub-agents) is recorded while it runs, per process in
+  `<data_dir>/restore/<process>.json` (`session::restore::SessionRestore`,
+  locked while the process lives); quit and crash leave the same record
+- At startup the GPUI app claims the records of processes that are gone and
+  `SessionService::restore_after_restart` continues them: interrupted turns
+  resume with an `[app restarted]` note, monitors start again, wakeups are
+  re-armed, killed jobs and stopped sub-agents are reported; at most three
+  sessions at a time. Off via `resume_after_restart` in `lifecycle.json`;
+  see `docs/session-restore.md`
+
 ### Goals (`/goal`)
 - A user sets a durable goal for a session with `/goal <completion criteria>`
   (`/goal status | pause | resume | cancel`); there is no model-facing goal

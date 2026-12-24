@@ -4,6 +4,7 @@ pub mod running;
 #[cfg(test)]
 mod tests;
 mod workspace;
+pub(crate) use workspace::remove_orphaned_workspaces;
 
 pub use running::{RunningSubAgentInfo, RunningSubAgents, highest_sub_agent_id};
 
@@ -393,6 +394,9 @@ pub struct DefaultSubAgentRunner {
     transcripts: Option<Arc<dyn SubAgentTranscripts>>,
     /// Where the parent spills tool results too large for the conversation.
     output_spill: Option<Arc<crate::tools::output_spill::OutputSpill>>,
+    /// Where background agents are recorded while they run, so the agent
+    /// is told after a restart that they were stopped.
+    restore: Option<Arc<crate::session::restore::SessionRestore>>,
 }
 
 impl DefaultSubAgentRunner {
@@ -430,7 +434,17 @@ impl DefaultSubAgentRunner {
             background: None,
             transcripts: None,
             output_spill: None,
+            restore: None,
         }
+    }
+
+    /// Record background agents in `restore` while they run.
+    pub fn with_restore(
+        mut self,
+        restore: Option<Arc<crate::session::restore::SessionRestore>>,
+    ) -> Self {
+        self.restore = restore;
+        self
     }
 
     /// Spill sub-agents' large tool results where the parent spills its own.

@@ -131,18 +131,22 @@ impl SessionBackend {
         {
             let mut manager = manager.lock().await;
             let sleep_inhibitor = manager.sleep_inhibitor();
+            // Where the manager records what to continue after a restart,
+            // wakeups and monitors record themselves too.
+            let restore = manager.session_restore();
             // Agents arm timed continuations of their session
             // (schedule_wakeup).
-            manager.set_wakeup_handle(crate::session::spawn_wakeup_scheduler(
+            manager.set_wakeup_handle(crate::session::spawn_restoring_wakeup_scheduler(
                 service.clone(),
                 Some(sleep_inhibitor.clone()),
+                restore.clone(),
             ));
             // Monitors and background jobs tell their agent when they have
             // news.
-            manager.set_monitor_handle(crate::session::MonitorHandle::new(
-                service.clone(),
-                Some(sleep_inhibitor),
-            ));
+            manager.set_monitor_handle(
+                crate::session::MonitorHandle::new(service.clone(), Some(sleep_inhibitor))
+                    .with_restore(restore),
+            );
             // Background sub-agents report their results to the service.
             manager.set_sub_agent_sink(Arc::new(service.clone()));
             // Long sessions left idle get a prepared `/new <prompt>` while
