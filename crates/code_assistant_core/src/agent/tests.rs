@@ -3270,7 +3270,7 @@ async fn tools_whose_service_is_missing_are_not_offered() -> Result<()> {
     }
     let mut with_services = components();
     with_services.wakeups = Some(crate::session::wakeup::SessionWakeups {
-        handle: crate::session::wakeup::spawn_wakeup_scheduler(NullSink, None),
+        handle: crate::session::wakeup::spawn_wakeup_scheduler(NullSink),
         session_id: "test-session".to_string(),
         used_ids: 0,
     });

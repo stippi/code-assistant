@@ -66,7 +66,7 @@ pub const GROUPS: &[ToolGroup] = &[
     ToolGroup {
         id: "wakeups",
         label: "Wakeups",
-        description: "Schedule the agent to resume later (schedule_wakeup, cancel_wakeup)",
+        description: "Schedule the agent to resume later, once or on a cron schedule (schedule_wakeup, cancel_wakeup)",
         contains: |name| matches!(name, "schedule_wakeup" | "cancel_wakeup"),
     },
     ToolGroup {

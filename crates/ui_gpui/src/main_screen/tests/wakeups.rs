@@ -168,6 +168,7 @@ fn a_wakeup_to_fire_shows_in_the_sidebar_and_below_the_transcript(cx: &mut TestA
         id: 1,
         fires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
         prompt: "check the build".into(),
+        schedule: None,
     };
 
     armed(&mut test, "other", vec![wakeup.clone()]);

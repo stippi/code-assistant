@@ -176,6 +176,27 @@ pub fn render_activity_indicator(
         .into_any_element()
 }
 
+/// The line for the wakeups still to fire (soonest first): when the next
+/// fires, and for a recurring one its schedule.
+fn armed_wakeups_text(
+    wakeups: &[code_assistant_core::session::wakeup::ArmedWakeupInfo],
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<String> {
+    use crate::tool_cards::wakeup_renderer::countdown;
+
+    let next = wakeups.first()?;
+    let countdown = countdown(next.fires_at.with_timezone(&chrono::Local), now);
+    let mut text = match wakeups.len() {
+        1 => format!("Wakeup {countdown}"),
+        n => format!("{n} wakeups · next {countdown}"),
+    };
+    // A recurring one goes on after that.
+    if let Some(schedule) = &next.schedule {
+        text.push_str(&format!(" · recurring ({})", schedule.cron));
+    }
+    Some(text)
+}
+
 /// Render the wakeups still to fire in the viewed session, with a slow
 /// spinner: without it, an idle session that goes on later would look
 /// finished once its `schedule_wakeup` block scrolled out of view. (Running
@@ -185,7 +206,6 @@ pub fn render_armed_wakeups(
     cx: &mut Context<MessagesView>,
 ) -> gpui_kit::AnyElement {
     use crate::shared::text::single_line;
-    use crate::tool_cards::wakeup_renderer::countdown;
 
     let color = cx.theme().muted_foreground;
     let frame = (wall_clock_millis() / WAKEUP_SPINNER_FRAME_MS) as usize % BRAILLE_FRAMES.len();
@@ -219,14 +239,7 @@ pub fn render_armed_wakeups(
     };
 
     let mut lines = Vec::new();
-    let wakeups = view.armed_wakeups();
-    if let Some(next) = wakeups.first() {
-        let now = chrono::Local::now();
-        let countdown = countdown(next.fires_at.with_timezone(&chrono::Local), now);
-        let text = match wakeups.len() {
-            1 => format!("Wakeup {countdown}"),
-            n => format!("{n} wakeups · next {countdown}"),
-        };
+    if let Some(text) = armed_wakeups_text(view.armed_wakeups(), chrono::Local::now()) {
         lines.push(line("armed-wakeup".into(), text).into_any_element());
     }
 
@@ -237,4 +250,47 @@ pub fn render_armed_wakeups(
         .pb_1()
         .children(lines)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::armed_wakeups_text;
+    use chrono::TimeZone;
+    use code_assistant_core::session::wakeup::{ArmedWakeupInfo, WakeupSchedule};
+
+    fn wakeup(id: u64, in_minutes: i64, cron: Option<&str>) -> ArmedWakeupInfo {
+        ArmedWakeupInfo {
+            id,
+            fires_at: (now() + chrono::Duration::minutes(in_minutes)).to_utc(),
+            prompt: "x".into(),
+            schedule: cron.map(|cron| WakeupSchedule::parse(cron).unwrap()),
+        }
+    }
+
+    fn now() -> chrono::DateTime<chrono::Local> {
+        chrono::Local
+            .with_ymd_and_hms(2026, 10, 12, 14, 0, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn line_counts_down_to_the_next_wakeup() {
+        assert_eq!(armed_wakeups_text(&[], now()), None);
+        assert_eq!(
+            armed_wakeups_text(&[wakeup(1, 20, None)], now()).as_deref(),
+            Some("Wakeup in 20 min · at 14:20")
+        );
+        assert_eq!(
+            armed_wakeups_text(&[wakeup(1, 20, None), wakeup(2, 40, None)], now()).as_deref(),
+            Some("2 wakeups · next in 20 min · at 14:20")
+        );
+    }
+
+    #[test]
+    fn line_names_the_schedule_of_a_recurring_next_wakeup() {
+        assert_eq!(
+            armed_wakeups_text(&[wakeup(1, 20, Some("20 * * * *"))], now()).as_deref(),
+            Some("Wakeup in 20 min · at 14:20 · recurring (20 * * * *)")
+        );
+    }
 }

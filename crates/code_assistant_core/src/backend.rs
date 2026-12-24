@@ -130,15 +130,12 @@ impl SessionBackend {
         } = self;
         {
             let mut manager = manager.lock().await;
-            let sleep_inhibitor = manager.sleep_inhibitor();
             // Agents arm timed continuations of their session
-            // (schedule_wakeup).
-            manager.set_wakeup_handle(crate::session::spawn_wakeup_scheduler(
-                service.clone(),
-                Some(sleep_inhibitor.clone()),
-            ));
+            // (schedule_wakeup). Armed wakeups let the machine sleep.
+            manager.set_wakeup_handle(crate::session::spawn_wakeup_scheduler(service.clone()));
             // Monitors and background jobs tell their agent when they have
-            // news.
+            // news; running monitors keep the machine awake.
+            let sleep_inhibitor = manager.sleep_inhibitor();
             manager.set_monitor_handle(crate::session::MonitorHandle::new(
                 service.clone(),
                 Some(sleep_inhibitor),

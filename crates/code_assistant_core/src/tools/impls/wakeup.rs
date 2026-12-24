@@ -1,8 +1,8 @@
 //! `schedule_wakeup` / `cancel_wakeup`: the agent arms a timed continuation
-//! of its own session. See `crate::session::wakeup` and
-//! `docs/session-wakeups.md`.
+//! of its own session — once after a delay, or recurring on a cron schedule.
+//! See `crate::session::wakeup` and `docs/session-wakeups.md`.
 
-use crate::session::wakeup::process_instance;
+use crate::session::wakeup::{WakeupSchedule, format_local, process_instance};
 use crate::tools::ToolServicesAccess;
 use crate::tools::core::{
     Render, ResourcesTracker, Tool, ToolContext, ToolResult, ToolSpec, capabilities,
@@ -17,14 +17,23 @@ const MAX_DELAY_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ScheduleWakeupInput {
-    pub delay_seconds: u64,
+    /// Fire once, after this many seconds. Exactly one of this and `cron`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_seconds: Option<u64>,
+    /// Fire at every occurrence of this cron expression (local time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
     pub prompt: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleWakeupOutput {
     pub wakeup_id: u64,
+    /// Until it fires (a recurring wakeup: first fires).
     pub delay_seconds: u64,
+    /// Set for a recurring wakeup; `fires_at` is its first occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<WakeupSchedule>,
     /// Wall-clock time the wakeup fires; absent in results recorded before
     /// it was introduced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,20 +56,47 @@ impl ScheduleWakeupOutput {
 
 impl Render for ScheduleWakeupOutput {
     fn status(&self) -> String {
-        format!(
-            "Wakeup #{} armed, fires in {}s",
-            self.wakeup_id, self.delay_seconds
-        )
+        match &self.schedule {
+            Some(schedule) => format!(
+                "Recurring wakeup #{} armed ({}), first fires in {}s",
+                self.wakeup_id, schedule.cron, self.delay_seconds
+            ),
+            None => format!(
+                "Wakeup #{} armed, fires in {}s",
+                self.wakeup_id, self.delay_seconds
+            ),
+        }
     }
 
     // Leaves out `fired_at`: the text is part of the conversation the model
     // sees and must not change after the fact (prompt cache).
     fn render(&self, _tracker: &mut ResourcesTracker) -> String {
-        format!(
-            "Wakeup #{} armed: this session will be woken with your prompt in {} seconds. \
-             It is not persisted — it is lost if the application exits.",
-            self.wakeup_id, self.delay_seconds
-        )
+        match &self.schedule {
+            Some(schedule) => {
+                let first = match self.fires_at {
+                    Some(fires_at) => format!(
+                        "{} (in {} seconds)",
+                        format_local(fires_at),
+                        self.delay_seconds
+                    ),
+                    None => format!("in {} seconds", self.delay_seconds),
+                };
+                format!(
+                    "Recurring wakeup #{id} armed on schedule \"{cron}\" (local time): this \
+                     session will be woken with your prompt at every occurrence, first on \
+                     {first}. It stays armed after each firing — do not schedule it again; \
+                     cancel_wakeup with id {id} stops it. It is not persisted — it is lost if \
+                     the application exits.",
+                    id = self.wakeup_id,
+                    cron = schedule.cron,
+                )
+            }
+            None => format!(
+                "Wakeup #{} armed: this session will be woken with your prompt in {} seconds. \
+                 It is not persisted — it is lost if the application exits.",
+                self.wakeup_id, self.delay_seconds
+            ),
+        }
     }
 
     /// The result as JSON, so frontends can show the fire time.
@@ -77,6 +113,12 @@ impl ToolResult for ScheduleWakeupOutput {
 
 pub struct ScheduleWakeupTool;
 
+/// When a requested wakeup fires.
+enum When {
+    Once(Duration),
+    Recurring(WakeupSchedule),
+}
+
 #[async_trait::async_trait]
 impl Tool for ScheduleWakeupTool {
     type Input = ScheduleWakeupInput;
@@ -85,9 +127,15 @@ impl Tool for ScheduleWakeupTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "schedule_wakeup".into(),
-            description: "Schedule a wakeup for this session: after the given delay, a new turn \
-                is started with your prompt injected as a message (prefixed '[scheduled wakeup #<id>]'). \
-                Use it to check back on long-running or external work instead of polling. \
+            description: "Schedule a wakeup for this session: when it fires, a new turn is \
+                started with your prompt injected as a message (prefixed '[scheduled wakeup #<id>]'). \
+                Give exactly one of `delay_seconds` or `cron`. \
+                Use `delay_seconds` for a one-time wakeup — to check back on long-running or \
+                external work instead of polling. \
+                Use `cron` for a task the user wants repeated on a schedule (\"every weekday at \
+                8:00, summarise my PRs\"): the wakeup fires at every occurrence and stays armed \
+                under the same id — do not schedule it again after it fired; stop it with \
+                cancel_wakeup. Occurrences missed while the machine slept fire once, not once each. \
                 Wakeups are not persisted: they are lost when the application exits."
                 .into(),
             parameters_schema: serde_json::json!({
@@ -97,14 +145,18 @@ impl Tool for ScheduleWakeupTool {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_DELAY_SECONDS,
-                        "description": "Delay until the wakeup fires, in seconds."
+                        "description": "One-time wakeup: delay until it fires, in seconds."
+                    },
+                    "cron": {
+                        "type": "string",
+                        "description": "Recurring wakeup: a standard 5-field cron expression (minute hour day-of-month month day-of-week) in the user's local time zone, e.g. \"0 8 * * 1-5\" for weekdays at 08:00, \"*/30 9-17 * * *\" for every 30 minutes during working hours."
                     },
                     "prompt": {
                         "type": "string",
                         "description": "The message you want to receive when the wakeup fires — write it for your future self (what to check, why)."
                     }
                 },
-                "required": ["delay_seconds", "prompt"]
+                "required": ["prompt"]
             }),
             annotations: None,
             capabilities: ToolSpec::capabilities(&[
@@ -123,11 +175,27 @@ impl Tool for ScheduleWakeupTool {
         context: &mut ToolContext<'a>,
         input: &mut Self::Input,
     ) -> Result<Self::Output> {
-        if input.delay_seconds == 0 || input.delay_seconds > MAX_DELAY_SECONDS {
-            return Err(anyhow!(
-                "delay_seconds must be between 1 and {MAX_DELAY_SECONDS}"
-            ));
-        }
+        let when = match (input.delay_seconds, input.cron.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(anyhow!(
+                    "give either delay_seconds (one-time wakeup) or cron (recurring wakeup), not both"
+                ));
+            }
+            (None, None) => {
+                return Err(anyhow!(
+                    "give delay_seconds (one-time wakeup) or cron (recurring wakeup)"
+                ));
+            }
+            (Some(delay_seconds), None) => {
+                if delay_seconds == 0 || delay_seconds > MAX_DELAY_SECONDS {
+                    return Err(anyhow!(
+                        "delay_seconds must be between 1 and {MAX_DELAY_SECONDS}"
+                    ));
+                }
+                When::Once(Duration::from_secs(delay_seconds))
+            }
+            (None, Some(cron)) => When::Recurring(WakeupSchedule::parse(cron)?),
+        };
         let prompt = input.prompt.trim();
         if prompt.is_empty() {
             return Err(anyhow!("prompt must not be empty"));
@@ -138,18 +206,39 @@ impl Tool for ScheduleWakeupTool {
             .wakeups
             .as_ref()
             .ok_or_else(|| anyhow!("Wakeups are unavailable in this context"))?;
-        let delay = Duration::from_secs(input.delay_seconds);
-        let wakeup_id = wakeups.arm(delay, prompt.to_string());
-
-        Ok(ScheduleWakeupOutput {
-            wakeup_id,
-            delay_seconds: input.delay_seconds,
-            fires_at: chrono::TimeDelta::from_std(delay)
-                .ok()
-                .map(|delay| chrono::Utc::now() + delay),
-            armed_by: Some(process_instance().to_string()),
-            fired_at: None,
-        })
+        match when {
+            When::Once(delay) => {
+                let wakeup_id = wakeups.arm(delay, prompt.to_string());
+                Ok(ScheduleWakeupOutput {
+                    wakeup_id,
+                    delay_seconds: delay.as_secs(),
+                    schedule: None,
+                    fires_at: chrono::TimeDelta::from_std(delay)
+                        .ok()
+                        .map(|delay| chrono::Utc::now() + delay),
+                    armed_by: Some(process_instance().to_string()),
+                    fired_at: None,
+                })
+            }
+            When::Recurring(schedule) => {
+                let (wakeup_id, fires_at) = wakeups
+                    .arm_recurring(schedule.clone(), prompt.to_string())
+                    .ok_or_else(|| anyhow!("cron expression {:?} never fires", schedule.cron))?;
+                let delay_seconds = (fires_at - chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or_default()
+                    .as_secs_f64()
+                    .ceil() as u64;
+                Ok(ScheduleWakeupOutput {
+                    wakeup_id,
+                    delay_seconds,
+                    schedule: Some(schedule),
+                    fires_at: Some(fires_at),
+                    armed_by: Some(process_instance().to_string()),
+                    fired_at: None,
+                })
+            }
+        }
     }
 }
 
@@ -170,7 +259,7 @@ impl Render for CancelWakeupOutput {
 
     fn render(&self, _tracker: &mut ResourcesTracker) -> String {
         format!(
-            "Wakeup #{} cancelled (no-op if it had already fired).",
+            "Wakeup #{} cancelled (no-op if it had already fired; a recurring one fires no more).",
             self.wakeup_id
         )
     }
@@ -193,7 +282,8 @@ impl Tool for CancelWakeupTool {
         ToolSpec {
             name: "cancel_wakeup".into(),
             description: "Cancel a wakeup previously armed with schedule_wakeup. \
-                A no-op if the wakeup already fired."
+                For a recurring wakeup this stops all future occurrences. \
+                A no-op if a one-time wakeup already fired."
                 .into(),
             parameters_schema: serde_json::json!({
                 "type": "object",
@@ -246,8 +336,9 @@ mod tests {
         let mut context = fixture.context();
 
         let mut input = ScheduleWakeupInput {
-            delay_seconds: 60,
+            delay_seconds: Some(60),
             prompt: "check the build".into(),
+            ..Default::default()
         };
         let output = tool.execute(&mut context, &mut input).await.unwrap();
         assert!(output.wakeup_id >= 1);
@@ -261,6 +352,7 @@ mod tests {
         let output = ScheduleWakeupOutput {
             wakeup_id: 3,
             delay_seconds: 1200,
+            schedule: None,
             fires_at: Some(chrono::Utc::now()),
             armed_by: Some("instance".into()),
             fired_at: Some(chrono::Utc::now()),
@@ -283,14 +375,16 @@ mod tests {
         let mut context = fixture.context();
 
         let mut input = ScheduleWakeupInput {
-            delay_seconds: 0,
+            delay_seconds: Some(0),
             prompt: "x".into(),
+            ..Default::default()
         };
         assert!(tool.execute(&mut context, &mut input).await.is_err());
 
         let mut input = ScheduleWakeupInput {
-            delay_seconds: 10,
+            delay_seconds: Some(10),
             prompt: "   ".into(),
+            ..Default::default()
         };
         assert!(tool.execute(&mut context, &mut input).await.is_err());
     }
@@ -301,10 +395,75 @@ mod tests {
         let mut fixture = ToolTestFixture::new();
         let mut context = fixture.context();
         let mut input = ScheduleWakeupInput {
-            delay_seconds: 10,
+            delay_seconds: Some(10),
             prompt: "x".into(),
+            ..Default::default()
         };
         let err = tool.execute(&mut context, &mut input).await.unwrap_err();
         assert!(err.to_string().contains("unavailable"));
+    }
+
+    #[tokio::test]
+    async fn schedule_with_cron_arms_a_recurring_wakeup() {
+        let tool = ScheduleWakeupTool;
+        let mut fixture = ToolTestFixture::new().with_wakeups();
+        let mut context = fixture.context();
+
+        let mut input = ScheduleWakeupInput {
+            cron: Some("0 8 * * 1-5".into()),
+            prompt: "summarise my PRs".into(),
+            ..Default::default()
+        };
+        let output = tool.execute(&mut context, &mut input).await.unwrap();
+        let schedule = WakeupSchedule::parse("0 8 * * 1-5").unwrap();
+        assert_eq!(output.schedule, Some(schedule.clone()));
+        let fires_at = output.fires_at.unwrap();
+        let now = chrono::Utc::now();
+        assert!(fires_at > now);
+        assert_eq!(schedule.next_after_local(now), Some(fires_at));
+        let text = output.render(&mut ResourcesTracker::new());
+        assert!(text.contains("Recurring wakeup"), "{text}");
+        assert!(text.contains("\"0 8 * * 1-5\""), "{text}");
+        assert!(text.contains(&format_local(fires_at)), "{text}");
+        assert!(text.contains("do not schedule it again"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn schedule_takes_exactly_one_of_delay_and_cron() {
+        let tool = ScheduleWakeupTool;
+        let mut fixture = ToolTestFixture::new().with_wakeups();
+        let mut context = fixture.context();
+
+        let mut both = ScheduleWakeupInput {
+            delay_seconds: Some(60),
+            cron: Some("0 8 * * *".into()),
+            prompt: "x".into(),
+        };
+        let err = tool.execute(&mut context, &mut both).await.unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
+
+        let mut neither = ScheduleWakeupInput {
+            prompt: "x".into(),
+            ..Default::default()
+        };
+        let err = tool.execute(&mut context, &mut neither).await.unwrap_err();
+        assert!(err.to_string().contains("delay_seconds"), "{err}");
+
+        let mut invalid = ScheduleWakeupInput {
+            cron: Some("0 0 8 * * 1-5".into()),
+            prompt: "x".into(),
+            ..Default::default()
+        };
+        let err = tool.execute(&mut context, &mut invalid).await.unwrap_err();
+        assert!(err.to_string().contains("5 fields"), "{err}");
+    }
+
+    #[test]
+    fn inputs_recorded_before_cron_still_parse() {
+        let input: ScheduleWakeupInput =
+            serde_json::from_value(serde_json::json!({"delay_seconds": 60, "prompt": "x"}))
+                .unwrap();
+        assert_eq!(input.delay_seconds, Some(60));
+        assert_eq!(input.cron, None);
     }
 }
