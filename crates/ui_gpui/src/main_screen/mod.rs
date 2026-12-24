@@ -137,6 +137,9 @@ pub struct MainScreen {
     profile_sweep_task: Option<Task<()>>,
     profile_animation_frames: Vec<Instant>,
 
+    /// The chat area's width with the sidebars at rest (see
+    /// [`Self::sync_chat_area_width`]).
+    chat_area_width: Option<Pixels>,
     /// Current (persisted) width of the right review sidebar when expanded.
     right_sidebar_width: Pixels,
     /// Whether the user is currently dragging the sidebar's resize handle.
@@ -288,6 +291,7 @@ impl MainScreen {
             profile_sweep_task: None,
             profile_animation_frames: Vec::new(),
 
+            chat_area_width: None,
             right_sidebar_width: px(initial_sidebar_width.round()),
             right_sidebar_resizing: false,
             voice_transcript_open: false,
@@ -570,6 +574,41 @@ impl MainScreen {
             let frames = std::mem::take(&mut self.profile_animation_frames);
             eprint!("{}", frame_profile::animation_report("sidebar", &frames));
         }
+    }
+
+    /// Tell the conversation the width its column is laid out for, and
+    /// return the column's width. It is the chat area's width with the
+    /// sidebars at rest: an animating sidebar must not change the column on
+    /// every frame, which would re-wrap every row (see
+    /// [`MessagesView::set_chat_area_width`]). A resize drag keeps the width
+    /// it started with until the handle is let go.
+    fn sync_chat_area_width(
+        &mut self,
+        window: &gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> Pixels {
+        let chat_area = match self.chat_area_width {
+            Some(width) if self.right_sidebar_resizing => width,
+            _ => {
+                let left = if self.sidebar_collapsed {
+                    px(0.)
+                } else {
+                    crate::sidebar::sidebar_width(cx)
+                };
+                let right = if self.right_sidebar_collapsed {
+                    px(0.)
+                } else {
+                    self.right_sidebar_width
+                };
+                (window.viewport_size().width - left - right).max(px(0.))
+            }
+        };
+        self.chat_area_width = Some(chat_area);
+        let font_size = cx.theme().font_size;
+        self.messages_view.update(cx, |view, _| {
+            view.set_chat_area_width(chat_area);
+            view.column_width(font_size)
+        })
     }
 
     /// Current left (project) sidebar animation scale.
@@ -1946,10 +1985,7 @@ impl Render for MainScreen {
         let right_sidebar_scale = self.right_sidebar_animation_scale();
         let left_width = animated_width(crate::sidebar::sidebar_width(cx), sidebar_scale);
         let right_width = animated_width(self.right_sidebar_width, right_sidebar_scale);
-        let chat_width = crate::messages::column_width(
-            window.viewport_size().width - left_width - right_width,
-            cx.theme().font_size,
-        );
+        let chat_width = self.sync_chat_area_width(window, cx);
         let permission_prompts = self.render_permission_prompts(cx);
         self.sync_question_prompt(window, cx);
         let question_prompt = self.question_prompt.clone();

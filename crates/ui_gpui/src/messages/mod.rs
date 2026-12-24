@@ -78,6 +78,10 @@ struct SavedScroll {
 /// entirely.
 pub struct MessagesView {
     last_font_size: Option<Pixels>,
+    /// The width the host lays the conversation out for (see
+    /// [`Self::set_chat_area_width`]); the column follows the list's
+    /// container while unset.
+    chat_area_width: Option<Pixels>,
     message_queue: Arc<Mutex<Vec<Entity<MessageContainer>>>>,
     current_pending_message: Arc<Mutex<Option<String>>>,
     /// Current project (used to detect cross-project tool calls)
@@ -204,6 +208,7 @@ impl MessagesView {
 
         Self {
             last_font_size: None,
+            chat_area_width: None,
             message_queue,
             current_pending_message: Arc::new(Mutex::new(None)),
             current_project: Arc::new(Mutex::new(String::new())),
@@ -480,6 +485,31 @@ impl MessagesView {
     fn stop_animation(&mut self) {
         self.animation_active.set(false);
         self.smooth_scroll_task = None;
+    }
+
+    /// The width the conversation's column is laid out for: the chat area
+    /// once the sidebars rest, not the width they pass while they animate or
+    /// are dragged. The column then changes once per toggle instead of every
+    /// frame, so rows keep their wrapping while a sidebar slides (the list is
+    /// as wide as the window, see the `messages` container). A changed width
+    /// re-measures the rows: they wrap differently.
+    pub fn set_chat_area_width(&mut self, width: Pixels) {
+        if self
+            .chat_area_width
+            .replace(width)
+            .is_some_and(|old| old != width)
+        {
+            self.list_state.remeasure();
+        }
+    }
+
+    /// The width of the conversation's column (rows and composer).
+    pub fn column_width(&self, font_size: Pixels) -> Pixels {
+        column_width(
+            self.chat_area_width
+                .unwrap_or_else(|| self.list_bounds.get().size.width),
+            font_size,
+        )
     }
 
     fn remeasure_preserving_anchor(&self) {
@@ -1104,7 +1134,7 @@ impl Render for MessagesView {
                 // The list is wider than its viewport (see the `messages`
                 // container), so a narrow column limits the rows, not the
                 // list's width.
-                let max_width = column_width(this.list_bounds.get().size.width, font_size);
+                let max_width = this.column_width(font_size);
                 let row = div()
                     .w_full()
                     .flex()
