@@ -3,7 +3,7 @@
 //! Kept deliberately small: the models we actually use, plus aliases for the
 //! IDs proxies give them. Discovery and user overrides cover the rest.
 
-use super::ReasoningSpec;
+use super::{Pricing, ReasoningSpec};
 use crate::provider_config::EditFormat;
 use serde::Deserialize;
 use std::sync::LazyLock;
@@ -18,6 +18,9 @@ pub struct CatalogEntry {
     pub max_output: Option<u32>,
     pub edit_format: Option<EditFormat>,
     pub reasoning: Option<ReasoningSpec>,
+    /// Approximate list prices, from the provider's pricing page.
+    #[serde(default)]
+    pub pricing: Option<Pricing>,
 }
 
 static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
@@ -94,6 +97,26 @@ mod tests {
             "claude-haiku-4-5"
         );
         assert!(lookup("claude-opus-4").is_none());
+    }
+
+    #[test]
+    fn priced_models_charge_less_for_cache_reads_than_for_input() {
+        let priced: Vec<_> = CATALOG
+            .iter()
+            .filter_map(|entry| entry.pricing.map(|pricing| (entry, pricing)))
+            .collect();
+        assert!(!priced.is_empty());
+        for (entry, pricing) in priced {
+            let rates = pricing.rates;
+            assert!(
+                rates.input > 0.0 && rates.output > rates.input,
+                "{}",
+                entry.id
+            );
+            assert!(rates.cache_read.unwrap() < rates.input, "{}", entry.id);
+        }
+        let sonnet = lookup("anthropic--claude-4.6-sonnet").unwrap();
+        assert_eq!(sonnet.pricing.unwrap().rates.output, 15.0);
     }
 
     #[test]

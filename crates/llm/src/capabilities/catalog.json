@@ -2,6 +2,7 @@
   {
     "id": "claude-fable-5-1",
     "name": "Claude Fable 5.1",
+    "pricing": { "input": 10, "output": 50, "cache_read": 0.25, "cache_write": 12.5 },
     "context_window": 1000000,
     "max_output": 128000,
     "reasoning": { "style": "anthropic-adaptive", "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" }
@@ -9,6 +10,7 @@
   {
     "id": "claude-fable-5",
     "name": "Claude Fable 5",
+    "pricing": { "input": 10, "output": 50, "cache_read": 1, "cache_write": 12.5 },
     "context_window": 1000000,
     "max_output": 128000,
     "reasoning": { "style": "anthropic-adaptive", "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" }
@@ -16,6 +18,7 @@
   {
     "id": "claude-opus-5-5",
     "name": "Claude Opus 5.5",
+    "pricing": { "input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5 },
     "context_window": 1000000,
     "max_output": 128000,
     "reasoning": { "style": "anthropic-adaptive", "levels": ["low", "medium", "high", "xhigh", "max"], "default": "medium" }
@@ -23,6 +26,7 @@
   {
     "id": "claude-opus-5",
     "name": "Claude Opus 5",
+    "pricing": { "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25 },
     "context_window": 1000000,
     "max_output": 128000,
     "reasoning": { "style": "anthropic-adaptive", "levels": ["off", "low", "medium", "high", "xhigh", "max"], "default": "high" }
@@ -30,6 +34,7 @@
   {
     "id": "claude-opus-4-8",
     "name": "Claude Opus 4.8",
+    "pricing": { "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25 },
     "aliases": ["anthropic--claude-4.8-opus"],
     "context_window": 1000000,
     "max_output": 128000,
@@ -38,6 +43,7 @@
   {
     "id": "claude-opus-4-7",
     "name": "Claude Opus 4.7",
+    "pricing": { "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25 },
     "aliases": ["anthropic--claude-4.7-opus"],
     "context_window": 1000000,
     "max_output": 128000,
@@ -46,6 +52,7 @@
   {
     "id": "claude-opus-4-6",
     "name": "Claude Opus 4.6",
+    "pricing": { "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25 },
     "aliases": ["anthropic--claude-4.6-opus"],
     "context_window": 1000000,
     "max_output": 128000,
@@ -54,6 +61,7 @@
   {
     "id": "claude-sonnet-5-5",
     "name": "Claude Sonnet 5.5",
+    "pricing": { "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5 },
     "context_window": 1000000,
     "max_output": 128000,
     "reasoning": { "style": "anthropic-adaptive", "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" }
@@ -61,6 +69,7 @@
   {
     "id": "claude-sonnet-5",
     "name": "Claude Sonnet 5",
+    "pricing": { "input": 2, "output": 10, "cache_read": 0.2, "cache_write": 2.5 },
     "context_window": 1000000,
     "max_output": 128000,
     "reasoning": { "style": "anthropic-adaptive", "levels": ["off", "low", "medium", "high", "xhigh", "max"], "default": "high" }
@@ -68,6 +77,7 @@
   {
     "id": "claude-sonnet-4-6",
     "name": "Claude Sonnet 4.6",
+    "pricing": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75 },
     "aliases": ["anthropic--claude-4.6-sonnet"],
     "context_window": 1000000,
     "max_output": 128000,
@@ -76,6 +86,7 @@
   {
     "id": "claude-sonnet-4-5",
     "name": "Claude Sonnet 4.5",
+    "pricing": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75 },
     "aliases": ["anthropic--claude-4.5-sonnet"],
     "context_window": 200000,
     "max_output": 64000,
@@ -84,6 +95,7 @@
   {
     "id": "claude-haiku-5-5",
     "name": "Claude Haiku 5.5",
+    "pricing": { "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125, "long_prompt": { "above_tokens": 100000, "input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write": 0.625 } },
     "context_window": 1000000,
     "max_output": 128000,
     "reasoning": { "style": "anthropic-adaptive", "levels": ["off", "low", "medium", "high", "xhigh", "max"], "default": "medium" }
@@ -91,6 +103,7 @@
   {
     "id": "claude-haiku-4-5",
     "name": "Claude Haiku 4.5",
+    "pricing": { "input": 1, "output": 5, "cache_read": 0.1, "cache_write": 1.25 },
     "aliases": ["anthropic--claude-4.5-haiku"],
     "context_window": 200000,
     "max_output": 64000,
@@ -99,6 +112,7 @@
   {
     "id": "gpt-6.2-sol",
     "name": "GPT-6.2 Sol",
+    "pricing": { "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5, "long_prompt": { "above_tokens": 272000, "input": 4, "output": 15, "cache_read": 0.2 } },
     "context_window": 272000,
     "edit_format": "diff",
     "reasoning": { "style": "openai-responses", "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" }
@@ -106,6 +120,7 @@
   {
     "id": "gpt-6.1-sol",
     "name": "GPT-6.1 Sol",
+    "pricing": { "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5, "long_prompt": { "above_tokens": 272000, "input": 4, "output": 15, "cache_read": 0.2 } },
     "context_window": 272000,
     "edit_format": "diff",
     "reasoning": { "style": "openai-responses", "levels": ["low", "medium", "high", "xhigh"], "default": "high" }
@@ -113,6 +128,7 @@
   {
     "id": "gpt-6-astra",
     "name": "GPT-6 Astra",
+    "pricing": { "input": 10, "output": 50, "cache_read": 1, "cache_write": 12.5, "long_prompt": { "above_tokens": 272000, "input": 20, "output": 75, "cache_read": 2 } },
     "context_window": 272000,
     "edit_format": "diff",
     "reasoning": { "style": "openai-responses", "levels": ["low", "medium", "high", "xhigh"], "default": "high" }
@@ -120,6 +136,7 @@
   {
     "id": "gpt-6-luna",
     "name": "GPT-6 Luna",
+    "pricing": { "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125, "long_prompt": { "above_tokens": 272000, "input": 0.2, "output": 0.75, "cache_read": 0.02 } },
     "context_window": 1050000,
     "max_output": 128000,
     "edit_format": "diff",
@@ -128,6 +145,7 @@
   {
     "id": "gpt-5.6-sol",
     "name": "GPT-5.6 Sol",
+    "pricing": { "input": 5, "output": 30, "cache_read": 0.5, "cache_write": 6.25, "long_prompt": { "above_tokens": 272000, "input": 10, "output": 45, "cache_read": 1 } },
     "context_window": 272000,
     "edit_format": "diff",
     "reasoning": { "style": "openai-responses", "levels": ["low", "medium", "high", "xhigh"], "default": "high" }
@@ -142,6 +160,7 @@
   {
     "id": "gpt-5.6-luna",
     "name": "GPT-5.6 Luna",
+    "pricing": { "input": 0.2, "output": 1.2, "cache_read": 0.02, "cache_write": 0.25, "long_prompt": { "above_tokens": 272000, "input": 0.4, "output": 1.8, "cache_read": 0.04 } },
     "context_window": 1050000,
     "max_output": 128000,
     "edit_format": "diff",
@@ -157,6 +176,7 @@
   {
     "id": "gpt-5.5",
     "name": "GPT-5.5",
+    "pricing": { "input": 5, "output": 30, "cache_read": 0.5, "long_prompt": { "above_tokens": 272000, "input": 10, "output": 45, "cache_read": 1 } },
     "context_window": 272000,
     "edit_format": "diff",
     "reasoning": { "style": "openai-responses", "levels": ["low", "medium", "high", "xhigh"], "default": "high" }

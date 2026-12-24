@@ -14,9 +14,11 @@
 pub mod catalog;
 mod effort;
 mod fallback;
+mod pricing;
 mod reasoning;
 
 pub use effort::Effort;
+pub use pricing::{LongPromptRates, Pricing, TokenRates};
 pub use reasoning::{ReasoningSpec, ReasoningStyle};
 
 use crate::discovery::DiscoveredModel;
@@ -49,6 +51,11 @@ pub fn context_budget(model_id: &str) -> u32 {
     } else {
         DEFAULT_CONTEXT_BUDGET
     }
+}
+
+/// The approximate list prices of `model_id`, when the catalog knows them.
+pub fn catalog_pricing(model_id: &str) -> Option<Pricing> {
+    catalog::lookup(model_id).and_then(|entry| entry.pricing)
 }
 
 /// Output limit requested from Anthropic models. Larger limits need
