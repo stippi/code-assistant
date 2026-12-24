@@ -393,6 +393,8 @@ pub struct DefaultSubAgentRunner {
     transcripts: Option<Arc<dyn SubAgentTranscripts>>,
     /// Where the parent spills tool results too large for the conversation.
     output_spill: Option<Arc<crate::tools::output_spill::OutputSpill>>,
+    /// Records the sub-agents' usage for the parent session.
+    usage: Option<crate::usage::UsageMeter>,
 }
 
 impl DefaultSubAgentRunner {
@@ -430,7 +432,14 @@ impl DefaultSubAgentRunner {
             background: None,
             transcripts: None,
             output_spill: None,
+            usage: None,
         }
+    }
+
+    /// Record the sub-agents' usage with `meter`.
+    pub fn with_usage_meter(mut self, meter: crate::usage::UsageMeter) -> Self {
+        self.usage = Some(meter);
+        self
     }
 
     /// Spill sub-agents' large tool results where the parent spills its own.
@@ -568,6 +577,10 @@ impl DefaultSubAgentRunner {
                 )
                 .await?
             }
+        };
+        let llm_provider = match &self.usage {
+            Some(meter) => meter.clone().wrap(llm_provider),
+            None => llm_provider,
         };
 
         let project_manager: Arc<dyn crate::config::ProjectManager> =

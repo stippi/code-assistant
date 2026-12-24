@@ -82,6 +82,8 @@ pub struct LlmToolCallReviewer {
     /// Overrides client construction (tests); `None` uses the providers.
     client_factory: Option<LlmClientFactory>,
     client: Mutex<Option<Box<dyn LLMProvider>>>,
+    /// Records the reviews' usage for the session.
+    usage: Option<crate::usage::UsageMeter>,
 }
 
 impl LlmToolCallReviewer {
@@ -102,14 +104,22 @@ impl LlmToolCallReviewer {
             project_dir,
             client_factory,
             client: Mutex::new(None),
+            usage: None,
         }
+    }
+
+    /// Record the reviews' usage with (a copy of) `meter`, attributed to
+    /// the reviewer and its model.
+    pub fn with_usage(mut self, meter: crate::usage::UsageMeter) -> Self {
+        self.usage = Some(meter.for_source(crate::usage::UsageSource::Reviewer, &self.model));
+        self
     }
 
     async fn ask(&self, request: LLMRequest) -> Result<String> {
         // One review at a time per run: parallel tool calls queue here.
         let mut client = self.client.lock().await;
         if client.is_none() {
-            *client = Some(match &self.client_factory {
+            let created = match &self.client_factory {
                 Some(factory) => factory(&self.model)?,
                 None => {
                     llm::factory::create_llm_client_from_model(
@@ -121,6 +131,10 @@ impl LlmToolCallReviewer {
                     )
                     .await?
                 }
+            };
+            *client = Some(match &self.usage {
+                Some(meter) => meter.clone().wrap(created),
+                None => created,
             });
         }
         let send = client

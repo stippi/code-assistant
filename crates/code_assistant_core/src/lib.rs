@@ -30,6 +30,7 @@ pub mod tools;
 pub mod types;
 pub mod ui;
 pub mod updates;
+pub mod usage;
 pub mod utils;
 pub mod version;
 pub mod voice;

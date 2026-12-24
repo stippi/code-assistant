@@ -2846,6 +2846,7 @@ async fn run_command(ctx: ServiceCtx, command: Command, permit: tokio::sync::Own
 }
 
 mod browsers;
+mod costs;
 mod files;
 pub use files::{
     DirEntry, DirListing, EntryKind, FileContent, ProjectDir, ProjectFile, ProjectFiles,
