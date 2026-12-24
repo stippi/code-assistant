@@ -1489,6 +1489,42 @@ impl SessionService {
         .await
     }
 
+    /// The open `ask_question` requests of a session, oldest first, with
+    /// the ids [`Self::answer_pending_questions`] takes. Empty when the
+    /// session waits for nothing (or is not loaded).
+    pub async fn pending_questions(
+        &self,
+        session_id: String,
+    ) -> Result<Vec<crate::session::questions::UserQuestionRequest>> {
+        self.call_control(move |ctx| async move {
+            let manager = ctx.manager.lock().await;
+            Ok(manager.pending_questions(&session_id))
+        })
+        .await
+    }
+
+    /// Answer an open `ask_question` request on the user's behalf (voice
+    /// mode, another agent). Unlike [`Self::answer_questions`], which takes
+    /// what a frontend's form produced, the answers are checked first: one
+    /// per question, known option labels only, at most one for a
+    /// single-select question, a selection or a comment each. On any
+    /// mismatch, or when the request is no longer open, nothing is sent
+    /// and the error says why. Otherwise the asking agent continues and
+    /// every view's question card closes, as if answered there. Returns the
+    /// answers as the agent got them (selections in option order).
+    pub async fn answer_pending_questions(
+        &self,
+        session_id: String,
+        request_id: String,
+        answers: Vec<crate::session::questions::QuestionAnswer>,
+    ) -> Result<Vec<crate::session::questions::QuestionAnswer>> {
+        self.call_control(move |ctx| async move {
+            let manager = ctx.manager.lock().await;
+            manager.answer_question_request(&session_id, &request_id, &answers)
+        })
+        .await
+    }
+
     // ========================================================================
     // Session branching
     // ========================================================================
@@ -2855,6 +2891,8 @@ mod lifecycle;
 mod new_context;
 mod pull_requests;
 
+#[cfg(test)]
+mod question_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]

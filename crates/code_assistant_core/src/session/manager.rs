@@ -2536,6 +2536,32 @@ impl SessionManager {
         Ok(instance.pending_questions.resolve(request_id, outcome))
     }
 
+    /// The open `ask_question` requests of a session, oldest first. A
+    /// session that is not loaded has none.
+    pub fn pending_questions(
+        &self,
+        session_id: &str,
+    ) -> Vec<crate::session::questions::UserQuestionRequest> {
+        self.active_sessions
+            .get(session_id)
+            .map(|instance| instance.pending_questions.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Answer an open `ask_question` request after checking the answers
+    /// against it ([`crate::session::questions::PendingQuestions::answer`]).
+    pub fn answer_question_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answers: &[crate::session::questions::QuestionAnswer],
+    ) -> Result<Vec<crate::session::questions::QuestionAnswer>> {
+        let instance = self.active_sessions.get(session_id).ok_or_else(|| {
+            anyhow::anyhow!("the conversation {session_id} has no open questions")
+        })?;
+        instance.pending_questions.answer(request_id, answers)
+    }
+
     /// Feed a user's decision back to a pending permission request.
     /// Returns false when the request is unknown (already settled).
     pub fn resolve_permission_request(
