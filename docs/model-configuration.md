@@ -32,6 +32,11 @@ Context limits for compaction and the context ring
 at `capabilities::context_budget`), the edit format a new
 session locks in, and the effort levels a selector offers all come from here.
 
+Prices for the cost overview resolve the same way
+(`ConfigurationSystem::model_pricing`): the selection entry's `pricing`,
+else the catalog's `pricing` for the model's ID or `behaves_like`; see
+[cost-overview.md](cost-overview.md).
+
 ## From effort to request
 
 `SessionModelConfig { model_name, effort }` is stored per session; `None`
@@ -78,4 +83,6 @@ Add an entry to `catalog.json` — `id`, `name`, `context_window`,
 `max_output`, `edit_format` if it needs the diff guard, and `reasoning` with
 the style, the supported `levels` (ascending, `off` only if reasoning can be
 switched off) and the `default`. Proxy IDs for the same model go into
-`aliases`. The catalog tests check that every default is a supported level.
+`aliases`. `pricing` holds the list prices from the provider's pricing page
+(USD per million tokens; see [cost-overview.md](cost-overview.md)); leave
+it out when they cannot be checked there. The catalog tests check that every default is a supported level.
