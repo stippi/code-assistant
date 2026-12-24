@@ -32,10 +32,18 @@ Context limits for compaction and the context ring
 at `capabilities::context_budget`), the edit format a new
 session locks in, and the effort levels a selector offers all come from here.
 
-Prices for the cost overview resolve the same way
-(`ConfigurationSystem::model_pricing`): the selection entry's `pricing`,
-else the catalog's `pricing` for the model's ID or `behaves_like`; see
-[cost-overview.md](cost-overview.md).
+Token prices are not part of the catalog. For the cost overview a selection
+entry may carry the prices the user pays, used for requests whose provider
+reports no cost (`ConfigurationSystem::model_pricing`; USD per million
+tokens, `cache_read`/`cache_write` default to the input price):
+
+```json
+{ "provider": "anthropic-main", "id": "claude-sonnet-5-5",
+  "pricing": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75 } }
+```
+
+An imported `models.json` entry keeps its `pricing`. See
+[cost-overview.md](cost-overview.md#configured-prices).
 
 ## From effort to request
 
@@ -83,6 +91,4 @@ Add an entry to `catalog.json` — `id`, `name`, `context_window`,
 `max_output`, `edit_format` if it needs the diff guard, and `reasoning` with
 the style, the supported `levels` (ascending, `off` only if reasoning can be
 switched off) and the `default`. Proxy IDs for the same model go into
-`aliases`. `pricing` holds the list prices from the provider's pricing page
-(USD per million tokens; see [cost-overview.md](cost-overview.md)); leave
-it out when they cannot be checked there. The catalog tests check that every default is a supported level.
+`aliases`. The catalog tests check that every default is a supported level.

@@ -87,6 +87,10 @@ An entry only holds what you override:
 - `default_effort` — effort for sessions that did not choose one
 - `config` — extra request fields, merged into every request as a JSON Merge
   Patch (objects merge, `null` removes a field the client sends)
+- `pricing` — what the model's tokens cost you, in USD per million tokens
+  (`input`, `output`, `cache_read`, `cache_write`), for *Settings → Costs*
+  when the provider reports no cost; see
+  [cost-overview.md](cost-overview.md#configured-prices)
 
 As long as there is no `model-selection.json`, the entries of an old
 `models.json` are imported: their names stay (sessions refer to them), their
