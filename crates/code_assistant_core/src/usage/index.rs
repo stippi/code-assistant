@@ -140,10 +140,12 @@ pub fn sync(
             entry.deleted = false;
             changed = true;
         }
-        let stamp = file_stamp(&path);
+        let mut stamp = file_stamp(&path);
         if entry.backfilled && stamp.is_some() && entry.stamp == stamp {
             continue;
         }
+        // Stamped before reading: a line appended meanwhile is read now
+        // or changes the stamp again, so it is never left out.
         let mut lines = read_lines(&path);
         let mut backfilled = lines
             .iter()
@@ -151,16 +153,14 @@ pub fn sync(
         if !backfilled {
             match backfill(persistence, id, prices) {
                 Ok(()) => {
+                    stamp = file_stamp(&path);
                     lines = read_lines(&path);
                     backfilled = true;
                 }
                 Err(error) => warn!("Failed to read the earlier usage of {id}: {error:#}"),
             }
         }
-        // Stamped before reading would be safer against a concurrent
-        // append, but a line appended meanwhile only changes the stamp
-        // again, so the next sync reads the file once more.
-        entry.stamp = file_stamp(&path);
+        entry.stamp = stamp;
         entry.backfilled = backfilled;
         entry.buckets = summarize(&lines);
         changed = true;
