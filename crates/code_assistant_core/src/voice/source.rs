@@ -53,7 +53,7 @@ impl OpenRequests {
                 NotificationKind::NeedsPermission { tool } => {
                     format!("waiting for permission to run {tool}")
                 }
-                _ => "waiting for answers to its questions".to_string(),
+                _ => super::tools::QUESTIONS_LABEL.to_string(),
             })
     }
 }

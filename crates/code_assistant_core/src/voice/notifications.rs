@@ -91,7 +91,10 @@ fn render(entries: &[Notification]) -> String {
                 NotificationKind::NeedsPermission { tool } => {
                     format!("is waiting for permission to run `{tool}`")
                 }
-                NotificationKind::NeedsAnswer => "is waiting for answers to its questions".into(),
+                NotificationKind::NeedsAnswer => "is waiting for answers to its questions \
+                    (get_conversation shows them; answer_question answers them with what the \
+                    user says)"
+                    .into(),
             };
             let project = if entry.project.is_empty() {
                 String::new()
@@ -136,6 +139,15 @@ mod tests {
         assert!(message.find("id b").unwrap() < message.find("id a").unwrap());
         assert!(!message.contains("questions"));
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn a_wait_on_questions_points_to_the_tools_that_answer_them() {
+        let mut queue = NotificationQueue::default();
+        queue.push(note("a", NotificationKind::NeedsAnswer));
+        let message = queue.take_message().unwrap();
+        assert!(message.contains("get_conversation shows them"), "{message}");
+        assert!(message.contains("answer_question"), "{message}");
     }
 
     #[test]

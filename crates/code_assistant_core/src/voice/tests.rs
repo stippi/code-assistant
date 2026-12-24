@@ -825,3 +825,263 @@ async fn a_renewed_session_learns_which_answer_the_user_cut_off() {
     );
     h.voice.stop();
 }
+
+/// A session service whose agent asks two questions (database: one of
+/// Postgres/SQLite; targets: any of macOS/Linux) and then answers "done".
+fn asking_session_service(dir: &tempfile::TempDir) -> SessionService {
+    let events = EventStream::new();
+    let mut registry = crate::tools::core::ToolRegistry::new();
+    crate::tools::register_default_tools(&mut registry, &Default::default());
+    crate::tools::register_interactive_tools(&mut registry);
+    let registry = Arc::new(registry);
+    let mut manager = SessionManager::new(
+        FileSessionPersistence::new_with_root_dir(dir.path().to_path_buf()),
+        SessionConfig::default(),
+        "test-model".to_string(),
+        registry.clone(),
+        events.clone(),
+    );
+    manager.set_tool_registry_provider(Arc::new(
+        move |_: crate::session::manager::RegistryRequest| {
+            let registry = registry.clone();
+            Box::pin(async move { registry })
+        },
+    ));
+    let llm = MockLLMProvider::new(vec![
+        Ok(create_test_response_text("done")),
+        Ok(crate::mocks::create_test_response(
+            "ask-1",
+            "ask_question",
+            serde_json::json!({
+                "questions": [
+                    {
+                        "question": "Which database?",
+                        "header": "Database",
+                        "options": [
+                            { "label": "Postgres", "description": "a server" },
+                            { "label": "SQLite" }
+                        ]
+                    },
+                    {
+                        "question": "Which targets?",
+                        "options": [{ "label": "macOS" }, { "label": "Linux" }],
+                        "multi_select": true
+                    }
+                ]
+            }),
+            "Two questions first.",
+        )),
+    ]);
+    let runtime = Arc::new(AgentRuntimeOptions {
+        record_path: None,
+        playback_path: None,
+        fast_playback: false,
+        command_executor_factory: Arc::new(|_| {
+            Box::new(crate::mocks::create_command_executor_mock())
+        }),
+        project_manager_factory: default_project_manager_factory(),
+        llm_client_factory: Some(llm.into_factory()),
+        pull_requests: None,
+    });
+    let (sessions, worker) =
+        SessionService::new(Arc::new(tokio::sync::Mutex::new(manager)), runtime, events);
+    tokio::spawn(worker);
+    sessions
+}
+
+/// Start a turn whose agent asks its questions; returns once they are open.
+async fn conversation_with_open_questions(sessions: &SessionService) -> String {
+    let id = sessions.create_session(None, None).await.unwrap();
+    let mut events = sessions.subscribe();
+    sessions
+        .send_user_message(id.clone(), "set it up".into(), Vec::new(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let crate::session::EventPayload::Ui(UiEvent::RequestUserQuestions { .. }) =
+                events.recv().await.unwrap().payload
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("no questions asked");
+    id
+}
+
+async fn call(tools: &tools::VoiceTools, name: &str, args: serde_json::Value) -> serde_json::Value {
+    let outcome = tools.call(name, &args.to_string()).await;
+    serde_json::from_str(&outcome.output).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_voice_agent_reads_open_questions_and_answers_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = asking_session_service(&dir);
+    let id = conversation_with_open_questions(&sessions).await;
+    // Voice mode started after the question: no event filled its requests.
+    let tools = tools::VoiceTools::new(sessions.clone(), source::OpenRequests::default());
+
+    let read = call(
+        &tools,
+        "get_conversation",
+        serde_json::json!({ "conversation_id": id }),
+    )
+    .await;
+    assert_eq!(read["state"], tools::QUESTIONS_LABEL);
+    let round = &read["open_questions"][0];
+    assert!(
+        round["request_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("question-")
+    );
+    let first = &round["questions"][0];
+    assert_eq!(first["number"], 1);
+    assert_eq!(first["question"], "Which database?");
+    assert_eq!(first["topic"], "Database");
+    assert_eq!(first["choose"], "one");
+    assert_eq!(first["options"][0]["description"], "a server");
+    assert_eq!(first["options"][1]["number"], 2);
+    assert_eq!(first["options"][1]["label"], "SQLite");
+    assert_eq!(round["questions"][1]["choose"], "one or more");
+
+    // Wrong answers come back as errors and leave the questions open.
+    for (wrong, says) in [
+        (
+            serde_json::json!([{ "selected": ["MySQL"] }, { "selected": [1] }]),
+            "not an option",
+        ),
+        (
+            serde_json::json!([{ "selected": [1, 2] }, { "selected": [1] }]),
+            "only one option",
+        ),
+        (
+            serde_json::json!([{ "selected": [2] }]),
+            "expected 2 answer(s)",
+        ),
+        (
+            serde_json::json!([{ "selected": [3] }, { "selected": [1] }]),
+            "no option 3",
+        ),
+        (
+            serde_json::json!([{ "comment": " " }, { "selected": [1] }]),
+            "choose an option or give a comment",
+        ),
+    ] {
+        let output = call(
+            &tools,
+            "answer_question",
+            serde_json::json!({ "conversation_id": id, "answers": wrong }),
+        )
+        .await;
+        let error = output["error"].as_str().unwrap_or_default();
+        assert!(error.contains(says), "{wrong}: {output}");
+    }
+    assert_eq!(
+        sessions.pending_questions(id.clone()).await.unwrap().len(),
+        1
+    );
+
+    let outcome = tools
+        .call(
+            "answer_question",
+            &serde_json::json!({
+                "conversation_id": id,
+                "answers": [
+                    { "selected": [2] },
+                    { "selected": ["linux", "macOS"], "comment": "Linux first" }
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+    let output: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+    assert_eq!(
+        output["answers"][0]["selected"],
+        serde_json::json!(["SQLite"])
+    );
+    assert_eq!(
+        output["answers"][1]["selected"],
+        serde_json::json!(["macOS", "Linux"])
+    );
+    assert_eq!(
+        outcome.effects,
+        vec![
+            tools::ToolEffect::Read(id.clone()),
+            tools::ToolEffect::Touched(id.clone())
+        ]
+    );
+
+    // The agent continued with the answers and finished.
+    wait_idle(&sessions, &id).await;
+    let read = call(
+        &tools,
+        "get_conversation",
+        serde_json::json!({ "conversation_id": id }),
+    )
+    .await;
+    assert_eq!(read["state"], "idle");
+    assert!(read.get("open_questions").is_none(), "{read}");
+    assert_eq!(read["last_agent_message"], "done");
+
+    let output = call(
+        &tools,
+        "answer_question",
+        serde_json::json!({ "conversation_id": id, "answers": [{ "selected": [1] }] }),
+    )
+    .await;
+    assert!(
+        output["error"]
+            .as_str()
+            .unwrap()
+            .contains("no open questions"),
+        "{output}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_alone_answers_a_question_and_a_stale_round_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = asking_session_service(&dir);
+    let id = conversation_with_open_questions(&sessions).await;
+    let tools = tools::VoiceTools::new(sessions.clone(), source::OpenRequests::default());
+
+    let output = call(
+        &tools,
+        "answer_question",
+        serde_json::json!({
+            "conversation_id": id,
+            "request_id": "question-0",
+            "answers": [{ "comment": "x" }, { "comment": "y" }]
+        }),
+    )
+    .await;
+    assert!(
+        output["error"].as_str().unwrap().contains("no longer open"),
+        "{output}"
+    );
+
+    let request_id = sessions.pending_questions(id.clone()).await.unwrap()[0]
+        .request_id
+        .clone();
+    let output = call(
+        &tools,
+        "answer_question",
+        serde_json::json!({
+            "conversation_id": id,
+            "request_id": request_id,
+            "answers": [
+                { "comment": "neither, use DuckDB" },
+                { "selected": ["Linux"] }
+            ]
+        }),
+    )
+    .await;
+    assert!(output.get("error").is_none(), "{output}");
+    assert_eq!(output["answers"][0]["selected"], serde_json::json!([]));
+    assert_eq!(output["answers"][0]["comment"], "neither, use DuckDB");
+    wait_idle(&sessions, &id).await;
+}

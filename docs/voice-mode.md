@@ -23,8 +23,9 @@ docs", "what did the build session end with?".
   agent while either is speaking. It waits for real silence.
 
 Non-goals for v1: voice input into a normal session's composer (dictation),
-answering permission prompts or questions by voice (see Follow-ups), the
-terminal and ACP frontends.
+answering permission prompts by voice (see Follow-ups), the terminal and
+ACP frontends. Questions an agent asks (`ask_question`) can be read and
+answered by voice (see *Answering questions*).
 
 ## Why not `agent_core::runtime`
 
@@ -39,7 +40,7 @@ the voice agent gets its own event loop. It reuses:
   app, exactly like a frontend;
 - `session_query` — for reading transcripts.
 
-Its four tools are a small dispatch of their own (`voice::tools`), not a
+Its tools are a small dispatch of their own (`voice::tools`), not a
 `tools_core` registry: they need none of the tool context (command executor,
 permissions, rendering) and are declared to the realtime session as plain
 function schemas.
@@ -135,7 +136,8 @@ states). Every tool returns at once. None waits for a conversation's agent to fi
 | `list_conversations` | `project?`, `include_settled?` (default false), `limit?` (default 20) | `list_sessions` + lifecycle + activity state → `[{id, title, project, branch, state, last_active}]`, where `state` is `running`, `idle`, `errored: …` or `waiting for …` (permission or answers). Sorted by recent activity. |
 | `list_projects` | — | Project names, so `message_conversation` can create sessions in the right place. Can be merged into `list_conversations` later if it turns out to be noise. |
 | `message_conversation` | `conversation_id?`, `project?`, `title?`, `message` | With no id, `create_session(title, project)` (the project must be known) and then send. With an id, `send_or_queue_user_message`. Returns `{conversation_id, status}` with `status` `started` or `queued`. Marks the session as *touched*. |
-| `get_conversation` | `conversation_id`, `full?` (default false) | Default: `{state, last_agent_message}`, the final assistant text of the latest turn. With `full: true`: the last 10 turns, each with the user message and the turn's **last** assistant text only (no thinking, no tool calls, no tool results). Every text is truncated (about 2 000 characters each, with a total cap). Built on `session_query::get_session_content` with `UserText` + `AssistantText` plus grouping by turn. Calling it acknowledges any pending notification for that conversation. |
+| `get_conversation` | `conversation_id`, `full?` (default false) | Default: `{state, last_agent_message}`, the final assistant text of the latest turn. With `full: true`: the last 10 turns, each with the user message and the turn's **last** assistant text only (no thinking, no tool calls, no tool results). Every text is truncated (about 2 000 characters each, with a total cap). Built on `session_query::get_session_content` with `UserText` + `AssistantText` plus grouping by turn. Calling it acknowledges any pending notification for that conversation. When the agent waits on questions, `open_questions` lists them (see *Answering questions*). |
+| `answer_question` | `conversation_id`, `request_id?` (default: the oldest open round), `answers: [{selected?: [label or number], comment?}]` | Answers a conversation's open `ask_question` request on the user's behalf, one answer per question in order. Options are matched by label (case ignored) or number (from 1). Checked by `SessionService::answer_pending_questions`; a mismatch returns an error and sends nothing. Returns the answers as the agent got them. Marks the session as *touched* and acknowledges its notification. |
 
 `message_conversation` replaces separate *create* and *comment* tools, as
 suggested: an empty `conversation_id` means create. The voice agent never
@@ -150,7 +152,8 @@ reads the visible session or switches it. A later option is a
 - running → `Idle`: *finished*
 - running → `Errored`: *failed*
 - `RequestToolPermission` / `RequestUserQuestions`: *waiting for you*
-  (v1 only reports it; it cannot answer)
+  (a permission is only reported; questions the voice agent can read and
+  answer, and the notification says so)
 
 With `notify: "all"` (the default), every session in this process is
 reported. `"touched"` limits it to sessions the voice agent created or
@@ -179,6 +182,39 @@ When flushed, the queued entries are put into **one** text item. One
 
 A "waiting for you" entry is withdrawn when the request is answered in the
 UI before the floor frees up.
+
+## Answering questions
+
+When a conversation's agent asks the user (`ask_question`, see
+`docs/ask-question-tool.md`), the user may be away from the screen. The
+voice agent reads and answers those questions through the core, not the UI:
+
+- `SessionService::pending_questions(session)` returns the session's open
+  `UserQuestionRequest`s, oldest first: request id, questions, options,
+  `multi_select`. `get_conversation` shows them as `open_questions`:
+
+  ```json
+  {"request_id": "question-7", "questions": [
+    {"number": 1, "question": "Which database?", "topic": "Database",
+     "choose": "one", "options": [{"number": 1, "label": "Postgres"},
+                                  {"number": 2, "label": "SQLite"}]}]}
+  ```
+
+  The state reads `waiting for answers to its questions` even when the
+  question was asked before voice mode started.
+- `answer_question` maps each spoken choice to an option label
+  (`UserQuestion::option_for`: exact label, label ignoring case, or
+  number) and calls `SessionService::answer_pending_questions`. That checks
+  the answers against the open request (`UserQuestionRequest::check_answers`:
+  one answer per question, known labels, at most one option for a
+  single-select question, a selection or a comment each; a comment alone
+  is the "other" answer) and resolves it like the UI's *Submit answers*:
+  the agent continues and every view's question card closes. A round that
+  was answered, skipped or stopped meanwhile is an error.
+- The instructions tell the model to read the questions and options to
+  the user and pass on only what the user chose, never to pick an answer
+  itself. Skipping (declining) by voice is not offered; the questions stay
+  open for the UI.
 
 ## Two-level priority: the `Floor` state machine
 
@@ -333,9 +369,8 @@ session) and to fast ones.
 
 ## Follow-ups
 
-- Answer permission prompts and questions by voice
-  (`respond_permission`, `answer_questions` as voice tools, gated by an
-  explicit confirmation step).
+- Answer permission prompts by voice (`respond_permission` as a voice
+  tool, gated by an explicit confirmation step), and skip questions.
 - `stop_conversation` (`request_stop`) and `show_conversation` (open it in
   the UI).
 - Dictation into the normal composer, reusing the `audio` crate.

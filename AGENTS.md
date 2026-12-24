@@ -167,12 +167,16 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
 - `ask_question` tool: up to 4 multiple-choice questions (radio/checkbox +
   comment each); GPUI-only via `tools::register_interactive_tools`; flows
   through `UserInterface::ask_questions` and
-  `SessionService::answer_questions`; see `docs/ask-question-tool.md`
+  `SessionService::answer_questions`; others (voice mode) can read and
+  answer open ones on the user's behalf (`SessionService::pending_questions` /
+  `answer_pending_questions`, which check the answers first); see
+  `docs/ask-question-tool.md`
 
 ### Voice Mode
 - A global voice agent next to the sessions (`code_assistant_core::voice`):
   a realtime speech model (`llm::realtime`, OpenAI Realtime protocol) with
-  tools only for conversations (list, read, message/create)
+  tools only for conversations (list, read, message/create, answer their
+  open questions)
 - Configured in `<config_dir>/voice.json` (*Settings → Voice*), started from
   the GPUI title bar; driven through `VoiceService`, observed via app-scoped
   `UiEvent::VoiceStatusChanged` / `VoiceTranscript`

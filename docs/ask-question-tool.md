@@ -36,3 +36,24 @@ Mirrors the permission prompt flow (`docs/permission-tiers.md`):
   that session like a pending permission); `main_screen/question_prompt.rs`
   renders the oldest request above the input with radios/checkboxes, a
   comment input per question, and *Skip* / *Submit answers*.
+
+## Answering from elsewhere
+
+Answers need not come from the form. `SessionService::pending_questions`
+lists a session's open requests (oldest first) and
+`SessionService::answer_pending_questions` answers one on the user's
+behalf. Unlike `answer_questions`, which takes what the form produced and
+ignores unknown ids, it checks the answers against the open request first
+(`UserQuestionRequest::check_answers`, under the pending store's lock):
+
+- one answer per question, in question order;
+- every selected label names an option of its question;
+- a single-select question takes at most one option;
+- each answer has a selection or a comment (a comment alone is "other").
+
+On a mismatch, or when the request is no longer open, it fails and sends
+nothing; otherwise the agent gets the same `Answered` outcome as from the
+form (selections in option order) and `UserQuestionsResolved` closes the
+card in every view. `OptionChoice` names an option by label or number for
+callers that take spoken or typed choices. The voice agent uses this
+(`answer_question`, see `docs/voice-mode.md`).
