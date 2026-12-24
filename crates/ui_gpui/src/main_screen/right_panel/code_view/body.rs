@@ -15,6 +15,44 @@ use gpui_kit::{
     AnyElement, App, Context, FontWeight, SharedString, Window, div, prelude::*, px, rems,
 };
 
+/// Let the pane clip the list so dragging the divider only lays out
+/// visible rows. The canvas captures the exact width before row layout.
+pub fn render_list<V: CodeHost>(this: &V, window: &Window, cx: &mut Context<V>) -> AnyElement {
+    use std::{cell::Cell, rc::Rc};
+    let width = Rc::new(Cell::new(window.viewport_size().width));
+    let measured = width.clone();
+    let rows = gpui_kit::list(
+        this.list().list_state.clone(),
+        cx.processor(move |this: &mut V, ix, window, cx| {
+            div()
+                .w(width.get())
+                .child(render_row(this, ix, window, cx))
+                .into_any_element()
+        }),
+    )
+    .h_full()
+    .w(crate::shared::list_width(window));
+    div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .child(
+            gpui_kit::canvas(
+                move |bounds, _, _| measured.set(bounds.size.width),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+        .child(rows)
+        .children(render_sticky_header(this, cx))
+        .into_any_element()
+}
+
 /// The list item at `ix`.
 pub fn render_row<V: CodeHost>(
     this: &mut V,

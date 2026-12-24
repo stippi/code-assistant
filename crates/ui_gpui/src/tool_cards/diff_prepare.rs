@@ -6,7 +6,7 @@
 //! away to keep the height stable from the first frame. The syntax parse is
 //! far more expensive (compiling a grammar's queries alone takes ~10 ms) and
 //! only changes colors: it always runs on a background thread, together with
-//! the line diff of inputs above [`SYNC_DIFF_MAX_BYTES`].
+//! diffs that exceed the foreground budget.
 
 use super::diff_card::{get_param, parse_diff_sections, parse_match_start_lines};
 use crate::blocks::ToolUseBlock;
@@ -17,8 +17,8 @@ use similar::ChangeTag;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-/// Inputs up to this size are diffed on the UI thread.
-pub const SYNC_DIFF_MAX_BYTES: usize = 16 * 1024;
+// Repeated tokens can make a short, single-line replacement expensive.
+const SYNC_DIFF_MAX_BYTES: usize = 1024;
 
 /// Old and new text of one section of a card: the whole `edit` or
 /// `write_file`, or one SEARCH/REPLACE block.
@@ -120,6 +120,16 @@ impl DiffInput {
             .iter()
             .map(|s| s.old.len() + s.new.len())
             .sum()
+    }
+
+    pub fn can_diff_inline(&self) -> bool {
+        self.byte_len() <= SYNC_DIFF_MAX_BYTES
+            && self
+                .sections
+                .iter()
+                .flat_map(|s| [&s.old, &s.new])
+                .flat_map(|text| text.lines())
+                .all(|line| line.len() <= 256)
     }
 
     pub fn diff(&self) -> Vec<SectionLines> {
@@ -285,6 +295,14 @@ pub(crate) mod tests {
         );
         let delete = tool("delete_files", &[("paths", r#"["a.rs"]"#)], None);
         assert!(DiffInput::for_tool(&delete, true).is_none());
+    }
+
+    #[test]
+    fn dense_replacements_and_many_short_lines_leave_the_foreground() {
+        for text in ["a,".repeat(200), "a\n".repeat(600)] {
+            let edit = tool("edit", &[("old_text", &text), ("new_text", "b;")], None);
+            assert!(!DiffInput::for_tool(&edit, true).unwrap().can_diff_inline());
+        }
     }
 
     #[test]

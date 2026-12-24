@@ -4,9 +4,11 @@
 //! that translates `UiEvent`s into mutations on the message queue, sidebar,
 //! and other UI state — and `process_fragments_for_container`.
 
-use code_assistant_core::ui::ui_events::ToolResultData;
+use code_assistant_core::persistence::NodeId;
+use code_assistant_core::ui::ui_events::{MessageData, ToolResultData};
 use code_assistant_core::ui::{DisplayFragment, UiEvent};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use super::super::blocks::{MessageContainer, MessageRole, WakeupLink};
 use crate::main_screen::right_panel::pull_request;
@@ -14,6 +16,68 @@ use gpui_kit::Entity;
 use tracing::{debug, trace, warn};
 
 use super::super::*;
+
+const SLICE: Duration = Duration::from_millis(3);
+const MAX_CHUNK: usize = 32 * 1024;
+
+/// Merge only adjacent deltas. Every other event (including completion,
+/// rollback and session boundaries) is an ordering barrier.
+fn merge_delta(current: &mut UiEvent, next: &UiEvent) -> bool {
+    use UiEvent::*;
+    match (current, next) {
+        (AppendToTextBlock { content: a }, AppendToTextBlock { content: b })
+        | (AppendToThinkingBlock { content: a }, AppendToThinkingBlock { content: b })
+            if a.len() + b.len() <= MAX_CHUNK =>
+        {
+            a.push_str(b)
+        }
+        (
+            AppendToolOutput {
+                tool_id: x,
+                chunk: a,
+            },
+            AppendToolOutput {
+                tool_id: y,
+                chunk: b,
+            },
+        ) if x == y && a.len() + b.len() <= MAX_CHUNK => a.push_str(b),
+        (
+            AppendToolTerminalOutput {
+                tool_id: x,
+                bytes: a,
+            },
+            AppendToolTerminalOutput {
+                tool_id: y,
+                bytes: b,
+            },
+        ) if x == y && a.len() + b.len() <= MAX_CHUNK => a.extend_from_slice(b),
+        _ => return false,
+    }
+    true
+}
+
+/// Offsets into the current transcript. Preserve duplicate tool IDs, as
+/// the old scan did. Only the last message can acquire new streamed blocks.
+#[derive(Default)]
+pub(crate) struct TranscriptIndex {
+    tools: HashMap<String, Vec<usize>>,
+    nodes: HashSet<NodeId>,
+}
+
+impl TranscriptIndex {
+    fn record_tool(&mut self, id: &str, position: usize) {
+        if self.tools.get(id).and_then(|owners| owners.last()) == Some(&position) {
+            return;
+        }
+        let owners = self.tools.entry(id.to_owned()).or_default();
+        owners.push(position);
+    }
+
+    fn record(&mut self, position: usize, message: &MessageContainer, cx: &App) {
+        self.nodes.extend(message.node_id());
+        message.for_each_tool(cx, |id| self.record_tool(id, position));
+    }
+}
 
 impl Gpui {
     /// Apply queued [`UiEvent`]s on the foreground thread until the queue
@@ -23,45 +87,140 @@ impl Gpui {
         let gpui = self.clone();
         debug!("Starting UI event processing task");
         cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
-            // Process bursts of events in small batches, then cooperatively
-            // yield back to the GPUI executor so paint/layout work is not
-            // starved by a long stream of tiny updates.
-            const UI_EVENT_BATCH_SIZE: usize = 32;
-
-            loop {
-                trace!("Waiting for UI event...");
-                match rx.recv().await {
-                    Ok(received_event) => {
-                        trace!("UI event processing: Received event: {:?}", received_event);
-                        gpui.process_ui_event_async(received_event, cx);
-
-                        let mut processed_in_batch = 1;
-                        while processed_in_batch < UI_EVENT_BATCH_SIZE {
-                            match rx.try_recv() {
-                                Ok(received_event) => {
-                                    trace!(
-                                        "UI event processing: Received batched event: {:?}",
-                                        received_event
-                                    );
-                                    gpui.process_ui_event_async(received_event, cx);
-                                    processed_in_batch += 1;
-                                }
-                                Err(async_channel::TryRecvError::Empty) => break,
-                                Err(async_channel::TryRecvError::Closed) => return,
-                            }
-                        }
-
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(1))
-                            .await;
-                    }
-                    Err(err) => {
-                        warn!("Receive error: {}", err);
+            while let Ok(mut event) = rx.recv().await {
+                let started = Instant::now();
+                let mut count = 1;
+                loop {
+                    if count >= 128 || started.elapsed() >= SLICE {
+                        gpui.process_ui_event_async(event, cx).await;
                         break;
                     }
+                    let Ok(next) = rx.try_recv() else {
+                        gpui.process_ui_event_async(event, cx).await;
+                        break;
+                    };
+                    count += 1;
+                    if !merge_delta(&mut event, &next) {
+                        gpui.process_ui_event_async(event, cx).await;
+                        event = next;
+                    }
+                }
+                if crate::shared::frame_profile::enabled()
+                    && started.elapsed() > Duration::from_millis(16)
+                {
+                    eprintln!(
+                        "[frame-profile] slow UI batch elapsed={:?} events={count} queued={}",
+                        started.elapsed(),
+                        rx.len()
+                    );
+                }
+                if !rx.is_empty() {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1))
+                        .await;
                 }
             }
         })
+    }
+
+    fn record_streamed_tool(&self, id: &str) {
+        if let Some(position) = self.message_queue.lock().unwrap().len().checked_sub(1) {
+            self.transcript_index
+                .lock()
+                .unwrap()
+                .record_tool(id, position);
+        }
+    }
+
+    fn update_tool_messages(
+        &self,
+        id: &str,
+        cx: &mut gpui_kit::AsyncApp,
+        mut update: impl FnMut(&mut MessageContainer, &mut gpui_kit::Context<MessageContainer>),
+    ) {
+        let targets: Vec<_> = {
+            let queue = self.message_queue.lock().unwrap();
+            let index = self.transcript_index.lock().unwrap();
+            index
+                .tools
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter_map(|&i| queue.get(i).cloned())
+                .collect()
+        };
+        for message in targets {
+            cx.update_entity(&message, &mut update);
+        }
+    }
+
+    fn project_for(&self, session: Option<&str>) -> String {
+        self.chat_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| Some(s.id.as_str()) == session)
+            .map(|s| s.initial_project.clone())
+            .unwrap_or_default()
+    }
+
+    /// Build privately so the list never paints a half-restored session.
+    /// The dispatcher awaits this operation, preserving stream order.
+    async fn build_messages(
+        &self,
+        messages: Vec<MessageData>,
+        session: Option<&str>,
+        project: &str,
+        cx: &mut gpui_kit::AsyncApp,
+    ) -> Option<Vec<Entity<MessageContainer>>> {
+        let original = self.get_current_session_id();
+        let mut added = Vec::with_capacity(messages.len());
+        let mut start = Instant::now();
+        for data in messages {
+            let container = cx.new(|cx| {
+                let message = MessageContainer::with_role(data.role, cx);
+                message.set_current_project(project.to_owned());
+                message.set_node_id(data.node_id);
+                message.set_branch_info(data.branch_info);
+                message.set_session_id(session.map(str::to_owned));
+                message
+            });
+            self.process_fragments_for_container(
+                &container,
+                data.fragments,
+                session.unwrap_or_default(),
+                cx,
+            );
+            added.push(container);
+            if start.elapsed() >= SLICE {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1))
+                    .await;
+                if self.get_current_session_id() != original {
+                    return None;
+                }
+                start = Instant::now();
+            }
+        }
+        Some(added)
+    }
+
+    pub(crate) fn index_messages(&self, from: usize, cx: &mut gpui_kit::AsyncApp) {
+        let messages: Vec<_> = self
+            .message_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(from)
+            .cloned()
+            .collect();
+        let mut index = self.transcript_index.lock().unwrap();
+        if from == 0 {
+            *index = TranscriptIndex::default();
+        }
+        for (i, message) in messages.iter().enumerate() {
+            cx.update_entity(message, |message, cx| index.record(from + i, message, cx));
+        }
     }
 
     /// Apply tool results to the tool blocks of all messages, in one pass.
@@ -94,7 +253,7 @@ impl Gpui {
         }
     }
 
-    pub(crate) fn process_ui_event_async(&self, event: UiEvent, cx: &mut gpui_kit::AsyncApp) {
+    async fn process_ui_event_async(&self, event: UiEvent, cx: &mut gpui_kit::AsyncApp) {
         match event {
             UiEvent::DisplayUserInput {
                 content,
@@ -198,7 +357,7 @@ impl Gpui {
                 self.auto_scroll_if_following(cx);
             }
             UiEvent::StartTool { name, id } => {
-                // Since StreamingStarted ensures last container is Assistant, we can safely add tool
+                self.record_streamed_tool(&id);
                 self.update_last_message(cx, |message, cx| {
                     message.add_tool_use_block(&name, &id, cx);
                 });
@@ -218,10 +377,11 @@ impl Gpui {
                         name,
                         value.len()
                     );
-                    self.update_all_messages(cx, |message, cx| {
+                    self.update_tool_messages(&tool_id, cx, |message, cx| {
                         message.replace_tool_parameter(&tool_id, &name, &value, cx);
                     });
                 } else {
+                    self.record_streamed_tool(&tool_id);
                     self.update_last_message(cx, |message, cx| {
                         message.add_or_update_tool_parameter(&tool_id, &name, &value, cx);
                     });
@@ -252,7 +412,7 @@ impl Gpui {
                     images,
                     output_deferred: false,
                 };
-                self.update_all_messages(cx, |message_container, cx| {
+                self.update_tool_messages(&result.tool_id, cx, |message_container, cx| {
                     message_container.update_tool_status(&result, cx);
                 });
                 self.auto_scroll_if_following(cx);
@@ -276,7 +436,7 @@ impl Gpui {
             }
 
             UiEvent::EndTool { id } => {
-                self.update_all_messages(cx, |message_container, cx| {
+                self.update_tool_messages(&id, cx, |message_container, cx| {
                     message_container.end_tool_use(&id, cx);
                 });
                 self.auto_scroll_if_following(cx);
@@ -300,6 +460,13 @@ impl Gpui {
                 session_id,
                 tool_results,
             } => {
+                let current_project = self.project_for(session_id.as_deref());
+                let Some(added) = self
+                    .build_messages(messages, session_id.as_deref(), &current_project, cx)
+                    .await
+                else {
+                    return;
+                };
                 // Update current session ID if provided
                 if let Some(ref session_id) = session_id {
                     *self.current_session_id.lock().unwrap() = Some(session_id.clone());
@@ -314,20 +481,6 @@ impl Gpui {
                         .unwrap()
                         .remove(session_id);
 
-                    // Find the current project for this session and update MessagesView
-                    let current_project = {
-                        let sessions = self.chat_sessions.lock().unwrap();
-                        sessions
-                            .iter()
-                            .find(|s| s.id == *session_id)
-                            .map(|s| s.initial_project.clone())
-                            .unwrap_or_else(String::new)
-                    };
-
-                    warn!("Using initial project: '{}'", current_project);
-
-                    // Update MessagesView with current project and session ID
-
                     let session_id_for_messages = session_id.clone();
                     self.update_messages_view(cx, |messages_view, _cx| {
                         messages_view.set_current_project(current_project.clone());
@@ -335,60 +488,7 @@ impl Gpui {
                     });
                 }
 
-                // Clear existing messages
-                {
-                    let mut queue = self.message_queue.lock().unwrap();
-                    queue.clear();
-                }
-
-                // Get current project for new containers
-                let current_project = if let Some(ref session_id) = session_id {
-                    let sessions = self.chat_sessions.lock().unwrap();
-                    sessions
-                        .iter()
-                        .find(|s| s.id == *session_id)
-                        .map(|s| s.initial_project.clone())
-                        .unwrap_or_else(String::new)
-                } else {
-                    String::new()
-                };
-
-                // Process message data — each MessageData gets its own container.
-                // This ensures the virtual list has fine-grained items (one per
-                // LLM request/node) so that GPUI's list virtualization can skip
-                // off-screen items efficiently.
-                let mut added = Vec::new();
-                for message_data in messages {
-                    let current_container = {
-                        let mut queue = self.message_queue.lock().unwrap();
-
-                        // Always create a new container per message (each MessageData
-                        // corresponds to one persisted node / LLM request).
-                        let container =
-                            cx.new(|cx| MessageContainer::with_role(message_data.role.clone(), cx));
-
-                        let node_id = message_data.node_id;
-                        let branch_info = message_data.branch_info.clone();
-                        let sid = session_id.clone();
-                        self.update_container(&container, cx, |container, _cx| {
-                            container.set_current_project(current_project.clone());
-                            container.set_node_id(node_id);
-                            container.set_branch_info(branch_info);
-                            container.set_session_id(sid);
-                        });
-
-                        queue.push(container.clone());
-                        container
-                    }; // Lock is released here
-
-                    // Process fragments into the current container
-                    self.process_fragments_for_container(
-                        &current_container,
-                        message_data.fragments,
-                        cx,
-                    );
-                    added.push(current_container);
-                }
+                *self.message_queue.lock().unwrap() = added.clone();
 
                 // Apply tool results to update tool blocks with their execution results
                 self.apply_tool_results(&tool_results, cx);
@@ -429,79 +529,28 @@ impl Gpui {
                 // already has (e.g. due to race between agent Idle transition and
                 // file-watcher debounce — the streaming container already has the
                 // pre-allocated node_id).
-                let existing_node_ids: std::collections::HashSet<
-                    code_assistant_core::persistence::NodeId,
-                > = {
-                    let queue = self.message_queue.lock().unwrap();
-                    queue
-                        .iter()
-                        .filter_map(|container| cx.update_entity(container, |c, _cx| c.node_id()))
+                let messages: Vec<_> = {
+                    let index = self.transcript_index.lock().unwrap();
+                    messages
+                        .into_iter()
+                        .filter(|msg| msg.node_id.is_none_or(|id| !index.nodes.contains(&id)))
                         .collect()
                 };
-
-                let messages: Vec<_> = messages
-                    .into_iter()
-                    .filter(|msg| match msg.node_id {
-                        Some(id) if existing_node_ids.contains(&id) => {
-                            debug!("AppendMessages: skipping duplicate node_id {}", id);
-                            false
-                        }
-                        _ => true,
-                    })
-                    .collect();
                 if messages.is_empty() && tool_results.is_empty() {
                     return;
                 }
 
                 let old_len = self.message_queue.lock().unwrap().len();
 
-                let current_project = {
-                    let sid = self.current_session_id.lock().unwrap().clone();
-                    if let Some(ref session_id) = sid {
-                        let sessions = self.chat_sessions.lock().unwrap();
-                        sessions
-                            .iter()
-                            .find(|s| s.id == *session_id)
-                            .map(|s| s.initial_project.clone())
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    }
+                let session_id = self.get_current_session_id();
+                let current_project = self.project_for(session_id.as_deref());
+                let Some(added) = self
+                    .build_messages(messages, session_id.as_deref(), &current_project, cx)
+                    .await
+                else {
+                    return;
                 };
-
-                let session_id = self.current_session_id.lock().unwrap().clone();
-
-                let mut added = Vec::new();
-                for message_data in messages {
-                    let current_container = {
-                        let mut queue = self.message_queue.lock().unwrap();
-
-                        // Always create a new container per message (each MessageData
-                        // corresponds to one persisted node / LLM request).
-                        let container =
-                            cx.new(|cx| MessageContainer::with_role(message_data.role.clone(), cx));
-
-                        let node_id = message_data.node_id;
-                        let branch_info = message_data.branch_info.clone();
-                        let sid = session_id.clone();
-                        self.update_container(&container, cx, |container, _cx| {
-                            container.set_current_project(current_project.clone());
-                            container.set_node_id(node_id);
-                            container.set_branch_info(branch_info);
-                            container.set_session_id(sid);
-                        });
-
-                        queue.push(container.clone());
-                        container
-                    };
-
-                    self.process_fragments_for_container(
-                        &current_container,
-                        message_data.fragments,
-                        cx,
-                    );
-                    added.push(current_container);
-                }
+                self.message_queue.lock().unwrap().extend_from_slice(&added);
 
                 // Apply tool results
                 self.apply_tool_results(&tool_results, cx);
@@ -527,6 +576,8 @@ impl Gpui {
                 });
 
                 let old_len;
+                let sid = self.get_current_session_id();
+                let project = self.project_for(sid.as_deref());
                 {
                     let mut queue = self.message_queue.lock().unwrap();
                     old_len = queue.len();
@@ -537,11 +588,13 @@ impl Gpui {
                         cx.update_entity(last, |c, _cx| !c.is_user_message() && c.is_empty())
                     });
 
+                    self.transcript_index.lock().unwrap().nodes.insert(node_id);
                     if reuse_last {
                         // Reuse the existing empty assistant container
                         let last = queue.last().unwrap().clone();
                         drop(queue);
                         self.update_container(&last, cx, |container, cx| {
+                            container.set_current_project(project);
                             container.set_current_request_id(request_id);
                             container.set_node_id(Some(node_id));
                             cx.notify();
@@ -552,9 +605,9 @@ impl Gpui {
                     // Create a new assistant container for this streaming request.
                     // Each LLM request maps to one list item, enabling effective
                     // virtualized scrolling.
-                    let sid = self.current_session_id.lock().unwrap().clone();
                     let assistant_container = cx.new(|cx| {
                         let container = MessageContainer::with_role(MessageRole::Assistant, cx);
+                        container.set_current_project(project);
                         container.set_current_request_id(request_id);
                         container.set_node_id(Some(node_id));
                         container.set_session_id(sid);
@@ -603,8 +656,7 @@ impl Gpui {
                     sessions.len()
                 );
                 // Update local cache
-                self.set_chat_sessions(sessions.clone());
-                let _current_session_id = self.current_session_id.lock().unwrap().clone();
+                self.set_chat_sessions(sessions);
 
                 // Refresh all windows to trigger re-render with new chat data
                 debug!("UI: Refreshing windows for chat list update");
@@ -625,20 +677,20 @@ impl Gpui {
                     "UI: UpdateSessionMetadata event for session {}",
                     metadata.id
                 );
-                // Update the specific session in our local cache
-                {
+                let project_changed = {
                     let mut sessions = self.chat_sessions.lock().unwrap();
                     if let Some(existing_session) =
                         sessions.iter_mut().find(|s| s.id == metadata.id)
                     {
+                        let changed = existing_session.initial_project != metadata.initial_project;
                         *existing_session = metadata.clone();
-                        debug!("Updated existing session metadata for {}", metadata.id);
+                        changed
                     } else {
                         // Session not found in cache, add it (shouldn't normally happen)
                         sessions.push(metadata.clone());
-                        debug!("Added new session metadata for {}", metadata.id);
+                        true
                     }
-                }
+                };
 
                 // If this is the current session, update the current project for parameter filtering
 
@@ -652,21 +704,25 @@ impl Gpui {
                     *self.current_session_total_usage.lock().unwrap() =
                         Some(metadata.total_usage.clone());
 
-                    // Update MessagesView with current project
-                    self.update_messages_view(cx, |messages_view, _cx| {
-                        messages_view.set_current_project(metadata.initial_project.clone());
-                    });
+                    if project_changed {
+                        self.update_messages_view(cx, |messages_view, _cx| {
+                            messages_view.set_current_project(metadata.initial_project.clone());
+                        });
 
-                    // Update all MessageContainers with current project
-                    self.update_all_messages(cx, |container, _cx| {
-                        container.set_current_project(metadata.initial_project.clone());
-                    });
+                        // Update all MessageContainers with current project
+                        self.update_all_messages(cx, |container, _cx| {
+                            container.set_current_project(metadata.initial_project.clone());
+                        });
+                    }
                 }
 
                 // Update the project sidebar entity specifically
                 let persisted = self.persisted_projects.lock().unwrap().clone();
                 self.update_project_sidebar(cx, |sidebar, cx| {
                     sidebar.set_persisted_projects(persisted, cx);
+                    if sidebar.update_metadata(&metadata, cx) {
+                        return;
+                    }
                     // Get updated sessions list. Before the first listing it
                     // holds only the sessions loaded so far; the flag is read
                     // first, as it is set after the listing is stored.
@@ -1095,25 +1151,7 @@ impl Gpui {
                 // Get current session_id without holding lock during SetMessages processing
                 let session_id = self.current_session_id.lock().unwrap().clone();
 
-                // Get current project for new containers
-                let current_project = if let Some(ref session_id) = session_id {
-                    let sessions = self.chat_sessions.lock().unwrap();
-                    sessions
-                        .iter()
-                        .find(|s| s.id == *session_id)
-                        .map(|s| s.initial_project.clone())
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-
-                // Clear existing messages and rebuild with truncated set
-                // (Inline version of SetMessages logic to avoid recursive call)
-                {
-                    let mut queue = self.message_queue.lock().unwrap();
-                    queue.clear();
-                }
-
+                let current_project = self.project_for(session_id.as_deref());
                 // Update MessagesView with current project and session ID
                 if let Some(ref session_id) = session_id {
                     let session_id_for_messages = session_id.clone();
@@ -1123,38 +1161,13 @@ impl Gpui {
                     });
                 }
 
-                // Process message data
-                let mut added = Vec::new();
-                for message_data in messages {
-                    let current_container = {
-                        let mut queue = self.message_queue.lock().unwrap();
-
-                        // Always create a new container per message (each MessageData
-                        // corresponds to one persisted node / LLM request).
-                        let container =
-                            cx.new(|cx| MessageContainer::with_role(message_data.role.clone(), cx));
-
-                        let node_id = message_data.node_id;
-                        let branch_info = message_data.branch_info.clone();
-                        let sid = session_id.clone();
-                        self.update_container(&container, cx, |container, _cx| {
-                            container.set_current_project(current_project.clone());
-                            container.set_node_id(node_id);
-                            container.set_branch_info(branch_info);
-                            container.set_session_id(sid);
-                        });
-
-                        queue.push(container.clone());
-                        container
-                    };
-
-                    self.process_fragments_for_container(
-                        &current_container,
-                        message_data.fragments,
-                        cx,
-                    );
-                    added.push(current_container);
-                }
+                let Some(added) = self
+                    .build_messages(messages, session_id.as_deref(), &current_project, cx)
+                    .await
+                else {
+                    return;
+                };
+                *self.message_queue.lock().unwrap() = added.clone();
 
                 // Apply tool results
                 self.apply_tool_results(&tool_results, cx);
@@ -1283,6 +1296,7 @@ impl Gpui {
         &self,
         container: &Entity<MessageContainer>,
         fragments: Vec<DisplayFragment>,
+        session_id: &str,
         cx: &mut gpui_kit::AsyncApp,
     ) {
         for fragment in fragments {
@@ -1361,14 +1375,7 @@ impl Gpui {
                     // Replay raw terminal output into the card's
                     // display-only terminal (e.g. reconnecting to a session
                     // with an in-flight command).
-                    let session_id = self
-                        .current_session_id
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .unwrap_or_default();
-
-                    crate::terminal::pool::feed_display_terminal(&session_id, &tool_id, &bytes, cx);
+                    crate::terminal::pool::feed_display_terminal(session_id, &tool_id, &bytes, cx);
                 }
 
                 DisplayFragment::ToolTerminalExited { tool_id, exit_code } => {
@@ -1380,13 +1387,7 @@ impl Gpui {
                     // reconnecting while a command is still running):
                     // make sure the card has its display terminal even if
                     // the command hasn't produced output.
-                    let session_id = self
-                        .current_session_id
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .unwrap_or_default();
-                    crate::terminal::pool::ensure_display_terminal(&session_id, &tool_id, cx);
+                    crate::terminal::pool::ensure_display_terminal(session_id, &tool_id, cx);
                 }
 
                 DisplayFragment::ReasoningComplete { duration_seconds } => {
@@ -1427,5 +1428,117 @@ impl Gpui {
             }
         }
         cx.update_entity(message, |message, _| message.set_wakeup(wakeup));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::MainScreenTest;
+    use gpui_kit::TestAppContext;
+
+    #[test]
+    fn only_adjacent_compatible_deltas_share_a_batch() {
+        let terminal = |id: &str, bytes: &[u8]| UiEvent::AppendToolTerminalOutput {
+            tool_id: id.into(),
+            bytes: bytes.to_vec(),
+        };
+        let mut first = terminal("one", b"\x1b[");
+        assert!(!merge_delta(&mut first, &terminal("two", b"31m")));
+        assert!(!merge_delta(
+            &mut first,
+            &UiEvent::EndTool { id: "one".into() }
+        ));
+        assert!(!merge_delta(
+            &mut first,
+            &terminal("one", &vec![0; MAX_CHUNK])
+        ));
+        assert!(merge_delta(&mut first, &terminal("one", b"31m")));
+        assert!(
+            matches!(first, UiEvent::AppendToolTerminalOutput {bytes, ..} if bytes == b"\x1b[31m")
+        );
+        let mut text = UiEvent::AppendToTextBlock {
+            content: "a".into(),
+        };
+        assert!(!merge_delta(
+            &mut text,
+            &UiEvent::AppendToThinkingBlock {
+                content: "b".into()
+            }
+        ));
+        assert!(merge_delta(
+            &mut text,
+            &UiEvent::AppendToTextBlock {
+                content: "c".into()
+            }
+        ));
+        assert!(matches!(text, UiEvent::AppendToTextBlock {content} if content == "ac"));
+    }
+
+    #[gpui_kit::test]
+    fn a_stream_burst_preserves_text_across_yields_and_deduplicates_a_replay(
+        cx: &mut TestAppContext,
+    ) {
+        let mut test = MainScreenTest::new(cx);
+        test.view_session("a");
+        test.push(UiEvent::StreamingStarted {
+            request_id: 1,
+            node_id: 1,
+        });
+        let mut expected = String::new();
+        for n in 0..512 {
+            let content = format!("{n} ");
+            expected.push_str(&content);
+            test.gpui.push_event(UiEvent::AppendToTextBlock { content });
+        }
+        test.gpui.push_event(UiEvent::AppendMessages {
+            messages: vec![MessageData {
+                role: MessageRole::Assistant,
+                fragments: vec![DisplayFragment::PlainText("duplicate".into())],
+                node_id: Some(1),
+                branch_info: None,
+            }],
+            tool_results: Vec::new(),
+        });
+        test.wait_until("the burst drains", |test| {
+            test.gpui.event_receiver.is_empty()
+        });
+        let shown = test.transcript();
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].ends_with(expected.trim_end()));
+    }
+
+    #[gpui_kit::test]
+    fn a_late_tool_update_reaches_its_owner_after_rollback(cx: &mut TestAppContext) {
+        let mut test = MainScreenTest::new(cx);
+        test.view_session("a");
+        for (request_id, id) in [(1, "first"), (2, "second")] {
+            test.push(UiEvent::StreamingStarted {
+                request_id,
+                node_id: request_id,
+            });
+            test.push(UiEvent::StartTool {
+                id: id.into(),
+                name: "edit".into(),
+            });
+        }
+        test.push(UiEvent::RollbackStreaming { id: 2 });
+        test.push(UiEvent::UpdateToolParameter {
+            tool_id: "first".into(),
+            name: "path".into(),
+            value: "file.rs".into(),
+            replace: true,
+        });
+        assert_eq!(
+            test.tool_block("first").unwrap().parameters[0].value,
+            "file.rs"
+        );
+        let index = test.gpui.transcript_index.lock().unwrap();
+        assert_eq!(index.tools["first"], [0]);
+        assert!(!index.tools.contains_key("second"));
+        assert!(!index.nodes.contains(&2));
+        drop(index);
+        test.push(UiEvent::ClearMessages);
+        assert!(test.gpui.transcript_index.lock().unwrap().tools.is_empty());
     }
 }

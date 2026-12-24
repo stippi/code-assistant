@@ -40,6 +40,7 @@ use skill_completion::SlashMenuItem;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use tools_core::permissions::PermissionTier;
 use worktree_selector::{WorktreeSelector, WorktreeSelectorEvent};
 
@@ -56,7 +57,7 @@ pub enum InputAreaEvent {
     /// Content changed (for draft saving)
     ContentChanged {
         content: String,
-        attachments: Vec<DraftAttachment>,
+        attachments: Arc<Vec<DraftAttachment>>,
     },
     /// Focus requested on the input
     FocusRequested,
@@ -127,7 +128,7 @@ pub struct InputArea {
     current_model: Option<String>,
     current_sandbox_policy: SandboxPolicy,
     current_permission_tier: PermissionTier,
-    attachments: Vec<DraftAttachment>,
+    attachments: Arc<Vec<DraftAttachment>>,
     attachment_views: Vec<Entity<AttachmentView>>,
     /// The line comments chip shows its list.
     comments_popover_open: bool,
@@ -217,7 +218,7 @@ impl InputArea {
             current_model: None,
             current_sandbox_policy: SandboxPolicy::DangerFullAccess,
             current_permission_tier: PermissionTier::default(),
-            attachments: Vec::new(),
+            attachments: Arc::default(),
             attachment_views: Vec::new(),
             comments_popover_open: false,
             comments_chip_trigger: TriggerBounds::default(),
@@ -261,7 +262,7 @@ impl InputArea {
         self.refresh_slash_menu(cx);
 
         // Update attachments
-        self.attachments = attachments;
+        self.attachments = Arc::new(attachments);
         self.comments_popover_open = false;
         self.rebuild_attachment_views(cx);
         cx.emit(InputAreaEvent::CommentsChanged {
@@ -393,7 +394,7 @@ impl InputArea {
 
         // Clear attachments
         let had_comments = !self.comments().is_empty();
-        self.attachments.clear();
+        self.attachments = Arc::default();
         self.attachment_views.clear();
         self.comments_popover_open = false;
         if had_comments {
@@ -409,7 +410,7 @@ impl InputArea {
     /// Get current content (text and attachments)
     pub fn get_content(&self, cx: &gpui_kit::App) -> (String, Vec<DraftAttachment>) {
         let text = self.text_input.read(cx).value().to_string();
-        (text, self.attachments.clone())
+        (text, self.attachments.as_ref().clone())
     }
 
     /// Whether the composer holds nothing: no text, no attachments, and no
@@ -518,7 +519,7 @@ impl InputArea {
             // Emit event for RootView to handle
             cx.emit(InputAreaEvent::MessageSubmitted {
                 content: current_text,
-                attachments: self.attachments.clone(),
+                attachments: self.attachments.as_ref().clone(),
                 editing,
             });
 
@@ -556,7 +557,7 @@ impl InputArea {
                         height: None,
                     };
 
-                    self.attachments.push(attachment);
+                    Arc::make_mut(&mut self.attachments).push(attachment);
                 }
             }
 
@@ -573,7 +574,7 @@ impl InputArea {
         if self.is_read_only() {
             return;
         }
-        self.attachments.push(attachment);
+        Arc::make_mut(&mut self.attachments).push(attachment);
         self.rebuild_attachment_views(cx);
         self.emit_content_changed(cx);
         cx.notify();
@@ -621,7 +622,9 @@ impl InputArea {
         let attached_before = self.attachments.len();
         for file in prepared {
             match file {
-                DroppedFile::Attachment(attachment) => self.attachments.push(attachment),
+                DroppedFile::Attachment(attachment) => {
+                    Arc::make_mut(&mut self.attachments).push(attachment)
+                }
                 DroppedFile::Reference(label) => references.push(label),
             }
         }
@@ -648,7 +651,7 @@ impl InputArea {
     /// Remove an attachment by index
     fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.attachments.len() {
-            self.attachments.remove(index);
+            Arc::make_mut(&mut self.attachments).remove(index);
 
             // Rebuild attachment views with updated indices
             self.rebuild_attachment_views(cx);
@@ -1035,7 +1038,7 @@ impl InputArea {
             // Emit event for RootView to handle
             cx.emit(InputAreaEvent::MessageSubmitted {
                 content: content.clone(),
-                attachments: self.attachments.clone(),
+                attachments: self.attachments.as_ref().clone(),
                 editing,
             });
 
@@ -1538,7 +1541,7 @@ mod tests {
         });
         assert_eq!(text(&area, cx), "Look at `docs/spec.pdf` `/tmp/a b.zip` ");
         area.read_with(cx, |area, _| {
-            assert_eq!(area.attachments, vec![attachment]);
+            assert_eq!(area.attachments.as_slice(), &[attachment]);
             assert_eq!(area.attachment_views.len(), 1);
         });
     }

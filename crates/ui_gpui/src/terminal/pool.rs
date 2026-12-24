@@ -212,9 +212,8 @@ pub fn feed_display_terminal(
         return;
     };
 
-    let bytes = bytes.to_vec();
     cx.update_entity(&terminal, |terminal, cx| {
-        terminal.write_output(&bytes, cx);
+        terminal.write_output(bytes, cx);
     });
 }
 

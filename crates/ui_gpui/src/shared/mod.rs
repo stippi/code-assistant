@@ -20,3 +20,11 @@ pub mod text;
 pub mod theme;
 pub mod tooltip;
 pub mod ui_state;
+
+/// Lists that measure all rows invalidate the whole cache whenever their
+/// width changes. Keep the list at least as wide as the window, changing
+/// only at coarse intervals. Its clipped rows use the actual pane width.
+pub(crate) fn list_width(window: &gpui_kit::Window) -> gpui_kit::Pixels {
+    let step = gpui_kit::px(256.);
+    step * (window.viewport_size().width / step).ceil()
+}
