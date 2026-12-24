@@ -96,6 +96,8 @@ impl DefaultMessageConverter {
                 let should_cache = cache_positions.contains(&msg_index);
 
                 let content_blocks = match msg.content {
+                    // The API rejects empty text blocks
+                    MessageContent::Text(text) if text.is_empty() => Vec::new(),
                     MessageContent::Text(text) => {
                         vec![AnthropicContentBlock {
                             block_type: "text".to_string(),
@@ -113,7 +115,7 @@ impl DefaultMessageConverter {
                         let mut cache_applied = false;
                         blocks
                             .into_iter()
-                            .filter(|block| !is_empty_reasoning(block))
+                            .filter(|block| !is_empty_text(block) && !is_empty_reasoning(block))
                             .map(|block| {
                                 let (block_type, content, cache_eligible) = match block {
                                     ContentBlock::Text { text, .. } => (
@@ -219,8 +221,8 @@ impl DefaultMessageConverter {
                     }
                 };
 
-                // A message that held nothing but empty reasoning has no content
-                // left, and the API rejects empty messages.
+                // A message that held nothing but empty text and reasoning has
+                // no content left, and the API rejects empty messages.
                 if content_blocks.is_empty() {
                     return None;
                 }
@@ -235,6 +237,13 @@ impl DefaultMessageConverter {
             })
             .collect()
     }
+}
+
+/// The API rejects empty text blocks ("text content blocks must be
+/// non-empty"). They come from answers that streamed nothing but a tool
+/// call, or that were interrupted.
+fn is_empty_text(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::Text { text, .. } if text.is_empty())
 }
 
 /// Reasoning blocks without content cannot be replayed: the API rejects them
@@ -1497,8 +1506,11 @@ impl LLMProvider for AnthropicClient {
             (system, _) => system,
         };
 
+        // A request without tools names none: a tool choice needs tools
+        let request_tools = request.tools.filter(|tools| !tools.is_empty());
+
         // Determine if we have tools and create tool_choice
-        let has_tools = request.tools.is_some();
+        let has_tools = request_tools.is_some();
         let tool_choice = if has_tools {
             Some(serde_json::json!({
                 "type": "auto",
@@ -1509,9 +1521,7 @@ impl LLMProvider for AnthropicClient {
 
         // Tools array with the cache breakpoint on the last tool in the prompt
         // prefix (deferred tools are not part of it)
-        let tools = request
-            .tools
-            .map(|tools| crate::tool_search::anthropic_tools(tools, defer));
+        let tools = request_tools.map(|tools| crate::tool_search::anthropic_tools(tools, defer));
 
         // Convert messages using the message converter
         let converted_messages = self.message_converter.convert_messages(request.messages)?;

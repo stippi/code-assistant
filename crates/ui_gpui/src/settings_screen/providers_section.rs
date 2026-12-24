@@ -757,7 +757,13 @@ impl ProvidersSection {
         let inputs: Vec<Entity<InputState>> = suggestion
             .required_fields
             .iter()
-            .map(|field| cx.new(|cx| InputState::new(window, cx).placeholder(field.placeholder)))
+            .map(|field| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(field.placeholder)
+                        .masked(field.is_secret)
+                })
+            })
             .collect();
 
         self.active_suggestion = Some(index);
@@ -991,10 +997,12 @@ impl ProvidersSection {
                                                 .child(SharedString::from(field.label.to_string())),
                                         )
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(200.))
-                                                .child(Input::new(input_state)),
+                                            div().flex_1().min_w(px(200.)).child(
+                                                Input::new(input_state)
+                                                    .when(field.is_secret, |input| {
+                                                        input.mask_toggle()
+                                                    }),
+                                            ),
                                         ),
                                 )
                                 .when_some(field.help_text, |el, help| {

@@ -9,7 +9,7 @@ use super::file::LoadedFile;
 use super::list::{CodeHost, CodeList};
 use crate::comments::{CommentChange, floating, selection_pill};
 use crate::diff::model::DiffLine;
-use crate::diff::rows::GutterAdd;
+use crate::diff::rows::{GutterAdd, TextPos};
 use code_assistant_core::line_comments::LineComment;
 use github::model::DiffSide;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -30,6 +30,8 @@ pub struct Draft {
     pub lo: usize,
     pub hi: usize,
     pub at: RangeRef,
+    /// The words selected in the rows, when only some were.
+    pub quote: String,
     /// The agent's comment it edits (0: a new one).
     pub editing: u64,
     input: Entity<TextareaState>,
@@ -107,6 +109,7 @@ pub fn agent_comment(
         on_message: false,
         on_file: false,
         excerpt,
+        quote: String::new(),
         text,
     })
 }
@@ -121,17 +124,32 @@ pub fn selected_file<V: CodeHost>(this: &V) -> Option<(usize, usize, usize)> {
     (lo <= hi).then_some((ix, lo, hi))
 }
 
-/// The selected rows' text, whole lines.
+/// The selected text: whole rows, or the characters dragged over.
 pub fn selected_text<V: CodeHost>(this: &V) -> Option<String> {
     let (ix, lo, hi) = selected_file(this)?;
+    let span = this.list().selection.get()?.span();
     Some(
-        flat_lines(this.shown_file(ix))
-            .skip(lo)
-            .take(hi + 1 - lo)
-            .map(|line| line.text.as_ref())
-            .collect::<Vec<_>>()
-            .join("\n"),
+        span.text(
+            flat_lines(this.shown_file(ix))
+                .skip(lo)
+                .take(hi + 1 - lo)
+                .map(|line| line.text.as_ref()),
+        ),
     )
+}
+
+/// The characters dragged over, when the selection takes only part of its
+/// rows; empty for whole rows.
+fn selected_words<V: CodeHost>(this: &V) -> String {
+    let partial = this
+        .list()
+        .selection
+        .get()
+        .is_some_and(|sel| sel.span().columns.is_some());
+    match partial {
+        true => selected_text(this).unwrap_or_default(),
+        false => String::new(),
+    }
 }
 
 pub fn copy_selection<V: CodeHost>(this: &mut V, cx: &mut Context<V>) {
@@ -157,7 +175,8 @@ pub fn gutter_add<V: CodeHost>(this: &V, path: String, cx: &Context<V>) -> Gutte
             press
                 .update(cx, |view, cx| {
                     let list = view.list_mut();
-                    list.selection.begin(path.clone(), line, false);
+                    list.selection
+                        .begin(path.clone(), TextPos::line(line), false);
                     list.comment_on_release = true;
                     cx.notify();
                 })
@@ -202,6 +221,10 @@ pub fn open_comment<V: CodeHost>(
         return;
     };
     let path = file.path.clone();
+    let quote = match editing {
+        Some(comment) => comment.quote.clone(),
+        None => selected_words(this),
+    };
     let text = editing.map(|comment| comment.text.clone());
     let input = cx.new(|cx| {
         let mut input = TextareaState::new(window, cx)
@@ -229,6 +252,7 @@ pub fn open_comment<V: CodeHost>(
         lo,
         hi,
         at,
+        quote,
         editing: editing.map_or(0, |comment| comment.id),
         input,
         _subscription: subscription,
@@ -265,9 +289,12 @@ pub fn add_to_agent<V: CodeHost>(this: &mut V, cx: &mut Context<V>) {
             excerpt,
             text,
         )
-        .map(|comment| LineComment {
-            id: draft.editing,
-            ..comment
+        .map(|comment| {
+            LineComment {
+                id: draft.editing,
+                ..comment
+            }
+            .with_quote(draft.quote.clone())
         })
     });
     if let Some(comment) = comment {

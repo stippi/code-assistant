@@ -3,11 +3,13 @@
 //! [`LoopbackAuthorizer`] implements the [`OAuthAuthorizer`] seam with the
 //! RFC 8252 native-app pattern: a one-shot loopback HTTP server receives the
 //! OAuth redirect while the user's browser is opened to the authorization
-//! URL. [`login_mcp_server`] wires it to a configured server and persists the
-//! resulting tokens, so later agent runs connect silently.
+//! URL. [`login_configured_server`] wires it to a configured server and
+//! persists the resulting tokens, so later agent runs connect silently.
 //!
-//! Shared by the CLI (`mcp-login`) and the settings UI so both drive the same
-//! flow.
+//! The CLI (`mcp-login`) runs that login in its own process. Inside the app
+//! every login goes through [`login_shared`] (the *Tools* menu and the
+//! settings, via `McpServerControl::login`, and the renewals below), so
+//! concurrent requests for one server share one browser round trip.
 //!
 //! [`AutoReauthorizer`] runs that same login on its own when a server's login
 //! expired, if `auto_reauthorize` is on in `mcp-servers.json`. With a
@@ -288,10 +290,24 @@ pub fn reauthorize_in_background(
     config: &McpServerConfig,
     consent: Option<Arc<dyn LoginConsent>>,
 ) {
-    if mcp::has_mcp_oauth_tokens(server, config) && auto_reauthorize_enabled() {
-        tracing::info!("MCP server '{server}' login expired; re-authorizing");
-        drop(relogin(server, config, consent).0);
+    drop(renew_expired_login(server, config, consent));
+}
+
+/// Start renewing `server`'s expired login like [`reauthorize_in_background`]
+/// and return how it ends, or `None` when it is not renewed: the server was
+/// never logged in, or automatic re-authorization is off. The login runs on
+/// its own whether or not the result is awaited.
+pub(crate) fn renew_expired_login(
+    server: &str,
+    config: &McpServerConfig,
+    consent: Option<Arc<dyn LoginConsent>>,
+) -> Option<BoxFuture<'static, Result<()>>> {
+    if !(mcp::has_mcp_oauth_tokens(server, config) && auto_reauthorize_enabled()) {
+        return None;
     }
+    tracing::info!("MCP server '{server}' login expired; re-authorizing");
+    let login = relogin(server, config, consent).0;
+    Some(async move { login.await.map_err(anyhow::Error::msg) }.boxed())
 }
 
 /// Log the HTTP MCP server `server`, configured as `config`, in through the
@@ -365,6 +381,45 @@ fn relogin(
     .shared();
     logins.insert(key, (login.clone(), url));
     (login, None)
+}
+
+/// Pretend a login of `server`, configured as `config`, is running, as if
+/// the browser were open; it ends with what is sent through the returned
+/// channel.
+#[cfg(test)]
+pub(crate) fn pretend_login_running(
+    server: &str,
+    config: &McpServerConfig,
+) -> tokio::sync::oneshot::Sender<Result<(), String>> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let key = mcp::mcp_oauth_token_path(server, config);
+    let task_key = key.clone();
+    let login = async move {
+        let result = receiver
+            .await
+            .unwrap_or_else(|_| Err("the login was dropped".to_string()));
+        LOGINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&task_key);
+        result
+    }
+    .boxed()
+    .shared();
+    LOGINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (login, UrlSlot::default()));
+    sender
+}
+
+/// Whether a login of `server`, configured as `config`, is running.
+#[cfg(test)]
+pub(crate) fn login_running(server: &str, config: &McpServerConfig) -> bool {
+    LOGINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&mcp::mcp_oauth_token_path(server, config))
 }
 
 /// Read the redirect request off `stream` and return its decoded query

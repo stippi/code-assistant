@@ -162,6 +162,10 @@ pub enum RecoveryAction {
     /// The request carried more images than the provider accepts (`limit`,
     /// when the error names it); compact and retry.
     TooManyImages { limit: Option<usize> },
+    /// The model takes no images at all. The loop sends the request again
+    /// with every image replaced by a note and leaves images out for the
+    /// rest of the run; rejected again, the turn fails.
+    NoImageInput,
     /// Transient streaming failure; retry the request after a delay.
     RetryStream {
         delay: Duration,

@@ -12,6 +12,7 @@ use code_assistant_core::config::{DefaultProjectManager, ProjectManager};
 use code_assistant_core::injection::without_injections;
 use code_assistant_core::persistence::SessionModelConfig;
 use code_assistant_core::session::effort::EffortChoice;
+use code_assistant_core::session::manager::RegistryRequest;
 use code_assistant_core::session::{SessionConfig, SessionManager};
 use code_assistant_core::skills::{
     SkillsConfig, discover_session_catalog, render_skill_injection, resolve_skill_trigger,
@@ -946,15 +947,11 @@ impl AgentState {
                  <completion criteria> or /goal cancel."
                     .to_string()
             } else {
-                code_assistant_core::goal_commands::GoalCommand::parse(&args)
-                    .and_then(|command| {
-                        code_assistant_core::goal_commands::run_goal_command_now(
-                            &code_assistant_core::goals::default_goals_path(),
-                            &arguments.session_id.0,
-                            &command,
-                        )
-                    })
-                    .unwrap_or_else(|error| format!("/goal: {error:#}"))
+                code_assistant_core::goal_commands::goal_command_reply(
+                    &code_assistant_core::goals::default_goals_path(),
+                    &arguments.session_id.0,
+                    &args,
+                )
             };
             self.send_agent_message(&arguments.session_id, message);
             return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
@@ -1111,29 +1108,17 @@ impl AgentState {
         if let Err(e) = async {
             // Resolve local-`.mcp.json` trust before locking the manager for
             // the run (the trust prompt is awaited without the lock held).
-            let (project_dir, disabled_mcp_servers) = {
+            let session_config = {
                 let manager = self.session_manager.lock().await;
-                let config = manager
+                manager
                     .get_session(&arguments.session_id.0)
-                    .map(|instance| &instance.session.config);
-                (
-                    config.and_then(|config| config.effective_project_path().cloned()),
-                    config
-                        .map(
-                            code_assistant_core::tools::mcp_selection::session_disabled_mcp_servers,
-                        )
-                        .unwrap_or_default(),
-                )
+                    .map(|instance| instance.session.config.clone())
             };
-            let include_local_mcp = SessionManager::resolve_local_mcp_trust(
-                project_dir.as_deref(),
-                permission_handler.as_deref(),
-            )
-            .await;
-            let registry_request = code_assistant_core::session::manager::RegistryRequest {
-                project_dir,
-                include_local_mcp,
-                session_disabled_mcp_servers: Some(disabled_mcp_servers),
+            let registry_request = match &session_config {
+                Some(config) => {
+                    RegistryRequest::for_session(config, permission_handler.as_deref()).await
+                }
+                None => RegistryRequest::default(),
             };
 
             let mut manager = self.session_manager.lock().await;

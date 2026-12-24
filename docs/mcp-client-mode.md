@@ -33,8 +33,10 @@ plumbing.
 - Server connections live behind the wrapper (one client per server); a
   dead server degrades to tool errors, never a crashed agent. An HTTP
   server's session is reopened when a call fails at the transport; a stdio
-  server whose process exited stays failed until it is restarted (*Tools*
-  menu, `SessionService::restart_mcp_server`).
+  server whose process exited stays failed for the registries holding it
+  until it is restarted (*Tools* menu, `SessionService::restart_mcp_server`)
+  or a registry is built anew, which launches it again (once per build,
+  never per call).
 
 ## Constraint 1: scoping — don't offer everything every turn
 
@@ -157,14 +159,16 @@ shows and preserves.
   (`Cow`) for runtime-discovered tools.
 - **code-assistant binding** (`code_assistant_core::tools::mcp`):
   `<config_dir>/mcp-servers.json` with `${ENV_VAR}` substitution in `env`
-  values. The wiring layers install `tools::ConfigToolRegistry` as the
+  values. `backend::session_manager` installs `tools::ConfigToolRegistry` as the
   session manager's `ToolRegistryProvider`; it builds registries with
   `tools::registry_with_mcp_statuses(local_mcp_dir, pool, interactive)`
   (`tools::mcp::register_configured_mcp_tools_in` →
   `mcp_client::register_mcp_tools_pooled`, connections shared through a
   pool) and rebuilds them (cached per
-  project behind a fingerprint) at the start of every agent run — so config
-  changes apply on the next run, not only on restart. A running agent keeps
+  project behind a fingerprint, each project under its own lock, so a slow
+  server in one project does not hold up another's run start) at the start
+  of every agent run — so config changes apply on the next run, not only on
+  restart. A running agent keeps
   the registry it started with. Projects can additionally ship servers in a
   `.mcp.json` at the project root, gated by a trust prompt — see
   [project-scoped-mcp-servers.md](project-scoped-mcp-servers.md).
@@ -193,18 +197,26 @@ shows and preserves.
   shows a dot — green connected, amber connecting, red failed (the error on
   hover), grey not connected yet — and a restart button that works in any
   state. A server skipped while loading the configuration (a `${VAR}` that
-  cannot be resolved) shows as failed with the reason. `ConfigToolRegistry` records each server's `McpServerHealth` from
-  its connects and registry builds and publishes changes as the app-scoped
-  `UiEvent::McpServerStatusChanged`; asking for the statuses
-  (`SessionService::refresh_mcp_server_statuses`, sent when the menu opens)
-  also reports a server whose process exited as failed
-  (`McpServerConnection::is_closed`). A restart
+  cannot be resolved) shows as failed with the reason.
+  `ConfigToolRegistry` keeps one state per server
+  (`tools::mcp_server_state`), keyed like the connection pool by name plus
+  transport, so a project's server that shares a global server's name has
+  its own: pooled connection, `McpServerHealth`, and whether a login is
+  needed. A registry build reports each server's outcome once, typed
+  (`mcp_client::ConnectionProvider::registered`); renewals report how they
+  ended (see below). Changes are published as the app-scoped
+  `UiEvent::McpServerStatusChanged`, by name: when two servers share a
+  name, the one whose state changed last speaks for it. Asking for the
+  statuses (`SessionService::refresh_mcp_server_statuses`, sent when the
+  menu opens) also reports a stdio server whose process exited as failed
+  (`McpServerConnection::is_closed`); an HTTP server whose session ended
+  stays connected, as its next request reopens it. A restart
   (`SessionService::restart_mcp_server`, through the
-  `session::manager::McpServerControl` seam) closes the server's pooled
-  connections — calls in flight on them fail — drops all cached
-  registries, and rebuilds the session's registry, which the session then
-  holds so the new connection stays alive. Other sessions pick it up on
-  their next run.
+  `session::manager::McpServerControl` seam) closes the pooled connection
+  of the server the session's configuration means by the name — calls in
+  flight on it fail — makes all cached registries stale, and rebuilds the
+  session's registry, which the session then holds so the new connection
+  stays alive. Other sessions pick it up on their next run.
 
 ### OAuth logins
 
@@ -216,11 +228,19 @@ has no stored login contributes no tools and shows as *login required*
   (`SessionService::login_mcp_server`), which also restarts the server so
   its tools join the session — this covers servers from the project's
   trusted `.mcp.json`;
-- the *Authenticate* action in *Settings → MCP* (global servers);
+- the *Authenticate* action in *Settings → MCP* (global servers,
+  `SessionService::login_global_mcp_server`), which restarts nothing: the
+  registries pick the server's tools up on their next run;
 - `code-assistant mcp-login <server> [--path <project>]`, which finds
   servers in `mcp-servers.json` and in the project's `.mcp.json` (default:
   the current directory) once that file is trusted — the CLI cannot ask,
   so an untrusted one is ignored as in an agent run.
+
+Both take the same path in the core (`McpServerControl::login`): it
+answers a waiting request to log the server in again, joins a login already
+running for it (opening its page again), and tells the server's state how
+it ended. A completed login makes every cached registry stale, so the next
+run of each project rebuilds and lists the server's tools.
 
 A login belongs to the server's name and URL
 (`<config_dir>/mcp-oauth/<name>-<url hash>.json`): a project server that
@@ -259,11 +279,28 @@ when a login expires" switch):
   stored login the server rejects, or whose refresh fails, counts as
   missing — the connect retries without it and the server's `401` reports
   *login required*. The server contributes no tools to that run; the login starts in the
-  background, and the new token file rebuilds the registry for the next run.
+  background, and once it completes the registries rebuild on their next
+  run.
   The registry is shared, so it connects servers a session has switched off
   too: the login starts only once a session that has the server switched on
   asks for a registry (`RegistryRequest::session_disabled_mcp_servers`) —
   never for the startup pre-warm.
+- **At a rebuild** with a pooled connection: listing its tools and resources
+  reopens an ended HTTP session with the stored credentials, but never runs
+  the browser login (`McpServerConnection::list_tools`; the resource catalog
+  likewise). A login the server demands there is handled as at connect.
+
+The server's row follows what the next call will do: after a renewal that
+failed or was postponed it needs a login (and offers *Log in*), after a
+successful renewal during a call it is connected again, after a successful
+background renewal it is not connected until the next build connects it.
+
+A silent token refresh rewrites the token file; that does not rebuild any
+registry (the registry fingerprint holds only which token files exist). A
+login stored by `code-assistant mcp-login` in another process adds a token
+file, which rebuilds; one stored in place of a login the server rejected is
+noticed by the file's modification time, watched while the server needs a
+login.
 
 In the GPUI frontend a renewal asks before the browser opens: a prompt
 above the input names the server (*Log in* / *Not now*). The core
@@ -280,6 +317,14 @@ alike (the renewal uses the configuration the connection was made with). Concurr
 server share one browser login, which runs to completion even if the tool
 call that started it is cancelled. With the switch off, the tool call fails
 with a hint to log in from the settings or with `code-assistant mcp-login`.
+
+### Stopping a call
+
+A call in flight when the user stops the run is abandoned at once: `McpTool`
+races the request against the run's token (`ToolContext::cancelled`) and
+drops it, which makes rmcp send the server `notifications/cancelled` for the
+request. The tool result says the call was stopped by the user and may or may
+not have taken effect on the server.
 
 ### Resources
 
@@ -327,9 +372,11 @@ Contents become what the model can use (`mcp_client::ResourcePart`): text
 as text, PNG/JPEG/GIF/WebP blobs as images, other blobs as text when they
 decode to UTF-8 (JSON, SVG, …), anything else fails that path with a
 reason. Tool results get the same treatment for embedded resources, and a
-resource link becomes a line naming its URI. Reads go through the same
-reconnect/re-authorization path as tool calls; listings and reads, which
-have no side effects, are sent again after any reconnect. Subscriptions and
+resource link becomes a line naming its URI. Reads, and listings asked for
+by `list_files`, go through the same reconnect/re-authorization path as tool
+calls; the catalog listed while building a registry reconnects but never
+renews a login. Listings and reads, which have no side effects, are sent
+again after any reconnect. Subscriptions and
 `list_changed` notifications are not used, so the catalog is what the
 server listed when the registry was built — and `ConfigToolRegistry` reuses
 a registry while its configuration is unchanged and something still holds

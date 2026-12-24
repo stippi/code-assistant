@@ -612,3 +612,43 @@ fn built_in_tools_are_ordered_by_topic_the_same_every_time() {
     let again = crate::tools::test_registry();
     assert_eq!(again.names().collect::<Vec<_>>(), names);
 }
+
+#[test]
+fn a_prompt_driven_frontend_gets_spawn_agent_without_background() {
+    use crate::tools::core::ToolsConfig;
+    use crate::tools::{FrontendTools, register_default_tools, register_frontend_tools};
+
+    let build = |frontend: FrontendTools| {
+        let mut registry = ToolRegistry::new();
+        register_default_tools(&mut registry, &ToolsConfig::default());
+        register_frontend_tools(&mut registry, frontend);
+        registry
+    };
+    let background_of = |registry: &ToolRegistry| {
+        let spec = registry.get("spawn_agent").unwrap().spec();
+        (
+            spec.parameters_schema["properties"]
+                .get("background")
+                .is_some(),
+            spec.description.contains("background"),
+        )
+    };
+
+    let default = build(FrontendTools::default());
+    assert_eq!(background_of(&default), (true, true));
+
+    let acp = build(FrontendTools {
+        prompt_driven: true,
+        ..FrontendTools::default()
+    });
+    assert_eq!(background_of(&acp), (false, false));
+    // Same place in the tool list, same tool group.
+    assert_eq!(
+        acp.names().collect::<Vec<_>>(),
+        default.names().collect::<Vec<_>>()
+    );
+    assert!(acp.tool_has_capability(
+        "spawn_agent",
+        &crate::tools::builtin_selection::group_capability("sub_agents")
+    ));
+}

@@ -51,6 +51,9 @@ pub struct AppState {
     /// A handoff prepared while idle, as (session id, composer text); the
     /// event loop puts it into a blank composer of that session.
     pub prepared_handoff: Option<(String, String)>,
+    /// Messages given back to a session's composer, as (session id, text);
+    /// the event loop puts them in front of what the user has typed since.
+    pub returned_drafts: Vec<(String, String)>,
     /// Slash-command popup stack. Empty stack ↔ no popup visible.
     pub popup_stack: PopupStack,
     /// Node ids of messages the transcript already shows (or knows about),
@@ -82,6 +85,7 @@ impl AppState {
             pending_permission_requests: Vec::new(),
             skills: Vec::new(),
             prepared_handoff: None,
+            returned_drafts: Vec::new(),
             popup_stack: PopupStack::new(),
             seen_node_ids: HashSet::new(),
         }

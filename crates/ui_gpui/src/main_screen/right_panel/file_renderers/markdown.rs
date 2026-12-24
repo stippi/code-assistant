@@ -193,7 +193,7 @@ impl MarkdownPreview {
     }
 
     fn copy_selection(&self, cx: &mut App) {
-        let text = self.state.read(cx).selected_text();
+        let text = crate::shared::copied_tables::tidy(&self.state.read(cx).selected_text());
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
@@ -202,12 +202,14 @@ impl MarkdownPreview {
     /// The comment for the selection: an existing one on its lines, or a
     /// new one.
     fn comment_for(&self, source: Range<usize>) -> LineComment {
-        let (start, end) = lines_of(&self.source, source);
+        let (start, end) = lines_of(&self.source, source.clone());
         if let Some(existing) = self.comments.iter().find(|c| c.overlaps(start, end)) {
             return existing.clone();
         }
         let range = line_range(&self.source, start, end);
+        let selected = self.source.get(source).unwrap_or_default().to_owned();
         LineComment::on_lines(self.file.clone(), start, end, &self.source[range])
+            .with_quote(selected)
     }
 
     /// Open the comment card for the selection the pill was shown for.
@@ -541,12 +543,14 @@ mod tests {
         view.update(cx, |view, cx| view.set_text(SOURCE, cx));
         cx.run_until_parked();
 
-        // From inside "First" to inside "second": both lines, whole.
+        // From inside "First" to inside "second": both lines, whole, and
+        // the words selected in them.
         let start = SOURCE.find("rst").unwrap();
         let end = SOURCE.find("cond").unwrap();
         let comment = view.read_with(cx, |view, _| view.comment_for(start..end));
         assert_eq!((comment.start_line, comment.end_line), (3, 4));
         assert_eq!(comment.excerpt, "First line\nsecond line");
+        assert_eq!(comment.quote, "rst line\nse");
         assert_eq!(comment.file, file);
 
         // A comment on those lines is marked, and a selection on them edits

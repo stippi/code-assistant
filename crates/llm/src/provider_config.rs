@@ -377,9 +377,20 @@ impl ConfigurationSystem {
         Ok(capabilities)
     }
 
-    /// The context window of an offered model, if known.
+    /// The context the agent works with for an offered model; compaction
+    /// starts at a share of it. A limit the user set wins (0 turns
+    /// compaction off). Otherwise it is the model's context window, capped
+    /// at the model's [`crate::capabilities::context_budget`], or the
+    /// budget alone when the window is unknown.
     pub fn context_limit(&self, model_ref: &str) -> Option<u32> {
-        self.model_capabilities(model_ref).ok()?.context_window
+        let (model, _) = self.get_model_with_provider(model_ref).ok()?;
+        if let Some(limit) = model.context_token_limit {
+            return Some(limit);
+        }
+        let budget =
+            crate::capabilities::context_budget(model.behaves_like.as_deref().unwrap_or(&model.id));
+        let window = self.model_capabilities(model_ref).ok()?.context_window;
+        Some(window.map_or(budget, |window| window.min(budget)))
     }
 
     /// Resolve the API/client family used by a configured model.
@@ -478,12 +489,9 @@ impl ConfigurationSystem {
 
         mutate(&mut raw)?;
 
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
+        // Owner-only: provider entries hold API keys and OAuth tokens.
         let json = serde_json::to_string_pretty(&raw)?;
-        write_private_file(&path, json.as_bytes())
+        atomic_file::write_private(&path, json.as_bytes())
             .with_context(|| format!("Failed to write providers config: {}", path.display()))?;
 
         info!("Saved providers config to {}", path.display());
@@ -688,53 +696,6 @@ pub fn edit_format_for_model(model_name: &str) -> EditFormat {
     }
 }
 
-/// Replace `path` with `contents` in one step: written to a temporary file in
-/// the same directory, readable only by the owner (mode 0600 on Unix, the
-/// file may hold secrets), then renamed over `path`. Readers see the old file
-/// or the new one, never a partial write. A symlink at `path` stays: its
-/// target is replaced.
-fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let resolved = std::fs::canonicalize(path).ok();
-    let path = resolved.as_deref().unwrap_or(path);
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = dir.join(format!(
-        ".{name}.{}.{:08x}.tmp",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let written = (|| {
-        let mut file = options.open(&temp)?;
-        // The umask may have narrowed the mode further; set it exactly.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    written
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +781,8 @@ mod tests {
         let providers = [
             ("anthropic".to_string(), provider("anthropic", "Anthropic")),
             ("hai".to_string(), provider("anthropic", "HAI Proxy")),
+            ("openai".to_string(), provider("openai-responses", "OpenAI")),
+            ("local".to_string(), provider("ollama", "Local")),
         ]
         .into_iter()
         .collect();
@@ -892,6 +855,58 @@ mod tests {
     }
 
     #[test]
+    fn the_context_limit_caps_large_windows_at_the_model_budget() {
+        let config = config(vec![
+            ModelConfig::new("anthropic", "claude-opus-5"),
+            ModelConfig::new("anthropic", "claude-fable-5"),
+            ModelConfig::new("anthropic", "claude-sonnet-5"),
+            ModelConfig {
+                behaves_like: Some("claude-opus-5".into()),
+                ..ModelConfig::new("anthropic", "proxied-opus")
+            },
+            ModelConfig::new("openai", "gpt-5.6-luna"),
+            ModelConfig::new("openai", "gpt-oss-120b"),
+        ]);
+        let limit = |key: &str| config.context_limit(key);
+        // Windows of a million tokens are capped at the budget.
+        assert_eq!(limit("anthropic/claude-opus-5"), Some(300_000));
+        assert_eq!(limit("anthropic/claude-fable-5"), Some(300_000));
+        assert_eq!(limit("anthropic/claude-sonnet-5"), Some(200_000));
+        assert_eq!(limit("anthropic/proxied-opus"), Some(300_000));
+        assert_eq!(limit("openai/gpt-5.6-luna"), Some(272_000));
+        // A smaller window is used as it is.
+        assert_eq!(limit("openai/gpt-oss-120b"), Some(131_072));
+    }
+
+    #[test]
+    fn a_model_without_a_known_window_gets_the_default_budget() {
+        let config = config(vec![ModelConfig::new("local", "some-local-model")]);
+        assert_eq!(
+            config.context_limit("local/some-local-model"),
+            Some(crate::capabilities::DEFAULT_CONTEXT_BUDGET)
+        );
+    }
+
+    #[test]
+    fn a_context_limit_the_user_set_wins_over_the_budget() {
+        let config = config(vec![
+            ModelConfig {
+                context_token_limit: Some(800_000),
+                ..ModelConfig::new("anthropic", "claude-opus-5")
+            },
+            ModelConfig {
+                context_token_limit: Some(0),
+                ..ModelConfig::new("anthropic", "claude-sonnet-5")
+            },
+        ]);
+        assert_eq!(
+            config.context_limit("anthropic/claude-opus-5"),
+            Some(800_000)
+        );
+        assert_eq!(config.context_limit("anthropic/claude-sonnet-5"), Some(0));
+    }
+
+    #[test]
     fn behaves_like_borrows_a_catalog_entry() {
         let config = config(vec![ModelConfig {
             behaves_like: Some("claude-sonnet-5".into()),
@@ -921,7 +936,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn saving_providers_replaces_the_file_with_a_private_one() {
+    fn saving_providers_replaces_the_file_and_never_widens_its_mode() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let dir = tempfile::tempdir().unwrap();
@@ -943,7 +958,8 @@ mod tests {
             before,
             "replaced by a rename, not rewritten"
         );
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        // Narrowed to the owner, but no write bit added.
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o400);
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["old"]["label"], "Old");
@@ -978,6 +994,24 @@ mod tests {
         let target = dir.path().join("dotfiles-providers.json");
         let link = dir.path().join("providers.json");
         std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        ConfigurationSystem::save_providers_config(Some(&link), |raw| {
+            raw["new"] = serde_json::json!({ "label": "New" });
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&target).unwrap().contains("New"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_providers_through_a_dangling_symlink_creates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles").join("providers.json");
+        let link = dir.path().join("providers.json");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         ConfigurationSystem::save_providers_config(Some(&link), |raw| {

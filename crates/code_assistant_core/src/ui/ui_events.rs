@@ -345,7 +345,8 @@ pub enum UiEvent {
     /// is currently enabled for it (see [`McpServerToggle`]).
     UpdateMcpServers { servers: Vec<McpServerToggle> },
     /// App-scoped: the connection state of every MCP server, by config name
-    /// (see [`McpServerHealth`]).
+    /// (see [`McpServerHealth`]). When a project's server shares a global
+    /// server's name, the one whose state changed last is reported.
     McpServerStatusChanged {
         statuses: std::collections::BTreeMap<String, McpServerHealth>,
     },
@@ -390,6 +391,14 @@ pub enum UiEvent {
     /// frontend puts `/new <prompt>` into the session's composer if it is
     /// empty.
     HandoffPrepared { prompt: String },
+    /// A message the session did not act on goes back to its composer: a
+    /// `/new` or `/handoff` that waited for a run that was stopped or
+    /// failed. A frontend puts it in front of whatever the user has typed
+    /// since, so nothing is lost.
+    DraftReturned {
+        text: String,
+        attachments: Vec<DraftAttachment>,
+    },
 
     /// Schedule a debounced save of the per-session UI state file.
     /// Sent after any mutation to the UI state (tool collapse toggle, plan

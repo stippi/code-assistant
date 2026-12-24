@@ -6,7 +6,7 @@
 //! registry, in its [`McpResourceServers`] extension. A server that fails to
 //! start contributes an error status instead of tools.
 
-use crate::client::McpServerConnection;
+use crate::client::{McpServerConnection, Renewal};
 use crate::config::{McpServerConfig, McpServersConfig};
 use crate::resources::{McpResourceServers, ResourceCatalog, ResourceServer};
 use crate::tool::McpTool;
@@ -31,6 +31,19 @@ pub trait ConnectionProvider: Send + Sync {
         name: &str,
         config: &McpServerConfig,
     ) -> Result<Arc<McpServerConnection>>;
+
+    /// How a server fared in [`register_mcp_tools_pooled`], called once per
+    /// server after its connect and listing: the registry names of the tools
+    /// it contributed, or the error that prevented it (an
+    /// [`crate::AuthorizationRequired`] stays downcastable). Does nothing by
+    /// default.
+    fn registered(
+        &self,
+        _name: &str,
+        _config: &McpServerConfig,
+        _outcome: Result<&[String], &anyhow::Error>,
+    ) {
+    }
 }
 
 /// Capability tag carried by every MCP-backed tool.
@@ -72,7 +85,13 @@ pub async fn register_mcp_tools(
         discover(Arc::new(connection)).await
     }))
     .await;
-    register_discovered(registry, servers, discovered, extra_capabilities)
+    register_discovered(
+        registry,
+        servers,
+        discovered,
+        extra_capabilities,
+        |_, _, _| {},
+    )
 }
 
 /// Like [`register_mcp_tools`], but obtains each server's connection from a
@@ -91,7 +110,13 @@ pub async fn register_mcp_tools_pooled(
         discover(provider.get_or_connect(name, server_config).await?).await
     }))
     .await;
-    register_discovered(registry, servers, discovered, extra_capabilities)
+    register_discovered(
+        registry,
+        servers,
+        discovered,
+        extra_capabilities,
+        |name, config, outcome| provider.registered(name, config, outcome),
+    )
 }
 
 /// A connected server, the tools it offers and, when it offers resources,
@@ -107,7 +132,9 @@ struct Discovered {
 /// readable, and `list_files` lists them again (with the full timeout).
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// List a server's tools and, alongside, its resources.
+/// List a server's tools and, alongside, its resources. Neither listing
+/// renews an expired login: registries are built for sessions that may have
+/// the server switched off.
 async fn discover(connection: Arc<McpServerConnection>) -> Result<Discovered> {
     let catalog = async {
         if !connection.supports_resources() {
@@ -115,7 +142,8 @@ async fn discover(connection: Arc<McpServerConnection>) -> Result<Discovered> {
         }
         // A failed listing still offers the server's resources: reading may
         // work, and listing again reports the error when the model asks.
-        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, ResourceCatalog::discover(&connection))
+        let listing = ResourceCatalog::discover_with(&connection, Renewal::Never);
+        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, listing)
             .await
             .unwrap_or_else(|_elapsed| Err(anyhow!("no answer within {CATALOG_TIMEOUT:?}")))
             .inspect_err(|error| {
@@ -136,11 +164,13 @@ async fn discover(connection: Arc<McpServerConnection>) -> Result<Discovered> {
 /// registry does not depend on which server answered first. Connecting and
 /// listing run concurrently beforehand: they are network round trips or
 /// process launches, and done one after another they add up to seconds.
+/// `report` learns each server's outcome.
 fn register_discovered(
     registry: &mut ToolRegistry,
     servers: Vec<(&String, &McpServerConfig)>,
     discovered: Vec<Result<Discovered>>,
     extra_capabilities: &[&'static str],
+    report: impl Fn(&str, &McpServerConfig, Result<&[String], &anyhow::Error>),
 ) -> Vec<McpServerStatus> {
     servers
         .into_iter()
@@ -149,6 +179,7 @@ fn register_discovered(
             let result = result.map(|discovered| {
                 register_tools(registry, discovered, server_config, extra_capabilities)
             });
+            report(name, server_config, result.as_deref());
             McpServerStatus {
                 server: name.clone(),
                 result: result.map_err(|error| format!("{error:#}")),

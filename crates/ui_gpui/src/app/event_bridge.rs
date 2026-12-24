@@ -76,6 +76,11 @@ impl Gpui {
                     self.save_draft_for_session(&session_id, &handoff_draft(&prompt), &[], None);
                 }
             }
+            EventPayload::Ui(UiEvent::DraftReturned { text, attachments }) => {
+                if let Some(session_id) = event.session_id {
+                    self.return_draft(&session_id, text, attachments);
+                }
+            }
             EventPayload::Ui(UiEvent::RequestUserQuestions { request }) => {
                 // Kept for the session that asked, like permission prompts.
                 if let Some(session_id) = event.session_id {

@@ -19,16 +19,17 @@ use tracing::debug;
 // Atomic write
 // ---------------------------------------------------------------------------
 
-/// Write `data` to `path` atomically.
+/// Write `data` to `path` atomically ([`atomic_file`]): a temporary file in
+/// the same directory is renamed over `path`, so a crash mid-write never
+/// leaves a partial file. A symlink at `path` stays a symlink with its target
+/// replaced.
 ///
-/// Creates a temporary file in the same directory, writes the content, then
-/// renames it over `path`.  On POSIX the rename is atomic; on Windows it uses
-/// `MoveFileEx(REPLACE_EXISTING)` which is as close to atomic as the OS allows.
-///
-/// If the process crashes between creating the temp file and renaming, a stale
-/// `.tmp*` file is left behind but `path` is never corrupted.
+/// The files hold session data, configuration (MCP server headers and
+/// environment variables among it) and UI state, so they are readable only
+/// by the owner: a new file gets `0600`, an existing one is narrowed to
+/// at most that and never widened.
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    write_via_temp_file(path, data, |file| file.sync_all())
+    write_via_temp_file(path, data, File::sync_all)
 }
 
 /// Like [`atomic_write`], but the data is only handed to the drive, not
@@ -60,34 +61,8 @@ fn write_via_temp_file(
     data: &[u8],
     sync: impl FnOnce(&File) -> std::io::Result<()>,
 ) -> Result<()> {
-    let dir = path
-        .parent()
-        .context("atomic_write: path has no parent directory")?;
-
-    // Ensure the directory exists (important for first-time writes)
-    fs::create_dir_all(dir)?;
-
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| {
-        format!(
-            "atomic_write: failed to create temp file in {}",
-            dir.display()
-        )
-    })?;
-
-    tmp.write_all(data)
-        .context("atomic_write: failed to write data to temp file")?;
-
-    // Flush to OS before rename so the data is on disk.
-    sync(tmp.as_file()).context("atomic_write: failed to sync temp file")?;
-
-    tmp.persist(path).with_context(|| {
-        format!(
-            "atomic_write: failed to rename temp file to {}",
-            path.display()
-        )
-    })?;
-
-    Ok(())
+    atomic_file::write_with(path, data, atomic_file::Access::OwnerOnly, sync)
+        .with_context(|| format!("atomic_write: failed to write {}", path.display()))
 }
 
 /// Convenience wrapper: serialise `data` as pretty JSON and write atomically.
@@ -305,6 +280,36 @@ mod tests {
         fs::write(&path, "old").unwrap();
         atomic_write(&path, b"new").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_keeps_a_symlink_and_never_widens_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("dotfiles-tools.json");
+        fs::write(&target, "old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o400)).unwrap();
+        let link = dir.path().join("tools.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        atomic_write(&link, b"new").unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_creates_owner_only_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mcp-servers.json");
+        atomic_write(&path, b"{}").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

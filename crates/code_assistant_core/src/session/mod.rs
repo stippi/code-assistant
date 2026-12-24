@@ -23,6 +23,7 @@ pub mod manager;
 pub mod monitor;
 pub mod new_context;
 pub mod permissions;
+pub mod playback;
 pub mod pull_request;
 pub mod questions;
 pub mod restore;

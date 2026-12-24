@@ -794,11 +794,12 @@ impl SessionService {
         message: String,
         attachments: Vec<DraftAttachment>,
     ) -> Result<()> {
-        // Not queued: they are only accepted by an idle session.
+        // Not part of the running turn: they wait for it to end.
         if let Some(command) = NewContextCommand::parse(&message) {
             return self
-                .start_new_context(session_id, message, command, attachments, None)
-                .await;
+                .queue_new_context(session_id, message, command, attachments)
+                .await
+                .map(|_| ());
         }
         self.call_session(session_id.clone(), move |ctx| async move {
             send_or_queue_user_message_impl(&ctx, &session_id, &message, &attachments).await
@@ -859,12 +860,7 @@ impl SessionService {
     /// then refuses. Loads the session on demand, like the send paths.
     pub async fn is_session_busy(&self, session_id: String) -> Result<bool> {
         self.call_session(session_id.clone(), move |ctx| async move {
-            let mut manager = ctx.manager.lock().await;
-            manager.ensure_session_loaded(&session_id)?;
-            let instance = manager
-                .get_session(&session_id)
-                .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
-            Ok(!instance.get_activity_state().is_terminal())
+            session_busy(&ctx, &session_id).await
         })
         .await
     }
@@ -878,10 +874,11 @@ impl SessionService {
         attachments: Vec<DraftAttachment>,
     ) -> Result<Option<String>> {
         ensure_not_a_transcript(&session_id)?;
-        ensure!(
-            NewContextCommand::parse(&message).is_none(),
-            "/new and /handoff can't be queued; wait for the agent to finish or stop it"
-        );
+        if let Some(command) = NewContextCommand::parse(&message) {
+            return self
+                .queue_new_context(session_id, message, command, attachments)
+                .await;
+        }
         self.call_session(session_id.clone(), move |ctx| async move {
             let content_blocks =
                 user_message_blocks(&ctx, &session_id, &message, &attachments).await?;
@@ -913,19 +910,61 @@ impl SessionService {
     /// stop is abandoned after a grace period, so a stuck tool does not keep
     /// the message waiting. Nothing is sent twice: a message the run
     /// answered before it stopped is no longer queued.
+    ///
+    /// A waiting `/new` or `/handoff` is taken out of its slot first, or the
+    /// stopped run would give it back to the composer. Whatever happens
+    /// here, it is then queued again: it waits for a run still going (the
+    /// one answering the queued message, or one that did not stop in time)
+    /// and starts in an idle session.
     pub async fn send_queued_message_now(&self, session_id: String) -> Result<()> {
-        self.request_stop(session_id.clone()).await?;
-        let ended = tokio::time::timeout(SEND_NOW_WAIT, async {
-            while self.is_session_busy(session_id.clone()).await? {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await;
-        match ended {
-            Ok(result) => result?,
-            Err(_) => bail!("The agent did not stop in time. Your message stays queued."),
+        let id = session_id.clone();
+        let command = self
+            .call_session(session_id.clone(), move |ctx| async move {
+                let manager = ctx.manager.lock().await;
+                let instance = manager
+                    .get_session(&id)
+                    .ok_or_else(|| anyhow!("Session {id} not found"))?;
+                let command = instance.waiting_command.lock().unwrap().take();
+                if command.is_some() {
+                    ctx.notify_session(
+                        &id,
+                        UiEvent::UpdatePendingMessage {
+                            message: instance.pending_summary(),
+                        },
+                    );
+                }
+                Ok(command)
+            })
+            .await?;
+        let sent = self.stop_and_send_queued_message(session_id.clone()).await;
+        if let Some(command) = command {
+            self.start_waiting_command(session_id, command.into_ended(true))
+                .await;
         }
+        sent
+    }
+
+    /// The stop, wait and restart of [`Self::send_queued_message_now`].
+    async fn stop_and_send_queued_message(&self, session_id: String) -> Result<()> {
+        self.request_stop(session_id.clone()).await?;
+        // The wait runs on the backend runtime: the caller's executor (GPUI)
+        // has no tokio timers. It stays off the session's lane, so commands
+        // for this session are not held up while it waits.
+        let waiting = session_id.clone();
+        self.call_io(move |ctx| async move {
+            let ended = tokio::time::timeout(SEND_NOW_WAIT, async {
+                while session_busy(&ctx, &waiting).await? {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                anyhow::Ok(())
+            })
+            .await;
+            match ended {
+                Ok(result) => result,
+                Err(_) => bail!("The agent did not stop in time. Your message stays queued."),
+            }
+        })
+        .await?;
         self.call_session(session_id.clone(), move |ctx| async move {
             {
                 let manager = ctx.manager.lock().await;
@@ -1033,6 +1072,22 @@ impl SessionService {
         self.call_control(move |ctx| async move {
             let manager = ctx.manager.lock().await;
             Ok(manager.stop_monitor(&session_id, monitor_id))
+        })
+        .await
+    }
+
+    /// The latest output lines (oldest first, at most
+    /// [`crate::session::monitor::OUTPUT_HISTORY_LINES`]) of a running
+    /// monitor of `session_id` — what it saw, including lines its messages
+    /// left out. `None` when the monitor is not running.
+    pub async fn monitor_output(
+        &self,
+        session_id: String,
+        monitor_id: u64,
+    ) -> Result<Option<Vec<crate::session::monitor::MonitorOutputLine>>> {
+        self.call_io(move |ctx| async move {
+            let manager = ctx.manager.lock().await;
+            Ok(manager.monitor_output(&session_id, monitor_id))
         })
         .await
     }
@@ -1279,15 +1334,33 @@ impl SessionService {
             let (control, req) = Self::mcp_registry_request(&ctx, &session_id).await?;
             let local_mcp_dir = req.project_dir.as_deref().filter(|_| req.include_local_mcp);
             let server = crate::tools::mcp::resolve_mcp_server(&name, local_mcp_dir)?;
-            // Logging in by hand answers a pending question for the server.
-            control.answer_login(&name, true);
-            crate::tools::mcp_auth::login_shared(&name, &server).await?;
+            control.login(&name, &server).await?;
             let registry = control.restart(&name, req).await;
             ctx.manager
                 .lock()
                 .await
                 .adopt_tool_registry(&session_id, registry);
             Ok(())
+        })
+        .await
+    }
+
+    /// Log an HTTP MCP server of the global configuration (by name) in
+    /// through the browser, from the MCP settings. Takes the path of
+    /// [`login_mcp_server`](Self::login_mcp_server) — answers a waiting
+    /// question for the server, joins a login already running — but restarts
+    /// nothing: no session asked, so the registries pick the server's tools
+    /// up on their next run. Resolves once the login finished.
+    pub async fn login_global_mcp_server(&self, name: String) -> Result<()> {
+        self.call_io(move |ctx| async move {
+            let control = ctx
+                .manager
+                .lock()
+                .await
+                .mcp_server_control()
+                .ok_or_else(|| anyhow!("MCP servers cannot be managed here"))?;
+            let server = crate::tools::mcp::resolve_mcp_server(&name, None)?;
+            control.login(&name, &server).await
         })
         .await
     }
@@ -1316,7 +1389,7 @@ impl SessionService {
         Arc<dyn crate::session::manager::McpServerControl>,
         crate::session::manager::RegistryRequest,
     )> {
-        let (control, project_dir, disabled, mediator) = {
+        let (control, config, mediator) = {
             let mut manager = ctx.manager.lock().await;
             let control = manager
                 .mcp_server_control()
@@ -1324,31 +1397,16 @@ impl SessionService {
             manager.ensure_session_loaded(session_id)?;
             let config = manager
                 .get_session(session_id)
-                .map(|instance| instance.session.config.clone());
-            let project_dir = config
-                .as_ref()
-                .and_then(|config| config.effective_project_path().cloned());
-            let disabled = config
-                .as_ref()
-                .map(crate::tools::mcp_selection::session_disabled_mcp_servers)
-                .unwrap_or_default();
+                .map(|instance| instance.session.config.clone())
+                .ok_or_else(|| anyhow!("Session not found: {session_id}"))?;
             let mediator = manager.permission_mediator(session_id)?;
-            (control, project_dir, disabled, mediator)
+            (control, config, mediator)
         };
-        // Connecting is network or process work: not under the manager lock.
-        let include_local_mcp = SessionManager::resolve_local_mcp_trust(
-            project_dir.as_deref(),
-            Some(mediator.as_ref()),
-        )
-        .await;
-        Ok((
-            control,
-            crate::session::manager::RegistryRequest {
-                project_dir,
-                include_local_mcp,
-                session_disabled_mcp_servers: Some(disabled),
-            },
-        ))
+        // The trust prompt waits for the user: not under the manager lock.
+        let req =
+            crate::session::manager::RegistryRequest::for_session(&config, Some(mediator.as_ref()))
+                .await;
+        Ok((control, req))
     }
 
     /// Publish the current state of every MCP server as an app-scoped
@@ -2547,6 +2605,17 @@ impl crate::agent::sub_agent::SubAgentSink for SessionService {
     }
 }
 
+/// Whether an agent run is going on in `session_id` (loading the session if
+/// needed).
+async fn session_busy(ctx: &ServiceCtx, session_id: &str) -> Result<bool> {
+    let mut manager = ctx.manager.lock().await;
+    manager.ensure_session_loaded(session_id)?;
+    let instance = manager
+        .get_session(session_id)
+        .ok_or_else(|| anyhow!("Session not found: {session_id}"))?;
+    Ok(!instance.get_activity_state().is_terminal())
+}
+
 async fn resume_session_impl(ctx: &ServiceCtx, session_id: &str) -> Result<()> {
     debug!("ResumeSession requested for {}", session_id);
 
@@ -2651,9 +2720,6 @@ fn schedule_agent_impl(
     let default_model_name = manager.default_model_name();
     let instance = manager.get_session(session_id).unwrap();
     let run_session_config = instance.session.config.clone();
-    let project_dir = run_session_config.effective_project_path().cloned();
-    let disabled_mcp_servers =
-        crate::tools::mcp_selection::session_disabled_mcp_servers(&run_session_config);
     let permission_handler = manager.permission_mediator(session_id)?;
     // The manager owns setup_task; the task must not own the manager back.
     let owner = Arc::downgrade(&ctx.manager);
@@ -2696,16 +2762,13 @@ fn schedule_agent_impl(
                     .await?
                 }
             };
-            let include_local_mcp = SessionManager::resolve_local_mcp_trust(
-                project_dir.as_deref(),
-                Some(permission_handler.as_ref()),
+            let registry = loader(
+                crate::session::manager::RegistryRequest::for_session(
+                    &run_session_config,
+                    Some(permission_handler.as_ref()),
+                )
+                .await,
             )
-            .await;
-            let registry = loader(crate::session::manager::RegistryRequest {
-                project_dir: project_dir.clone(),
-                include_local_mcp,
-                session_disabled_mcp_servers: Some(disabled_mcp_servers),
-            })
             .await;
             Ok::<_, anyhow::Error>((llm_client, registry, session_config, original_model))
         };
@@ -2777,7 +2840,7 @@ fn schedule_agent_impl(
                             session: run_session_config,
                             model: Some(session_config),
                             task,
-                            sub_agent_llm: runtime.llm_client_factory.clone(),
+                            sub_agent_llm: runtime.side_client_factory(),
                             github: Some(github),
                         },
                     )
@@ -3145,6 +3208,64 @@ mod tests {
         );
     }
 
+    /// GPUI calls send now from its own executor, which has no tokio timers:
+    /// the wait for the stopped run must happen on the backend runtime.
+    #[test]
+    fn send_now_works_from_outside_the_tokio_runtime() {
+        use crate::session::{TurnDispatch, TurnRequest};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (service, manager) = runtime.block_on(async {
+            test_service_with_llm(
+                tmp.path(),
+                Arc::new(move |_| {
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Ok(Box::new(PendingLLMProvider::default()))
+                    } else {
+                        Ok(Box::new(
+                            MockLLMProvider::new(vec![Ok(create_test_response_text("answered"))])
+                                .streaming(),
+                        ))
+                    }
+                }),
+            )
+        });
+        let (id, _stuck) = runtime.block_on(async {
+            let id = service.create_session(None, None).await.unwrap();
+            let TurnDispatch::Started(stuck) = service
+                .start_turn_if_idle(id.clone(), TurnRequest::text("first"))
+                .await
+                .unwrap()
+            else {
+                panic!("busy")
+            };
+            service
+                .queue_user_message(id.clone(), "do this instead".into(), Vec::new())
+                .await
+                .unwrap();
+            (id, stuck)
+        });
+
+        futures::executor::block_on(service.send_queued_message_now(id.clone())).unwrap();
+
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while service.is_session_busy(id.clone()).await.unwrap() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let manager = manager.lock().await;
+            let instance = manager.get_session(&id).unwrap();
+            assert!(instance.pending_message.lock().unwrap().is_none());
+        });
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_old_turn_handle_does_not_stop_a_new_run() {
         use crate::session::{TurnDispatch, TurnRequest};
@@ -3191,8 +3312,8 @@ mod tests {
             .await
             .get_session(&id)
             .unwrap()
-            .stop_requested
-            .load(std::sync::atomic::Ordering::Relaxed);
+            .cancellation
+            .is_cancelled();
         service.terminate_agent(id).await.unwrap();
         assert!(!stopped, "an old turn handle cancelled its successor");
     }
@@ -3571,7 +3692,7 @@ mod tests {
         let id = service.create_session(None, None).await.unwrap();
 
         let (output_sink, output) = crate::session::monitor::monitor_output();
-        let mut config = pty_session::PtySpawnConfig::shell_command("sleep 30");
+        let mut config = pty_session::PtySpawnConfig::shell_command("echo ready; sleep 30");
         config.tty = false;
         config.output_sink = Some(output_sink);
         handle.start(
@@ -3579,7 +3700,7 @@ mod tests {
             0,
             crate::session::monitor::MonitorStart {
                 description: "ci".into(),
-                command_line: "sleep 30".into(),
+                command_line: "echo ready; sleep 30".into(),
                 timeout: std::time::Duration::from_secs(60),
                 process: std::sync::Arc::new(pty_session::PtySession::spawn(config).unwrap()),
                 output,
@@ -3595,8 +3716,24 @@ mod tests {
             UiEvent::UpdateActiveMonitors { monitors, .. } if monitors.len() == 1
         )));
 
+        // What it printed can be read back while it runs.
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let output = service.monitor_output(id.clone(), 1).await.unwrap();
+                if output.as_ref().is_some_and(|lines| !lines.is_empty()) {
+                    break output.unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the monitor's output");
+        assert_eq!(output[0].text, "ready");
+        assert_eq!(service.monitor_output(id.clone(), 2).await.unwrap(), None);
+
         assert!(service.stop_monitor(id.clone(), 1).await.unwrap());
-        assert!(!service.stop_monitor(id, 1).await.unwrap());
+        assert!(!service.stop_monitor(id.clone(), 1).await.unwrap());
+        assert_eq!(service.monitor_output(id, 1).await.unwrap(), None);
     }
 
     /// A stored `schedule_wakeup` result for wakeup `wakeup_id`, armed by

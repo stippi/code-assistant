@@ -533,7 +533,13 @@ impl FileViewer {
                 else {
                     return;
                 };
-                LineComment::on_lines(file, start, end, excerpt)
+                // Words picked out of the lines go along with them.
+                let selected = self
+                    .editor
+                    .as_ref()
+                    .map(|editor| editor.read(cx).selected_value().to_string())
+                    .unwrap_or_default();
+                LineComment::on_lines(file, start, end, excerpt).with_quote(selected)
             }
         };
         self.open_comment_editor(comment, window, cx);

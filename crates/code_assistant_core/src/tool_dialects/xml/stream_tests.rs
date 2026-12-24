@@ -65,7 +65,7 @@ mod tests {
         let input = "Let me read some files for you using <tool:read_files><param:path>src/main.rs</param:path></tool:read_files>";
 
         let expected_fragments = vec![
-            DisplayFragment::PlainText("Let me read some files for you using ".to_string()),
+            DisplayFragment::PlainText("Let me read some files for you using".to_string()),
             DisplayFragment::ToolName {
                 name: "read_files".to_string(),
                 id: "ignored".to_string(),
@@ -1031,9 +1031,12 @@ mod tests {
         let mut processor =
             XmlStreamProcessor::new(ui_arc, 42, hidden_tools(), crate::tools::test_registry());
 
-        // Process the input
+        // Process the input; text after a tool block waits for the end
         processor
             .process(&StreamingChunk::Text(input.to_string()))
+            .unwrap();
+        processor
+            .process(&StreamingChunk::StreamingComplete)
             .unwrap();
 
         let fragments = test_ui.get_fragments();

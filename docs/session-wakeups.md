@@ -79,8 +79,9 @@ every 15 s fires it at most 15 s after waking; wakeups due together fire
 soonest first. The clock is injectable (`spawn_scheduler_with_clock`), so
 tests can let it jump ahead like over a sleep.
 
-The scheduler holds a handle to fire wakeups (see below) — wired the same
-way other cross-component handles are, at service construction time.
+The scheduler holds a handle to fire wakeups (see below) — installed with
+the other handles by `backend::SessionBackend::start`, before the service
+handles its first command.
 
 ### Fire path
 

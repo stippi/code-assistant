@@ -5,8 +5,11 @@
 
 pub mod caret;
 pub mod system_message;
+mod tool_gate;
 pub mod xml;
 
+#[cfg(test)]
+mod display_tests;
 #[cfg(test)]
 mod tests;
 
