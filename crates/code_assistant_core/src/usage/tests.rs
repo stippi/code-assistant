@@ -36,6 +36,7 @@ fn usage(input: u32, output: u32, cache_read: u32, cache_write: u32) -> Usage {
         output_tokens: output,
         cache_creation_input_tokens: cache_write,
         cache_read_input_tokens: cache_read,
+        cost: None,
     }
 }
 
@@ -153,10 +154,83 @@ fn requests_are_priced_when_recorded_and_sub_agents_count_for_their_parent() {
     assert_eq!(records[0].source, UsageSource::Agent);
     close(records[0].cost.unwrap(), 6.6);
     assert_eq!(records[0].price.unwrap().rates.input, 3.0);
-    assert!(!records[0].estimated);
+    assert_eq!(records[0].cost_source, Some(CostSource::Configured));
+    assert!(!records[0].backfilled);
     assert_eq!(records[1].source, UsageSource::SubAgent);
     assert_eq!(records[1].model, LOCAL);
     assert_eq!(records[1].cost, None, "no price, no cost");
+    assert_eq!(records[1].cost_source, None);
+}
+
+#[test]
+fn a_reported_cost_comes_before_configured_prices() {
+    let mut store = Store::new();
+    let id = store.session("Demo", &[]);
+    let ledger = store.ledger();
+    let reported = |cost| Usage {
+        cost: Some(cost),
+        ..usage(1_000_000, 0, 0, 0)
+    };
+    // Sonnet has configured prices ($3 here), the provider said $0.50.
+    ledger.record(&id, UsageSource::Agent, SONNET, &reported(0.5));
+    // The local model has none, yet its provider reported a cost.
+    ledger.record(&id, UsageSource::Agent, LOCAL, &reported(0.25));
+    ledger.record(&id, UsageSource::Agent, SONNET, &usage(1_000_000, 0, 0, 0));
+    ledger.record(&id, UsageSource::Agent, LOCAL, &usage(1_000_000, 0, 0, 0));
+    ledger.flush();
+
+    let lines = store.lines(&id);
+    let sources: Vec<_> = records(&lines)
+        .iter()
+        .map(|r| (r.cost, r.cost_source, r.price.is_some()))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            (Some(0.5), Some(CostSource::Reported), false),
+            (Some(0.25), Some(CostSource::Reported), false),
+            (Some(3.0), Some(CostSource::Configured), true),
+            (None, None, false),
+        ]
+    );
+
+    let now = CostPeriod::containing(PeriodKind::Day, chrono::Utc::now().date_naive());
+    let total = ledger.report(now, &chrono::Utc).unwrap().total;
+    close(total.reported_cost, 0.75);
+    close(total.configured_cost, 3.0);
+    assert_eq!(total.costed_requests, 3);
+    assert_eq!(total.uncosted_tokens, 1_000_000);
+    close(total.uncosted_share(), 0.25);
+}
+
+#[test]
+fn voice_usage_is_its_own_row() {
+    let mut store = Store::new();
+    let id = store.session("Demo", &[]);
+    let ledger = store.ledger();
+    ledger.record(&id, UsageSource::Agent, LOCAL, &usage(10, 10, 0, 0));
+    ledger.record_voice("openai/gpt-realtime", &usage(300, 100, 200, 0));
+    ledger.record_voice("openai/gpt-realtime", &usage(30, 10, 0, 0));
+    let now = CostPeriod::containing(PeriodKind::Day, chrono::Utc::now().date_naive());
+    let report = ledger.report(now, &chrono::Utc).unwrap();
+    assert_eq!(report.conversations.len(), 2);
+    let voice = &report.conversations[0];
+    assert_eq!(voice.owner, UsageOwner::Voice);
+    assert_eq!(voice.name, "Voice");
+    assert_eq!(voice.session_id, "");
+    assert_eq!(voice.totals.requests, 2);
+    assert_eq!(voice.totals.tokens(), 640);
+    assert!(!voice.totals.has_cost());
+    assert_eq!(report.conversations[1].owner, UsageOwner::Session);
+
+    // A rebuilt index reads it back.
+    let index_path = store
+        .persistence
+        .layout()
+        .sessions_dir()
+        .join("usage-index.json");
+    std::fs::remove_file(index_path).unwrap();
+    assert_eq!(store.ledger().report(now, &chrono::Utc).unwrap(), report);
 }
 
 #[test]
@@ -266,42 +340,42 @@ fn periods_follow_local_days_weeks_and_months() {
     );
     assert_eq!(march.period.start, date(2026, 3, 1));
     assert_eq!(march.slices.len(), 31);
-    close(march.total.cost, 3.0);
-    close(march.slices[30].totals.cost, 3.0);
+    close(march.total.cost(), 3.0);
+    close(march.slices[30].totals.cost(), 3.0);
     assert_eq!(march.conversations.len(), 1);
 
     let april_first = CostPeriod::containing(PeriodKind::Day, date(2026, 4, 1));
     let day = report::build_report(&index, april_first, &tz);
     assert_eq!(day.slices.len(), 24);
     // 00:10 local in the first hour, 10:00 local in the eleventh.
-    close(day.slices[0].totals.cost, 3.0);
-    close(day.slices[10].totals.cost, 15.0);
-    close(day.total.cost, 18.0);
-    assert_eq!(day.total.unpriced_requests, 1);
+    close(day.slices[0].totals.cost(), 3.0);
+    close(day.slices[10].totals.cost(), 15.0);
+    close(day.total.cost(), 18.0);
+    assert_eq!(day.total.uncosted_tokens, 1_000);
     assert_eq!(day.total.tokens(), 1_000_000 + 1_000_000 + 1_000);
-    // Most expensive first, with the share of the total.
+    // Most tokens first, with the share of the tokens.
     let names: Vec<_> = day
         .conversations
         .iter()
         .map(|c| c.session_id.as_str())
         .collect();
     assert_eq!(names, ["b", "a"]);
-    close(day.conversations[0].share, 15.0 / 18.0);
+    close(day.conversations[0].share, 1_001_000.0 / 2_001_000.0);
     assert_eq!(day.conversations[0].models[0].model, SONNET);
     assert_eq!(day.conversations[0].models[1].model, LOCAL);
-    close(day.conversations[1].sub_agents.cost, 3.0);
+    close(day.conversations[1].sub_agents.cost(), 3.0);
 
     // March 30th 2026 is a Monday: the week holds both days.
     let week = report::build_report(&index, april_first.with_kind(PeriodKind::Week), &tz);
     assert_eq!(week.period.start, date(2026, 3, 30));
     assert_eq!(week.slices.len(), 7);
-    close(week.total.cost, 21.0);
-    close(week.slices[1].totals.cost, 3.0);
-    close(week.slices[2].totals.cost, 18.0);
+    close(week.total.cost(), 21.0);
+    close(week.slices[1].totals.cost(), 3.0);
+    close(week.slices[2].totals.cost(), 18.0);
 
     // The same requests in UTC: all of them on March 31st and April 1st.
     let utc_march = report::build_report(&index, march.period, &chrono::Utc);
-    close(utc_march.total.cost, 6.0);
+    close(utc_march.total.cost(), 6.0);
 }
 
 #[test]
@@ -329,11 +403,18 @@ fn journal_usage_is_backfilled_once_and_live_records_are_not_counted_twice() {
             (late, usage(0, 1_000_000, 0, 0)),
         ],
     );
-    // A sub-agent transcript with usage of its own.
+    // A sub-agent transcript with usage of its own, from a provider that
+    // reported its cost.
     store.write_session(
         &sub_agent_session_id(&id, 1),
         "sub-agent",
-        &[(early + Duration::from_secs(60), usage(0, 0, 1_000_000, 0))],
+        &[(
+            early + Duration::from_secs(60),
+            Usage {
+                cost: Some(0.05),
+                ..usage(0, 0, 1_000_000, 0)
+            },
+        )],
     );
     // Recording started between the two answers: the second one is in the
     // usage file already.
@@ -350,15 +431,24 @@ fn journal_usage_is_backfilled_once_and_live_records_are_not_counted_twice() {
     let ledger = store.ledger();
     let may = CostPeriod::containing(PeriodKind::Month, date(2026, 5, 1));
     let report = ledger.report(may, &chrono::Utc).unwrap();
-    // $3 input estimated + $15 output live + $0.30 sub-agent estimated.
-    close(report.total.cost, 18.3);
+    // $3 input backfilled at the configured prices + $15 output live +
+    // $0.05 the sub-agent's provider reported.
+    close(report.total.configured_cost, 18.0);
+    close(report.total.reported_cost, 0.05);
     assert_eq!(report.total.requests, 3);
-    assert_eq!(report.total.estimated_requests, 2);
     let conversation = &report.conversations[0];
     assert_eq!(conversation.name, "Older");
-    close(conversation.sub_agents.cost, 0.3);
+    close(conversation.sub_agents.reported_cost, 0.05);
     let lines = store.lines(&id);
-    assert_eq!(records(&lines).iter().filter(|r| r.estimated).count(), 2);
+    let backfilled: Vec<_> = records(&lines)
+        .into_iter()
+        .filter(|r| r.backfilled)
+        .map(|r| r.cost_source)
+        .collect();
+    assert_eq!(
+        backfilled,
+        [Some(CostSource::Configured), Some(CostSource::Reported)]
+    );
 
     // Neither another query nor another ledger backfills again.
     assert_eq!(ledger.report(may, &chrono::Utc).unwrap(), report);
@@ -368,7 +458,7 @@ fn journal_usage_is_backfilled_once_and_live_records_are_not_counted_twice() {
 }
 
 #[test]
-fn the_index_is_rebuilt_and_keeps_deleted_sessions() {
+fn the_index_is_rebuilt_and_drops_deleted_sessions() {
     let mut store = Store::new();
     let at = utc(2026, 6, 10, 12, 0);
     let kept = store.session("Kept", &[(at, usage(1_000_000, 0, 0, 0))]);
@@ -376,7 +466,7 @@ fn the_index_is_rebuilt_and_keeps_deleted_sessions() {
     let june = CostPeriod::containing(PeriodKind::Month, date(2026, 6, 1));
     let ledger = store.ledger();
     let first = ledger.report(june, &chrono::Utc).unwrap();
-    close(first.total.cost, 9.0);
+    close(first.total.cost(), 9.0);
 
     // New usage after the index was written is found by its changed stamp
     // (it is dated now, so it lands in the current month).
@@ -388,19 +478,22 @@ fn the_index_is_rebuilt_and_keeps_deleted_sessions() {
     );
     let now = CostPeriod::containing(PeriodKind::Month, chrono::Utc::now().date_naive());
     let current = ledger.report(now, &chrono::Utc).unwrap();
-    assert!(current.total.cost >= 15.0 - 1e-9, "{}", current.total.cost);
+    assert!(
+        current.total.cost() >= 15.0 - 1e-9,
+        "{}",
+        current.total.cost()
+    );
 
-    // A deleted conversation keeps counting.
+    // A deleted conversation's usage goes with it.
     std::fs::remove_dir_all(store.persistence.layout().session_dir(&deleted).unwrap()).unwrap();
     let after_delete = store.ledger().report(june, &chrono::Utc).unwrap();
-    close(after_delete.total.cost, 9.0);
-    let gone = after_delete
-        .conversations
-        .iter()
-        .find(|c| c.session_id == deleted)
-        .unwrap();
-    assert!(gone.deleted);
-    assert_eq!(gone.name, "Deleted");
+    close(after_delete.total.cost(), 3.0);
+    assert!(
+        after_delete
+            .conversations
+            .iter()
+            .all(|c| c.session_id != deleted)
+    );
 
     // Without its index the ledger rebuilds it from the usage files.
     let index_path = store
@@ -410,6 +503,6 @@ fn the_index_is_rebuilt_and_keeps_deleted_sessions() {
         .join("usage-index.json");
     std::fs::write(&index_path, "not json").unwrap();
     let rebuilt = store.ledger().report(june, &chrono::Utc).unwrap();
-    close(rebuilt.total.cost, 3.0);
+    close(rebuilt.total.cost(), 3.0);
     assert_eq!(rebuilt.conversations.len(), 1);
 }

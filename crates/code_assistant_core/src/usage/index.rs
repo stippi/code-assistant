@@ -1,14 +1,12 @@
-//! The aggregate index (`sessions/usage-index.json`): per session, its
-//! usage summed per quarter hour, model and source, with the size and
-//! modification time of the usage file it was read from. A query reads
-//! only the usage files whose stamp changed; an index that is missing or
-//! does not parse is rebuilt from the usage files.
-//!
-//! Sessions whose folder is gone stay in the index, so deleting a
-//! conversation does not take its cost out of the past months.
+//! The aggregate index (`sessions/usage-index.json`): per session (and for
+//! voice mode), its usage summed per quarter hour, model, source and cost
+//! source, with the size and modification time of the usage file it was
+//! read from. A query reads only the usage files whose stamp changed; an
+//! index that is missing or does not parse is rebuilt from the usage files.
+//! A session whose folder is gone leaves the index at the next query.
 
-use super::ledger::{PriceLookup, append_lines, unix_millis};
-use super::record::{USAGE_FILE, UsageLine, UsageRecord, UsageSource, parse_lines};
+use super::ledger::{PriceLookup, append_lines, unix_millis, voice_usage_file};
+use super::record::{CostSource, USAGE_FILE, UsageLine, UsageRecord, UsageSource, parse_lines};
 use crate::persistence::layout::{SessionLayout, sub_agent_session_id};
 use crate::persistence::{ChatSession, FileSessionPersistence};
 use crate::utils::file_utils::{atomic_write_json, lock_exclusive};
@@ -20,7 +18,7 @@ use std::time::SystemTime;
 use tracing::{debug, warn};
 
 const INDEX_FILE: &str = "usage-index.json";
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 /// Serializes backfilling a session across processes.
 const BACKFILL_LOCK_FILE: &str = "usage.lock";
 const SUB_AGENTS_DIR: &str = "sub-agents";
@@ -33,6 +31,9 @@ pub const SLOT_SECONDS: i64 = 15 * 60;
 pub struct UsageIndex {
     pub version: u32,
     pub sessions: BTreeMap<String, SessionUsage>,
+    /// Voice mode's usage, which belongs to no session.
+    #[serde(default)]
+    pub voice: SessionUsage,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,10 +44,7 @@ pub struct SessionUsage {
     /// Whether the usage file held the journal's earlier usage.
     #[serde(default)]
     pub backfilled: bool,
-    /// The session's folder is gone; its usage stays counted.
-    #[serde(default)]
-    pub deleted: bool,
-    /// Title and project as last seen, for deleted sessions.
+    /// Title and project, from the session list.
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -61,25 +59,24 @@ pub struct FileStamp {
     pub modified_ns: i64,
 }
 
-/// The usage of one session in one slot, for one model and source.
+/// The usage of one session in one slot, for one model, source and cost
+/// source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bucket {
     /// Start of the slot, in seconds since the Unix epoch.
     pub slot: i64,
     pub model: String,
     pub source: UsageSource,
+    /// Where the costs of these requests came from; `None`: they have none.
     #[serde(default)]
-    pub estimated: bool,
+    pub cost_source: Option<CostSource>,
     pub requests: u64,
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
-    /// USD of the requests that had a price.
+    /// US dollars; 0 without a cost source.
     pub cost: f64,
-    /// Requests without a price, not in `cost`.
-    #[serde(default)]
-    pub unpriced: u64,
 }
 
 /// Title and project of each listed session, by ID.
@@ -136,16 +133,12 @@ pub fn sync(
             entry.project = project.clone();
             changed = true;
         }
-        if entry.deleted {
-            entry.deleted = false;
-            changed = true;
-        }
+        // Stamped before reading: a line appended meanwhile is read now
+        // or changes the stamp again, so it is never left out.
         let mut stamp = file_stamp(&path);
         if entry.backfilled && stamp.is_some() && entry.stamp == stamp {
             continue;
         }
-        // Stamped before reading: a line appended meanwhile is read now
-        // or changes the stamp again, so it is never left out.
         let mut lines = read_lines(&path);
         let mut backfilled = lines
             .iter()
@@ -165,12 +158,18 @@ pub fn sync(
         entry.buckets = summarize(&lines);
         changed = true;
     }
+    // Sessions deleted since leave the index.
     let listed: HashSet<&String> = ids.iter().collect();
-    for (id, entry) in index.sessions.iter_mut() {
-        if !listed.contains(id) && !entry.deleted {
-            entry.deleted = true;
-            changed = true;
-        }
+    let before = index.sessions.len();
+    index.sessions.retain(|id, _| listed.contains(id));
+    changed |= index.sessions.len() != before;
+
+    let voice_path = voice_usage_file(layout);
+    let stamp = file_stamp(&voice_path);
+    if index.voice.stamp != stamp {
+        index.voice.buckets = summarize(&read_lines(&voice_path));
+        index.voice.stamp = stamp;
+        changed = true;
     }
     Ok(changed)
 }
@@ -197,47 +196,51 @@ fn read_lines(path: &Path) -> Vec<UsageLine> {
     }
 }
 
-/// Sum records per slot, model, source and whether they are estimated.
+/// Sum records per slot, model, source and cost source.
 pub fn summarize(lines: &[UsageLine]) -> Vec<Bucket> {
-    let mut buckets: BTreeMap<(i64, String, UsageSource, bool), Bucket> = BTreeMap::new();
+    type Key = (i64, String, UsageSource, Option<CostSource>);
+    let mut buckets: BTreeMap<Key, Bucket> = BTreeMap::new();
     for line in lines {
         let UsageLine::Request(record) = line else {
             continue;
         };
         let slot = record.at.div_euclid(1000).div_euclid(SLOT_SECONDS) * SLOT_SECONDS;
+        // A cost without a source is from the provider (lines written by
+        // hand or by a version that did not say).
+        let cost_source = match (record.cost, record.cost_source) {
+            (None, _) => None,
+            (Some(_), source) => Some(source.unwrap_or(CostSource::Reported)),
+        };
         let bucket = buckets
-            .entry((slot, record.model.clone(), record.source, record.estimated))
+            .entry((slot, record.model.clone(), record.source, cost_source))
             .or_insert_with(|| Bucket {
                 slot,
                 model: record.model.clone(),
                 source: record.source,
-                estimated: record.estimated,
+                cost_source,
                 requests: 0,
                 input: 0,
                 output: 0,
                 cache_read: 0,
                 cache_write: 0,
                 cost: 0.0,
-                unpriced: 0,
             });
         bucket.requests += 1;
         bucket.input += record.input;
         bucket.output += record.output;
         bucket.cache_read += record.cache_read;
         bucket.cache_write += record.cache_write;
-        match record.cost {
-            Some(cost) => bucket.cost += cost,
-            None => bucket.unpriced += 1,
-        }
+        bucket.cost += record.cost.unwrap_or(0.0);
     }
     buckets.into_values().collect()
 }
 
 /// Add the usage the session's journal (and its sub-agents' transcripts)
-/// recorded on their assistant messages before the usage file did, priced
-/// at today's prices and marked estimated, then the marker that this was
-/// done. Requests recorded live are left out: they come after the first
-/// live record.
+/// recorded on their assistant messages before the usage file did, then
+/// the marker that this was done. A cost comes from the message's usage
+/// if the provider reported one, else from the prices configured now.
+/// Requests recorded live are left out: they come after the first live
+/// record.
 fn backfill(
     persistence: &FileSessionPersistence,
     session_id: &str,
@@ -256,7 +259,7 @@ fn backfill(
     let first_live = lines
         .iter()
         .filter_map(|line| match line {
-            UsageLine::Request(record) if !record.estimated => Some(record.at),
+            UsageLine::Request(record) if !record.backfilled => Some(record.at),
             _ => None,
         })
         .min();
@@ -266,27 +269,16 @@ fn backfill(
         return Ok(());
     };
     let model = session_model(&session).unwrap_or_default();
-    journal_usage(
-        &session,
-        &model,
-        UsageSource::Agent,
-        first_live,
-        prices,
-        &mut backfilled,
-    );
+    let mut add = |session: &ChatSession, model: &str, source: UsageSource| {
+        journal_usage(session, model, source, first_live, prices, &mut backfilled)
+    };
+    add(&session, &model, UsageSource::Agent);
     for transcript in sub_agent_transcripts(&dir) {
         let id = sub_agent_session_id(session_id, transcript);
         match persistence.load_chat_session_unresolved(&id) {
             Ok(Some(sub_agent)) => {
-                let model = session_model(&sub_agent).unwrap_or_else(|| model.clone());
-                journal_usage(
-                    &sub_agent,
-                    &model,
-                    UsageSource::SubAgent,
-                    first_live,
-                    prices,
-                    &mut backfilled,
-                );
+                let sub_model = session_model(&sub_agent).unwrap_or_else(|| model.clone());
+                add(&sub_agent, &sub_model, UsageSource::SubAgent);
             }
             Ok(None) => {}
             Err(error) => debug!("Skipping sub-agent transcript {id}: {error:#}"),
@@ -319,7 +311,9 @@ fn journal_usage(
         let Some(usage) = &node.message.usage else {
             continue;
         };
-        if node.message.role != llm::MessageRole::Assistant || *usage == llm::Usage::zero() {
+        if node.message.role != llm::MessageRole::Assistant
+            || (usage.context_tokens() == 0 && usage.cost.is_none())
+        {
             continue;
         }
         let at = unix_millis(node.created_at);
@@ -327,7 +321,7 @@ fn journal_usage(
             continue;
         }
         let mut record = UsageRecord::new(at, source, model.to_string(), usage, price);
-        record.estimated = true;
+        record.backfilled = true;
         out.push(UsageLine::Request(record));
     }
 }

@@ -290,6 +290,7 @@ fn response_created() -> ServerEvent {
             id: "r".into(),
             status: None,
             status_details: None,
+            usage: None,
         },
     }
 }
@@ -300,6 +301,7 @@ fn response_done() -> ServerEvent {
             id: "r".into(),
             status: Some("completed".into()),
             status_details: None,
+            usage: None,
         },
     }
 }
@@ -762,6 +764,46 @@ async fn a_survived_error_shows_until_an_answer_completes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_finished_answers_usage_is_recorded_for_voice_mode() {
+    let h = harness().await;
+    let usage: llm::realtime::RealtimeUsage = serde_json::from_value(serde_json::json!({
+        "input_tokens": 250, "output_tokens": 50,
+        "input_token_details": {"cached_tokens": 200}
+    }))
+    .unwrap();
+    h.server.send(ServerEvent::ResponseDone {
+        response: ResponseInfo {
+            id: "r".into(),
+            status: Some("completed".into()),
+            status_details: None,
+            usage: Some(usage),
+        },
+    });
+    let today = crate::usage::CostPeriod::containing(
+        crate::usage::PeriodKind::Day,
+        chrono::Local::now().date_naive(),
+    );
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let report = h.sessions.cost_report(today).await.unwrap();
+        if let Some(voice) = report
+            .conversations
+            .iter()
+            .find(|row| row.owner == crate::usage::UsageOwner::Voice)
+        {
+            assert_eq!(voice.totals.tokens(), 300);
+            assert_eq!(voice.totals.cache_read, 200);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "voice usage not recorded"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_answer_shows_its_reason() {
     let h = harness().await;
     let mut events = h.sessions.subscribe();
@@ -774,6 +816,7 @@ async fn a_failed_answer_shows_its_reason() {
                 "type": "failed",
                 "error": {"type": "server_error", "message": "The server had an error"}
             })),
+            usage: None,
         },
     });
     let status = wait_for_status(&mut events, WAIT, |s| s.error.is_some()).await;

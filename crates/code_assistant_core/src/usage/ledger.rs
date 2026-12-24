@@ -1,6 +1,6 @@
 //! Recording usage: the [`UsageLedger`] appends one line per request to the
-//! session's `usage.jsonl` on a writer thread of its own, so the agent loop
-//! never waits for the disk.
+//! session's `usage.jsonl` (voice mode's to `sessions/usage-voice.jsonl`) on
+//! a writer thread of its own, so the agent loop never waits for the disk.
 
 use super::index::{self, UsageIndex};
 use super::record::{USAGE_FILE, UsageLine, UsageRecord, UsageSource};
@@ -14,15 +14,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, warn};
 
-/// Looks up what a model's tokens cost, by model key or name.
+/// Looks up the prices configured for a model, by model key or name.
 pub type PriceLookup = Arc<dyn Fn(&str) -> Option<Pricing> + Send + Sync>;
+
+const VOICE_USAGE_FILE: &str = "usage-voice.jsonl";
 
 /// How long the configured prices are reused before the configuration is
 /// read again.
 const PRICES_TTL: Duration = Duration::from_secs(30);
 
-/// Prices as configured: `model-selection.json` overrides, else the
-/// catalog's list prices.
+/// The prices the user configured in `model-selection.json`; there are no
+/// built-in ones.
 pub fn configured_prices() -> PriceLookup {
     let cache: Mutex<Option<(Instant, Option<llm::provider_config::ConfigurationSystem>)>> =
         Mutex::new(None);
@@ -35,19 +37,17 @@ pub fn configured_prices() -> PriceLookup {
                 .ok();
             *cache = Some((Instant::now(), config));
         }
-        match cache.as_ref().and_then(|(_, config)| config.as_ref()) {
-            Some(config) => config.model_pricing(model),
-            None => {
-                let id = model.split_once('/').map_or(model, |(_, id)| id);
-                llm::capabilities::catalog_pricing(id)
-            }
-        }
+        cache
+            .as_ref()
+            .and_then(|(_, config)| config.as_ref())
+            .and_then(|config| config.model_pricing(model))
     })
 }
 
 enum WriterMessage {
     Record {
-        session_id: String,
+        /// `None` for voice mode.
+        session_id: Option<String>,
         at: i64,
         source: UsageSource,
         model: String,
@@ -68,7 +68,8 @@ pub struct UsageLedger {
 }
 
 impl UsageLedger {
-    /// A ledger for the sessions of `persistence`, priced as configured.
+    /// A ledger for the sessions of `persistence`, pricing requests without
+    /// a reported cost at the configured prices.
     pub fn new(persistence: FileSessionPersistence) -> Arc<Self> {
         Self::with_prices(persistence, configured_prices())
     }
@@ -95,11 +96,26 @@ impl UsageLedger {
     /// line is priced and written on the writer thread. Usage of a
     /// sub-agent transcript's ID goes to its parent session.
     pub fn record(&self, session_id: &str, source: UsageSource, model: &str, usage: &llm::Usage) {
-        if *usage == llm::Usage::zero() {
+        self.send(Some(session_id.to_string()), source, model, usage);
+    }
+
+    /// Record what a response of voice mode's realtime `model` used.
+    pub fn record_voice(&self, model: &str, usage: &llm::Usage) {
+        self.send(None, UsageSource::Voice, model, usage);
+    }
+
+    fn send(
+        &self,
+        session_id: Option<String>,
+        source: UsageSource,
+        model: &str,
+        usage: &llm::Usage,
+    ) {
+        if usage.context_tokens() == 0 && usage.cost.is_none() {
             return;
         }
         let _ = self.writer.send(WriterMessage::Record {
-            session_id: session_id.to_string(),
+            session_id,
             at: unix_millis(SystemTime::now()),
             source,
             model: model.to_string(),
@@ -220,11 +236,17 @@ fn write_records(
             } => {
                 let price = prices(&model);
                 let record = UsageRecord::new(at, source, model, &usage, price);
-                let session_id =
-                    sub_agent_parent(&session_id).map_or(session_id.as_str(), |(parent, _)| parent);
-                if let Err(error) = append_lines(&layout, session_id, &[UsageLine::Request(record)])
-                {
-                    debug!("Usage of {session_id} not recorded: {error:#}");
+                let line = [UsageLine::Request(record)];
+                let written = match &session_id {
+                    Some(id) => {
+                        let id = sub_agent_parent(id).map_or(id.as_str(), |(parent, _)| parent);
+                        append_lines(&layout, id, &line)
+                    }
+                    None => append_voice_lines(&layout, &line),
+                };
+                if let Err(error) = written {
+                    let owner = session_id.as_deref().unwrap_or("voice mode");
+                    debug!("Usage of {owner} not recorded: {error:#}");
                 }
             }
             WriterMessage::Flush(done) => {
@@ -243,11 +265,25 @@ pub(super) fn append_lines(
 ) -> Result<()> {
     let dir = layout.session_dir(session_id)?;
     anyhow::ensure!(dir.is_dir(), "no folder for session {session_id}");
+    append_to(&dir.join(USAGE_FILE), lines)
+}
+
+/// Voice mode's usage file, at the root of the sessions directory.
+pub(super) fn voice_usage_file(layout: &SessionLayout) -> std::path::PathBuf {
+    layout.sessions_dir().join(VOICE_USAGE_FILE)
+}
+
+fn append_voice_lines(layout: &SessionLayout, lines: &[UsageLine]) -> Result<()> {
+    std::fs::create_dir_all(layout.sessions_dir())?;
+    append_to(&voice_usage_file(layout), lines)
+}
+
+fn append_to(path: &std::path::Path, lines: &[UsageLine]) -> Result<()> {
     let content: String = lines.iter().map(UsageLine::to_line).collect();
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(USAGE_FILE))?;
+        .open(path)?;
     file.write_all(content.as_bytes())?;
     Ok(())
 }

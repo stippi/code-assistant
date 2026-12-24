@@ -17,9 +17,21 @@ pub enum UsageSource {
     SubAgent,
     /// The auto-mode reviewer judging the session's tool calls.
     Reviewer,
+    /// Voice mode's realtime model, which belongs to no session.
+    Voice,
 }
 
-/// What one request used and cost.
+/// Where a request's cost came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostSource {
+    /// The provider's API said what the request cost.
+    Reported,
+    /// Computed from the prices the user configured for the model.
+    Configured,
+}
+
+/// What one request used and, if known, cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
     /// When the answer arrived, in milliseconds since the Unix epoch.
@@ -36,21 +48,26 @@ pub struct UsageRecord {
     pub cache_read: u64,
     #[serde(default)]
     pub cache_write: u64,
-    /// USD, computed when the request was recorded; `None` without a price.
+    /// US dollars; `None` when the provider reported none and no price was
+    /// configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
-    /// The prices `cost` was computed with, so later price changes do not
-    /// rewrite history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<CostSource>,
+    /// The configured prices a [`CostSource::Configured`] cost was computed
+    /// with, so later price changes do not rewrite history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<Pricing>,
-    /// Read back from the session's journal and priced at the prices of the
-    /// time of reading, with the model the session had then.
+    /// Read back from the session's journal, from before usage was
+    /// recorded here; a configured cost was computed at that time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub estimated: bool,
+    pub backfilled: bool,
 }
 
 impl UsageRecord {
-    /// A record of `usage`, priced with `price`.
+    /// A record of `usage`: with the cost the provider reported, else
+    /// priced with `price` (the model's configured prices), else without
+    /// a cost.
     pub fn new(
         at: i64,
         source: UsageSource,
@@ -58,6 +75,15 @@ impl UsageRecord {
         usage: &llm::Usage,
         price: Option<Pricing>,
     ) -> Self {
+        let (cost, cost_source, price) = match (usage.cost, price) {
+            (Some(cost), _) => (Some(cost), Some(CostSource::Reported), None),
+            (None, Some(price)) => (
+                Some(price.cost(usage)),
+                Some(CostSource::Configured),
+                Some(price),
+            ),
+            (None, None) => (None, None, None),
+        };
         Self {
             at,
             source,
@@ -66,10 +92,15 @@ impl UsageRecord {
             output: usage.output_tokens.into(),
             cache_read: usage.cache_read_input_tokens.into(),
             cache_write: usage.cache_creation_input_tokens.into(),
-            cost: price.map(|price| price.cost(usage)),
+            cost,
+            cost_source,
             price,
-            estimated: false,
+            backfilled: false,
         }
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
     }
 }
 
@@ -79,7 +110,7 @@ impl UsageRecord {
 pub enum UsageLine {
     Request(UsageRecord),
     /// The usage the session's journal held from before it was recorded
-    /// here has been added (as estimated records); written once.
+    /// here has been added; written once.
     Backfilled {
         at: i64,
     },
@@ -119,24 +150,51 @@ pub fn parse_lines(content: &str) -> Vec<UsageLine> {
 mod tests {
     use super::*;
 
+    fn usage(cost: Option<f64>) -> llm::Usage {
+        llm::Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            cost,
+            ..llm::Usage::zero()
+        }
+    }
+
+    fn record(cost: Option<f64>, price: Option<Pricing>) -> UsageRecord {
+        UsageRecord::new(1, UsageSource::Agent, "m".into(), &usage(cost), price)
+    }
+
+    #[test]
+    fn a_reported_cost_wins_over_configured_prices() {
+        let price = Some(Pricing::flat(1.0, 10.0));
+        let reported = record(Some(0.42), price);
+        assert_eq!(reported.cost, Some(0.42));
+        assert_eq!(reported.cost_source, Some(CostSource::Reported));
+        assert_eq!(reported.price, None);
+
+        let configured = record(None, price);
+        assert_eq!(configured.cost, Some(2.0));
+        assert_eq!(configured.cost_source, Some(CostSource::Configured));
+        assert_eq!(configured.price, price);
+
+        let tokens_only = record(None, None);
+        assert_eq!(tokens_only.cost, None);
+        assert_eq!(tokens_only.cost_source, None);
+        assert_eq!(tokens_only.tokens(), 1_100_000);
+    }
+
     #[test]
     fn records_round_trip_and_cut_off_lines_are_dropped() {
-        let usage = llm::Usage {
-            input_tokens: 10,
-            output_tokens: 20,
-            cache_creation_input_tokens: 30,
-            cache_read_input_tokens: 40,
-        };
         let record = UsageRecord::new(
             1_000,
             UsageSource::SubAgent,
-            "anthropic/claude-opus-5".into(),
-            &usage,
-            Some(Pricing::flat(1.0, 2.0)),
+            "openrouter/some-model".into(),
+            &usage(Some(0.5)),
+            None,
         );
         let line = UsageLine::Request(record.clone()).to_line();
         assert!(line.contains(r#""t":"request""#), "{line}");
         assert!(line.contains(r#""source":"sub_agent""#), "{line}");
+        assert!(line.contains(r#""cost_source":"reported""#), "{line}");
 
         let content = format!(
             "{line}{}{{\"t\":\"future_kind\"}}\n{}",

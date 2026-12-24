@@ -4,15 +4,29 @@ use super::*;
 use crate::usage::{CostPeriod, CostReport};
 
 impl SessionService {
-    /// What the sessions' LLM requests used and cost in `period` of local
-    /// time: totals, a bar per hour or day, and the conversations that
-    /// contributed, most expensive first. The first call after an update
+    /// What the sessions' LLM requests (and voice mode) used and cost in
+    /// `period` of local time: totals, a bar per hour or day, and the
+    /// conversations that contributed, most tokens first. The first call after an update
     /// also reads the usage the sessions' journals hold from before usage
     /// was recorded, which can take a few seconds.
     pub async fn cost_report(&self, period: CostPeriod) -> Result<CostReport> {
         self.call_io(move |ctx| async move {
             let ledger = ctx.manager.lock().await.usage_ledger();
             tokio::task::spawn_blocking(move || ledger.report(period, &chrono::Local)).await?
+        })
+        .await
+    }
+
+    /// Record what a response of voice mode's realtime `model` used; voice
+    /// mode belongs to no session.
+    pub async fn record_voice_usage(&self, model: String, usage: llm::Usage) -> Result<()> {
+        self.call_control(move |ctx| async move {
+            ctx.manager
+                .lock()
+                .await
+                .usage_ledger()
+                .record_voice(&model, &usage);
+            Ok(())
         })
         .await
     }
@@ -57,12 +71,13 @@ mod tests {
                         0,
                     )),
                 ],
-                // The sub-agent.
-                _ => vec![Ok(with_usage(
-                    create_test_response_text("In parser.rs."),
-                    0,
-                    1_000_000,
-                ))],
+                // The sub-agent, through a provider that reports its cost.
+                _ => {
+                    let mut answer =
+                        with_usage(create_test_response_text("In parser.rs."), 0, 1_000_000);
+                    answer.usage.cost = Some(0.25);
+                    vec![Ok(answer)]
+                }
             };
             Ok(Box::new(MockLLMProvider::new(answers)) as Box<dyn llm::LLMProvider>)
         });
@@ -76,7 +91,8 @@ mod tests {
             crate::tools::test_registry(),
             events.clone(),
         );
-        // $1 per million input tokens, $10 per million output tokens.
+        // Configured: $1 per million input tokens, $10 per million output
+        // tokens.
         manager.set_usage_ledger(UsageLedger::with_prices(
             persistence,
             Arc::new(|_| Some(Pricing::flat(1.0, 10.0))),
@@ -102,25 +118,41 @@ mod tests {
             .await
             .unwrap();
 
+        // Voice mode's usage is a row of its own.
+        let voice = llm::Usage {
+            input_tokens: 300,
+            output_tokens: 100,
+            ..llm::Usage::zero()
+        };
+        service
+            .record_voice_usage("openai/gpt-realtime".into(), voice)
+            .await
+            .unwrap();
+
         let month = CostPeriod::containing(PeriodKind::Month, chrono::Local::now().date_naive());
         let mut report = None;
         for _ in 0..500 {
             let current = service.cost_report(month).await.unwrap();
-            if current.total.requests == 3 {
+            if current.total.requests == 4 {
                 report = Some(current);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let report = report.expect("three requests recorded");
-        assert_eq!(report.conversations.len(), 1);
+        let report = report.expect("four requests recorded");
+        assert_eq!(report.conversations.len(), 2);
         let conversation = &report.conversations[0];
         assert_eq!(conversation.session_id, id);
-        // $1 + $0.001 for the agent, $10 for the sub-agent.
-        assert!((conversation.totals.cost - 11.001).abs() < 1e-9);
-        assert!((conversation.sub_agents.cost - 10.0).abs() < 1e-9);
+        // $1 + $0.001 configured for the agent, $0.25 reported for the
+        // sub-agent instead of the $10 its configured prices would say.
+        assert!((conversation.totals.configured_cost - 1.001).abs() < 1e-9);
+        assert!((conversation.totals.reported_cost - 0.25).abs() < 1e-9);
+        assert!((conversation.sub_agents.reported_cost - 0.25).abs() < 1e-9);
         assert_eq!(conversation.sub_agents.requests, 1);
-        assert_eq!(conversation.totals.estimated_requests, 0);
-        assert!((conversation.share - 1.0).abs() < 1e-9);
+
+        let voice = &report.conversations[1];
+        assert_eq!(voice.owner, crate::usage::UsageOwner::Voice);
+        assert_eq!(voice.name, "Voice");
+        assert_eq!(voice.totals.tokens(), 400);
     }
 }

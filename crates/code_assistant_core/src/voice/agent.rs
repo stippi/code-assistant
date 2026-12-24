@@ -65,6 +65,8 @@ calling get_conversation for results. Answer in the language the user speaks.";
 
 pub(super) struct VoiceAgent {
     config: VoiceConfig,
+    /// Where the realtime usage is recorded.
+    sessions: SessionService,
     connector: Arc<dyn RealtimeConnector>,
     events: EventStream,
     tools: VoiceTools,
@@ -112,6 +114,7 @@ impl VoiceAgent {
         let subscription = service.subscribe();
         let source =
             NotificationSource::new(service.clone(), config.notify, open_requests.clone()).await?;
+        let sessions = service.clone();
         let tools = VoiceTools::new(service, open_requests);
 
         let settings = session_settings(&config, connector.as_ref());
@@ -126,6 +129,7 @@ impl VoiceAgent {
 
         let agent = Self {
             config,
+            sessions,
             connector,
             events,
             tools,
@@ -250,6 +254,9 @@ impl VoiceAgent {
                     "Realtime response {} done: {:?}",
                     response.id, response.status
                 );
+                if let Some(usage) = &response.usage {
+                    self.record_usage(usage.to_usage());
+                }
                 match response.status.as_deref() {
                     Some("failed") => self.report_error(format!(
                         "The model's answer failed: {}",
@@ -470,6 +477,20 @@ impl VoiceAgent {
 
     /// An error the session survives: logged, shown in the transcript and
     /// on the status until a response completes again.
+    /// Record a response's usage for the cost overview, without waiting.
+    fn record_usage(&self, usage: llm::Usage) {
+        let model = match self.config.provider.is_empty() {
+            true => self.config.model.clone(),
+            false => format!("{}/{}", self.config.provider, self.config.model),
+        };
+        let sessions = self.sessions.clone();
+        tokio::spawn(async move {
+            if let Err(error) = sessions.record_voice_usage(model, usage).await {
+                debug!("Voice usage not recorded: {error:#}");
+            }
+        });
+    }
+
     fn report_error(&mut self, message: String) {
         warn!("Realtime error: {message}");
         self.record(TranscriptRole::Error, message.clone());
