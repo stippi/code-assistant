@@ -7,6 +7,11 @@
 //! (`ToolUseBlock::wakeup_fired`) — the line says when. A wakeup armed by an
 //! earlier process that never fired was lost with it. Expanding the line
 //! shows the prompt.
+//!
+//! A recurring wakeup (`cron`) names its schedule and counts down to its
+//! first occurrence; once it fired, the line says when it last did. Whether
+//! it is still armed, and when it fires next, the line below the transcript
+//! shows (`activity_indicator`).
 
 use super::inline_renderer::{render_inline_output, render_inline_output_text};
 use super::{CardRenderContext, ToolBlockRenderer, ToolBlockStyle};
@@ -41,6 +46,8 @@ impl ToolBlockRenderer for WakeupToolRenderer {
 
     fn icon(&self, tool: &ToolUseBlock) -> Option<SharedString> {
         let icon = match state(tool, process_instance()) {
+            // A recurring wakeup that fired is armed again.
+            WakeupState::Fired { .. } if schedule_of(tool).is_some() => return None,
             WakeupState::Fired { .. } => file_icons::TOOL_WAKEUP_FIRED,
             WakeupState::Lost { .. } => file_icons::TOOL_CANCEL_WAKEUP,
             WakeupState::Requested | WakeupState::Armed { .. } => return None,
@@ -129,7 +136,25 @@ fn state(tool: &ToolUseBlock, this_process: &str) -> WakeupState {
     }
 }
 
+/// The cron expression of a recurring wakeup: from its result, or before
+/// that from the call.
+fn schedule_of(tool: &ToolUseBlock) -> Option<String> {
+    match tool
+        .output
+        .as_deref()
+        .and_then(ScheduleWakeupOutput::from_ui_output)
+    {
+        Some(output) => output.schedule.map(|schedule| schedule.cron),
+        None => {
+            param(tool, "cron").map(|cron| cron.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+    }
+}
+
 fn describe_schedule(tool: &ToolUseBlock, now: DateTime<Local>, this_process: &str) -> String {
+    if let Some(cron) = schedule_of(tool) {
+        return describe_recurring(&cron, state(tool, this_process), now);
+    }
     match state(tool, this_process) {
         WakeupState::Requested => match param(tool, "delay_seconds").and_then(|d| d.parse().ok()) {
             Some(delay) => {
@@ -157,6 +182,28 @@ fn describe_schedule(tool: &ToolUseBlock, now: DateTime<Local>, this_process: &s
             format_when(fires_at, now)
         ),
         WakeupState::Lost { fires_at: None } => "Wakeup lost with a restart".to_string(),
+    }
+}
+
+fn describe_recurring(cron: &str, state: WakeupState, now: DateTime<Local>) -> String {
+    match state {
+        WakeupState::Requested
+        | WakeupState::Armed { fires_at: None, .. }
+        | WakeupState::Fired { at: None } => format!("Recurring wakeup · {cron}"),
+        WakeupState::Armed {
+            fires_at: Some(fires_at),
+            ..
+        } => format!(
+            "Recurring wakeup · {cron} · first {}",
+            countdown(fires_at, now)
+        ),
+        WakeupState::Fired { at: Some(at) } => {
+            format!(
+                "Recurring wakeup · {cron} · last woke up {}",
+                format_when(at, now)
+            )
+        }
+        WakeupState::Lost { .. } => format!("Recurring wakeup lost with a restart · {cron}"),
     }
 }
 
@@ -365,6 +412,56 @@ mod tests {
         assert_eq!(
             describe_schedule(&tool, now(), HERE),
             "Wakeup in 1 h 30 min"
+        );
+    }
+
+    fn recurring(fires_at: DateTime<Local>) -> ToolUseBlock {
+        let mut tool = with_output(600, fires_at, |output| {
+            output.schedule = Some(
+                code_assistant_core::session::wakeup::WakeupSchedule::parse("0 8 * * 1-5").unwrap(),
+            );
+        });
+        tool.parameters.retain(|p| p.name != "delay_seconds");
+        tool
+    }
+
+    #[test]
+    fn recurring_wakeup_names_its_schedule() {
+        let requested = make_tool("schedule_wakeup", &[("cron", "0 8  * * 1-5")]);
+        let before = describe_schedule(&requested, now(), HERE);
+        assert_eq!(before, "Recurring wakeup · 0 8 * * 1-5");
+
+        let armed = recurring(now() + chrono::Duration::seconds(600));
+        let after = describe_schedule(&armed, now(), HERE);
+        assert_eq!(
+            after,
+            "Recurring wakeup · 0 8 * * 1-5 · first in 10 min · at 14:22"
+        );
+        assert!(after.starts_with(&before));
+    }
+
+    #[test]
+    fn fired_recurring_wakeup_says_when_it_last_did() {
+        let mut tool = recurring(now() - chrono::Duration::seconds(5));
+        tool.wakeup_fired = true;
+        assert_eq!(
+            describe_schedule(&tool, now(), HERE),
+            "Recurring wakeup · 0 8 * * 1-5 · last woke up at 14:11"
+        );
+        // It is armed again, so it keeps the icon of an armed one.
+        assert_eq!(WakeupToolRenderer.icon(&tool), None);
+        assert_eq!(
+            describe_schedule(&tool, now(), "later"),
+            "Recurring wakeup · 0 8 * * 1-5 · last woke up at 14:11"
+        );
+    }
+
+    #[test]
+    fn recurring_wakeup_of_an_earlier_process_was_lost() {
+        let tool = recurring(now() + chrono::Duration::seconds(600));
+        assert_eq!(
+            describe_schedule(&tool, now(), "later"),
+            "Recurring wakeup lost with a restart · 0 8 * * 1-5"
         );
     }
 

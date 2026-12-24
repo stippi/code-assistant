@@ -447,6 +447,24 @@ fn text_content(text: String) -> acp::ToolCallContent {
 fn render_wakeup_output(json_str: &str) -> Option<String> {
     use code_assistant_core::tools::impls::wakeup::ScheduleWakeupOutput;
     let output = ScheduleWakeupOutput::from_ui_output(json_str)?;
+    if let Some(schedule) = &output.schedule {
+        let first = output.fires_at.map(|fires_at| {
+            fires_at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        });
+        return Some(match first {
+            Some(first) => format!(
+                "Recurring wakeup #{} armed ({}), first fires at {first}",
+                output.wakeup_id, schedule.cron
+            ),
+            None => format!(
+                "Recurring wakeup #{} armed ({})",
+                output.wakeup_id, schedule.cron
+            ),
+        });
+    }
     Some(match output.fires_at {
         Some(fires_at) => format!(
             "Wakeup #{} armed, fires at {}",
