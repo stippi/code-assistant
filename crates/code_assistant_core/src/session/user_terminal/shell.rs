@@ -92,8 +92,25 @@ if [ -z "$__code_assistant_hooks" ]; then
     builtin printf '\e]633;E;%s\a\e]133;C\a' "$REPLY"
     __ca_ran=1
   }
-  __ca_prompt_command="${PROMPT_COMMAND%;}"
-  PROMPT_COMMAND="__ca_precmd${__ca_prompt_command:+; $__ca_prompt_command}; __ca_at_prompt=1"
+  # `__ca_precmd` runs first, so it sees the command's exit status, and
+  # `__ca_at_prompt=1` last: anything run in between is part of the prompt,
+  # not the user's command line. Bash 5.1 and later run every element of a
+  # PROMPT_COMMAND array (profile scripts, such as systemd's, append to it),
+  # older versions only the first.
+  if [[ "$(builtin declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]] &&
+    (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    __ca_prompt_commands=(__ca_precmd)
+    for __ca_prompt_command in "${PROMPT_COMMAND[@]}"; do
+      [ -n "$__ca_prompt_command" ] && __ca_prompt_commands+=("$__ca_prompt_command")
+    done
+    __ca_prompt_commands+=('__ca_at_prompt=1')
+    PROMPT_COMMAND=("${__ca_prompt_commands[@]}")
+    unset __ca_prompt_commands
+  else
+    # One line each: the existing commands may end in `;`, `&` or a blank.
+    __ca_prompt_command="${PROMPT_COMMAND:+$PROMPT_COMMAND$'\n'}"
+    PROMPT_COMMAND="__ca_precmd"$'\n'"$__ca_prompt_command"'__ca_at_prompt=1'
+  fi
   unset __ca_prompt_command
   trap '__ca_preexec' DEBUG
 fi
@@ -290,6 +307,53 @@ mod tests {
         assert!(zlogin.contains("unset ZDOTDIR"));
     }
 
+    /// The hooks run first and last of the prompt commands, around the ones
+    /// already set: as array elements where bash runs them all (5.1 and
+    /// later), as lines of the one command older versions run.
+    #[cfg(unix)]
+    #[test]
+    fn bash_hooks_surround_existing_prompt_commands() {
+        let layout = |setup: &str| {
+            let script = format!(
+                "{setup}\n{BASH_HOOKS}\ntrap - DEBUG\n\
+                 (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) \
+                 && echo arrays || echo scalar\n\
+                 printf '[%s]' \"${{PROMPT_COMMAND[@]}}\""
+            );
+            let output = process_env::std_command("/bin/bash")
+                .args(["--norc", "--noprofile", "-c", &script])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let output = String::from_utf8(output.stdout).unwrap();
+            let (mode, layout) = output.split_once('\n').unwrap();
+            (mode == "arrays", layout.to_string())
+        };
+        if !Path::new("/bin/bash").exists() {
+            return;
+        }
+
+        let (_, none) = layout("unset PROMPT_COMMAND");
+        assert_eq!(none, "[__ca_precmd\n__ca_at_prompt=1]");
+        // A trailing `;` or blank must not break the command.
+        let (_, scalar) = layout("PROMPT_COMMAND='history -a; '");
+        assert_eq!(scalar, "[__ca_precmd\nhistory -a; \n__ca_at_prompt=1]");
+        // How systemd's osc-context profile script adds its hook.
+        let (arrays, array) =
+            layout("PROMPT_COMMAND=('history -a' ''); PROMPT_COMMAND+=(__systemd_hook)");
+        if arrays {
+            assert_eq!(
+                array,
+                "[__ca_precmd][history -a][__systemd_hook][__ca_at_prompt=1]"
+            );
+        } else {
+            assert_eq!(
+                array,
+                "[__ca_precmd\nhistory -a\n__ca_at_prompt=1][][__systemd_hook]"
+            );
+        }
+    }
+
     /// Runs the real shells when they are installed: a command run at the
     /// interactive prompt is reported with its exit code.
     #[cfg(unix)]
@@ -303,9 +367,16 @@ mod tests {
                 continue;
             }
             let home = tempfile::tempdir().unwrap();
+            // A prompt hook appended the way systemd's osc-context profile
+            // script does it; it must not count as the user's command.
+            std::fs::write(
+                home.path().join(".profile"),
+                "__test_prompt_hook() { :; }\nPROMPT_COMMAND+=(__test_prompt_hook)\n",
+            )
+            .unwrap();
             let launch = launch(shell).unwrap();
             let mut config = pty_session::PtySpawnConfig::from_argv(launch.argv.clone());
-            // An empty home: no user configuration interferes.
+            // A home of our own: no user configuration interferes.
             config.env = launch
                 .env
                 .iter()
