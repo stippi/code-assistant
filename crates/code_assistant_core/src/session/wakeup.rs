@@ -17,17 +17,36 @@
 //! local time). After it fires it stays armed under the same id, due at the
 //! schedule's next occurrence after the firing — occurrences missed while
 //! the machine slept or the app was busy fold into that one firing.
+//!
+//! Deadlines are kept on the wall clock: the monotonic clock timers run on
+//! stops while the machine sleeps (macOS), so a timer alone would fire a
+//! wakeup that came due during sleep only as long after waking as the
+//! machine slept. The scheduler looks at the wall clock at least every
+//! [`WALL_CLOCK_CHECK`] instead, and fires what is due. Armed wakeups do not
+//! keep the machine awake: one that came due while it slept fires soon after
+//! it wakes.
 
 use crate::session::SessionService;
-use crate::session::sleep_inhibitor::SleepInhibitor;
 use agent_core::SerializedToolExecution;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 use tracing::{debug, warn};
+
+/// How often the scheduler looks at the wall clock while a wakeup is armed,
+/// at the longest: a wakeup that came due while the machine slept fires at
+/// most this long after it woke up.
+pub const WALL_CLOCK_CHECK: Duration = Duration::from_secs(15);
+
+/// The wall clock wakeups are scheduled on; tests substitute one that can
+/// jump ahead like it does over a sleep of the machine.
+pub(crate) type WallClock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
+
+fn system_clock() -> WallClock {
+    Arc::new(chrono::Utc::now)
+}
 
 /// Start of the frame of an injected wakeup message, so the agent and the
 /// transcript can tell it from a human message: `[scheduled wakeup #3] …`.
@@ -217,8 +236,6 @@ impl WakeupSink for SessionService {
 struct ArmedWakeup {
     session_id: String,
     id: u64,
-    fire_at: Instant,
-    /// `fire_at` on the wall clock, for frontends.
     fires_at: chrono::DateTime<chrono::Utc>,
     prompt: String,
     schedule: Option<WakeupSchedule>,
@@ -233,23 +250,6 @@ impl ArmedWakeup {
             schedule: self.schedule.clone(),
         }
     }
-}
-
-/// The wall clock recurring wakeups are scheduled on; tests substitute one
-/// that runs with tokio's paused time or jumps ahead like over a sleep of
-/// the machine.
-pub(crate) type WallClock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
-
-fn system_clock() -> WallClock {
-    Arc::new(chrono::Utc::now)
-}
-
-/// The timer deadline for wall-clock time `fires_at`, seen at `now`.
-fn deadline(
-    fires_at: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Instant {
-    Instant::now() + (fires_at - now).to_std().unwrap_or_default()
 }
 
 /// The wakeups still to fire per session, kept by the scheduler task.
@@ -277,12 +277,13 @@ impl WakeupHandle {
     /// highest id its history already uses.
     pub fn arm(&self, session_id: String, used: u64, delay: Duration, prompt: String) -> u64 {
         let id = self.next_id(&session_id, used);
+        let delay = chrono::TimeDelta::from_std(delay).unwrap_or(chrono::TimeDelta::MAX);
         let _ = self.tx.send(Command::Arm(ArmedWakeup {
             session_id,
             id,
-            fire_at: Instant::now() + delay,
             fires_at: (self.clock)()
-                + chrono::TimeDelta::from_std(delay).unwrap_or(chrono::TimeDelta::MAX),
+                .checked_add_signed(delay)
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC),
             prompt,
             schedule: None,
         }));
@@ -305,7 +306,6 @@ impl WakeupHandle {
         let _ = self.tx.send(Command::Arm(ArmedWakeup {
             session_id,
             id,
-            fire_at: deadline(fires_at, now),
             fires_at,
             prompt,
             schedule: Some(schedule),
@@ -376,30 +376,17 @@ impl SessionWakeups {
 
 /// Spawn the scheduler task. One per process; the handle is cheap to clone.
 ///
-/// An armed wakeup holds the sleep inhibitor (when provided): a machine that
-/// sleeps through the deadline would silently swallow the wakeup.
-pub fn spawn_wakeup_scheduler(
-    sink: impl WakeupSink,
-    sleep_inhibitor: Option<Arc<SleepInhibitor>>,
-) -> WakeupHandle {
-    spawn_scheduler_with_clock(sink, sleep_inhibitor, system_clock())
+/// Armed wakeups do not keep the machine awake: one that came due while it
+/// slept fires at most [`WALL_CLOCK_CHECK`] after it woke up.
+pub fn spawn_wakeup_scheduler(sink: impl WakeupSink) -> WakeupHandle {
+    spawn_scheduler_with_clock(sink, system_clock())
 }
 
 /// [`spawn_wakeup_scheduler`] on the wall clock `clock`.
-pub(crate) fn spawn_scheduler_with_clock(
-    sink: impl WakeupSink,
-    sleep_inhibitor: Option<Arc<SleepInhibitor>>,
-    clock: WallClock,
-) -> WakeupHandle {
+pub(crate) fn spawn_scheduler_with_clock(sink: impl WakeupSink, clock: WallClock) -> WakeupHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let armed = ArmedBySession::default();
-    tokio::spawn(run_scheduler(
-        rx,
-        sink,
-        armed.clone(),
-        sleep_inhibitor,
-        clock.clone(),
-    ));
+    tokio::spawn(run_scheduler(rx, sink, armed.clone(), clock.clone()));
     WakeupHandle {
         tx,
         issued: Arc::default(),
@@ -437,16 +424,21 @@ async fn run_scheduler(
     mut rx: mpsc::UnboundedReceiver<Command>,
     sink: impl WakeupSink,
     shared: ArmedBySession,
-    sleep_inhibitor: Option<Arc<SleepInhibitor>>,
     clock: WallClock,
 ) {
     // Keyed by arm order, which breaks fire-time ties deterministically.
     let mut armed: BTreeMap<u64, ArmedWakeup> = BTreeMap::new();
     let next_key = AtomicU64::new(0);
-    let inhibitor = InhibitorGuard::new(sleep_inhibitor);
 
     loop {
-        let next_deadline = armed.values().map(|w| w.fire_at).min();
+        // Until the soonest deadline, but no longer than the wall clock may
+        // have jumped ahead unnoticed (a sleep of the machine).
+        let next_check = armed.values().map(|w| w.fires_at).min().map(|fires_at| {
+            (fires_at - clock())
+                .to_std()
+                .unwrap_or_default()
+                .min(WALL_CLOCK_CHECK)
+        });
 
         tokio::select! {
             command = rx.recv() => {
@@ -457,10 +449,8 @@ async fn run_scheduler(
                 let session_id = match command {
                     Command::Arm(wakeup) => {
                         debug!(
-                            "Wakeup {} armed for session {} in {:?}",
-                            wakeup.id,
-                            wakeup.session_id,
-                            wakeup.fire_at.saturating_duration_since(Instant::now())
+                            "Wakeup {} armed for session {} at {}",
+                            wakeup.id, wakeup.session_id, wakeup.fires_at
                         );
                         let session_id = wakeup.session_id.clone();
                         armed.insert(next_key.fetch_add(1, Ordering::Relaxed), wakeup);
@@ -478,13 +468,16 @@ async fn run_scheduler(
                 };
                 publish_session(&session_id, &armed, &shared, &sink);
             }
-            _ = sleep_until_or_never(next_deadline) => {
-                let now = Instant::now();
-                let due: Vec<u64> = armed
+            _ = sleep_or_never(next_check) => {
+                let now = clock();
+                // Soonest first: after a sleep of the machine several may be due.
+                let mut due: Vec<(chrono::DateTime<chrono::Utc>, u64)> = armed
                     .iter()
-                    .filter(|(_, w)| w.fire_at <= now)
-                    .map(|(key, _)| *key)
+                    .filter(|(_, w)| w.fires_at <= now)
+                    .map(|(key, w)| (w.fires_at, *key))
                     .collect();
+                due.sort();
+                let due: Vec<u64> = due.into_iter().map(|(_, key)| key).collect();
                 for key in due {
                     let mut wakeup = armed.remove(&key).expect("due key was just collected");
                     debug!("Wakeup {} fires for session {}", wakeup.id, wakeup.session_id);
@@ -500,7 +493,6 @@ async fn run_scheduler(
                             let message =
                                 recurring_wakeup_message(id, &wakeup.prompt, &schedule, next);
                             if let Some(next) = next {
-                                wakeup.fire_at = deadline(next, now);
                                 wakeup.fires_at = next;
                                 armed.insert(next_key.fetch_add(1, Ordering::Relaxed), wakeup);
                             }
@@ -512,49 +504,13 @@ async fn run_scheduler(
                 }
             }
         }
-
-        inhibitor.set_armed(!armed.is_empty());
     }
 }
 
-async fn sleep_until_or_never(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
+async fn sleep_or_never(duration: Option<Duration>) {
+    match duration {
+        Some(duration) => tokio::time::sleep(duration).await,
         None => std::future::pending().await,
-    }
-}
-
-/// Holds the sleep inhibitor exactly while at least one wakeup is armed.
-struct InhibitorGuard {
-    inhibitor: Option<Arc<SleepInhibitor>>,
-    held: std::cell::Cell<bool>,
-}
-
-impl InhibitorGuard {
-    fn new(inhibitor: Option<Arc<SleepInhibitor>>) -> Self {
-        Self {
-            inhibitor,
-            held: std::cell::Cell::new(false),
-        }
-    }
-
-    fn set_armed(&self, armed: bool) {
-        let Some(inhibitor) = &self.inhibitor else {
-            return;
-        };
-        if armed && !self.held.get() {
-            inhibitor.wakeup_armed();
-            self.held.set(true);
-        } else if !armed && self.held.get() {
-            inhibitor.wakeup_disarmed();
-            self.held.set(false);
-        }
-    }
-}
-
-impl Drop for InhibitorGuard {
-    fn drop(&mut self) {
-        self.set_armed(false);
     }
 }
 
@@ -689,8 +645,7 @@ mod tests {
     }
 
     fn recording_scheduler() -> (WakeupHandle, Arc<RecordingSink>) {
-        let sink = Arc::new(RecordingSink::default());
-        let handle = spawn_wakeup_scheduler(sink.clone(), None);
+        let (handle, sink, _) = recording_scheduler_with_clock();
         (handle, sink)
     }
 
@@ -732,7 +687,7 @@ mod tests {
     fn recording_scheduler_with_clock() -> (WakeupHandle, Arc<RecordingSink>, TestClock) {
         let sink = Arc::new(RecordingSink::default());
         let clock = TestClock::new();
-        let handle = spawn_scheduler_with_clock(sink.clone(), None, clock.wall_clock());
+        let handle = spawn_scheduler_with_clock(sink.clone(), clock.wall_clock());
         (handle, sink, clock)
     }
 
@@ -985,26 +940,103 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_wakeup_due_while_the_machine_slept_fires_soon_after_it_wakes() {
+        let (handle, sink, clock) = recording_scheduler_with_clock();
+        handle.arm("s1".into(), 0, Duration::from_secs(3600), "check".into());
+        handle.arm("s1".into(), 0, Duration::from_secs(1800), "sooner".into());
+        handle.arm(
+            "s1".into(),
+            0,
+            Duration::from_secs(4 * 3600),
+            "later".into(),
+        );
+        settle().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+
+        // Two hours of sleep pass on the wall clock, not on the timers.
+        clock.sleep_machine(Duration::from_secs(2 * 3600));
+        settle().await;
+        tokio::time::advance(WALL_CLOCK_CHECK).await;
+        settle().await;
+
+        // Both due ones fire, soonest first; the other one still waits.
+        assert_eq!(
+            sink.fired.lock().unwrap().clone(),
+            vec![
+                ("s1".to_string(), wakeup_message(2, "sooner")),
+                ("s1".to_string(), wakeup_message(1, "check")),
+            ]
+        );
+        let armed: Vec<u64> = handle.armed("s1").iter().map(|w| w.id).collect();
+        assert_eq!(armed, vec![3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_wakeup_due_during_sleep_fires_soon_after_waking() {
+        // Due in 20 minutes; the machine sleeps for an hour after one.
+        let (handle, sink, clock) = recording_scheduler_with_clock();
+        handle.arm("s1".into(), 0, Duration::from_secs(20 * 60), "x".into());
+        settle().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+        clock.sleep_machine(Duration::from_secs(3600));
+        assert!(sink.fired.lock().unwrap().is_empty());
+
+        tokio::time::advance(WALL_CLOCK_CHECK).await;
+        settle().await;
+        assert_eq!(
+            sink.fired.lock().unwrap().clone(),
+            vec![("s1".to_string(), wakeup_message(1, "x"))]
+        );
+        assert!(handle.armed("s1").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_sleep_of_the_machine_moves_the_deadline_closer() {
+        let (handle, sink, clock) = recording_scheduler_with_clock();
+        handle.arm("s1".into(), 0, Duration::from_secs(600), "x".into());
+        settle().await;
+
+        // Ten minutes left; the machine sleeps nine of them.
+        clock.sleep_machine(Duration::from_secs(540));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        settle().await;
+        assert!(sink.fired.lock().unwrap().is_empty());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        assert_eq!(sink.fired.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn occurrences_missed_during_sleep_fire_once() {
         let (handle, sink, clock) = recording_scheduler_with_clock();
         let schedule = every_five_minutes();
-        let (_, first) = handle
+        let (id, first) = handle
             .arm_recurring("s1".into(), 0, schedule.clone(), "x".into())
             .unwrap();
         settle().await;
 
-        // The machine sleeps for two hours: the wall clock moves on, the
-        // timer does not, and fires when it comes due on its own clock.
+        // The machine sleeps for two hours, over two dozen occurrences.
         clock.sleep_machine(Duration::from_secs(2 * 3600));
-        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::time::advance(WALL_CLOCK_CHECK).await;
         settle().await;
-        assert_eq!(sink.fired.lock().unwrap().len(), 1);
-        let next = handle.armed("s1")[0].fires_at;
+        let next = schedule.next_after_local(clock.now()).unwrap();
         assert!(
-            next > first + chrono::TimeDelta::hours(2),
+            next >= first + chrono::TimeDelta::hours(2),
             "{next} after {first}"
         );
-        assert_eq!(next, schedule.next_after_local(clock.now()).unwrap());
+        assert!(next > clock.now());
+        assert_eq!(
+            sink.fired.lock().unwrap().clone(),
+            vec![(
+                "s1".to_string(),
+                recurring_wakeup_message(id, "x", &schedule, Some(next))
+            )]
+        );
+        // Armed again for the next occurrence ahead, under the same id.
+        let armed = handle.armed("s1");
+        assert_eq!((armed.len(), armed[0].id, armed[0].fires_at), (1, id, next));
 
         advance_past(&clock, next).await;
         assert_eq!(sink.fired.lock().unwrap().len(), 2);

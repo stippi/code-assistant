@@ -62,14 +62,21 @@ pub struct Wakeup {
 `WakeupScheduler` is a single background tokio task owning a min-heap of
 armed wakeups. It receives commands over an mpsc channel:
 
-- `Arm(Wakeup)` — insert, recompute sleep deadline.
+- `Arm(Wakeup)` — insert, recompute the next check.
 - `Cancel(WakeupId)` / `CancelSession(session_id)` — remove.
 
-The task loops on `tokio::select!` over the command channel and
-`sleep_until(next_deadline)`. No per-wakeup task spawns; one heap, one
-timer. This mirrors the `SessionWatcher` pattern (single observing task
-emitting into the core) rather than hermes' 60s polling tick — with a heap
-there is no reason to poll.
+The task loops on `tokio::select!` over the command channel and a timer.
+No per-wakeup task spawns; one task, one timer. This mirrors the
+`SessionWatcher` pattern (single observing task emitting into the core).
+
+Deadlines are wall-clock times (`fires_at`), and the timer runs until the
+soonest of them but at most `WALL_CLOCK_CHECK` (15 s) while a wakeup is
+armed. Timers run on the monotonic clock, which on macOS stops while the
+machine sleeps: a timer alone would fire a wakeup that came due during sleep
+only as long after waking as the machine slept. Looking at the wall clock
+every 15 s fires it at most 15 s after waking; wakeups due together fire
+soonest first. The clock is injectable (`spawn_scheduler_with_clock`), so
+tests can let it jump ahead like over a sleep.
 
 The scheduler holds a handle to fire wakeups (see below) — installed with
 the other handles by `backend::SessionBackend::start`, before the service
@@ -167,15 +174,18 @@ with an error the model can act on.
 - Frontends: the tool card names the schedule and counts down to the first
   occurrence, later says when it last fired; the line below the transcript
   shows the next due time with the schedule; ACP names the schedule.
-- The scheduler task still waits on its tokio timer; occurrences are
-  computed on the wall clock (`WallClock`, which tests substitute).
+- Occurrences are computed on the wall clock, like every deadline
+  (`WallClock`, which tests substitute). A machine that slept over many
+  occurrences fires the wakeup once, within 15 s after it woke, and arms it
+  for the next occurrence ahead.
 
 ### Interactions
 
-- **SleepInhibitor**: an armed wakeup holds the wake-lock refcount (armed →
-  `agent_started`-equivalent acquire, fired/cancelled → release), otherwise
-  the host may sleep through the deadline. Refcounted exactly like running
-  agents.
+- **Machine sleep**: armed wakeups do not keep the machine awake (running
+  agents and monitors still hold the `SleepInhibitor`). The machine may sleep
+  while a wakeup waits, even one due in 20 minutes; one that came due
+  meanwhile fires within ~15 s after the machine wakes (see the scheduler
+  above), a recurring one once however many occurrences it slept over.
 - **Session deletion**: `SessionManager` cancels the session's wakeups
   (`CancelSession`) when a session is deleted.
 - **Stop-requested / errored sessions**: firing into an errored session

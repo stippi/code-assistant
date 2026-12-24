@@ -1251,7 +1251,7 @@ impl ToolTestFixture {
         impl crate::session::wakeup::WakeupSink for NullSink {
             async fn fire(&self, _session_id: &str, _wakeup_id: u64, _message: &str) {}
         }
-        let handle = crate::session::wakeup::spawn_wakeup_scheduler(NullSink, None);
+        let handle = crate::session::wakeup::spawn_wakeup_scheduler(NullSink);
         self.services.wakeups = Some(crate::session::wakeup::SessionWakeups {
             handle,
             session_id: "test-session".to_string(),

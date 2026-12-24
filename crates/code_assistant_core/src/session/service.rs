@@ -3747,7 +3747,7 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let (service, manager) = test_service_with_manager(tmp.path());
-        let handle = crate::session::wakeup::spawn_wakeup_scheduler(NullSink, None);
+        let handle = crate::session::wakeup::spawn_wakeup_scheduler(NullSink);
         manager.lock().await.set_wakeup_handle(handle.clone());
         let id = service.create_session(None, None).await.unwrap();
 
