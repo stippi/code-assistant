@@ -68,14 +68,23 @@ impl PerplexityClient {
 
         // Make the API request
         let endpoint = format!("{}/chat/completions", self.base_url);
-        let response = self
+        let mut req = self
             .http_client
-            .post(endpoint)
+            .post(&endpoint)
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {api_key}"))
-            .json(&body)
-            .send()
-            .await?;
+            .json(&body);
+        if reqwest::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.eq_ignore_ascii_case("api.perplexity.ai"))
+            })
+            .unwrap_or(false)
+        {
+            req = req.header("X-Pplx-Integration", "code-assistant");
+        }
+        let response = req.send().await?;
 
         // Check if the request was successful
         if !response.status().is_success() {
