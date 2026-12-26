@@ -21,8 +21,8 @@ pub mod report;
 pub use ledger::{PriceLookup, UsageLedger, UsageMeter, configured_prices};
 pub use record::{CostSource, UsageRecord, UsageSource};
 pub use report::{
-    ConversationCost, CostPeriod, CostReport, CostSlice, ModelCost, PeriodKind, UsageOwner,
-    UsageTotals,
+    ConversationCost, CostPeriod, CostReport, CostSlice, ModelCost, PeriodKind, TokenKind,
+    TokenKinds, UsageOwner, UsageTotals,
 };
 
 #[cfg(test)]

@@ -102,6 +102,18 @@ impl UsageRecord {
     pub fn tokens(&self) -> u64 {
         self.input + self.output + self.cache_read + self.cache_write
     }
+
+    /// The token counts as the provider reported them.
+    pub fn usage(&self) -> llm::Usage {
+        let count = |tokens: u64| u32::try_from(tokens).unwrap_or(u32::MAX);
+        llm::Usage {
+            input_tokens: count(self.input),
+            output_tokens: count(self.output),
+            cache_creation_input_tokens: count(self.cache_write),
+            cache_read_input_tokens: count(self.cache_read),
+            cost: None,
+        }
+    }
 }
 
 /// One line of `usage.jsonl`.

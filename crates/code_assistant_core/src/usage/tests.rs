@@ -506,3 +506,46 @@ fn the_index_is_rebuilt_and_drops_deleted_sessions() {
     close(rebuilt.total.cost(), 3.0);
     assert_eq!(rebuilt.conversations.len(), 1);
 }
+
+#[test]
+fn totals_split_by_kind_of_token_and_leave_out_hidden_kinds() {
+    let at = utc(2026, 7, 1, 10, 0);
+    let mut reported = usage(100, 0, 0, 0);
+    reported.cost = Some(0.5);
+    let index = index_with(&[
+        // Configured: $3 input, $1.50 output, $0.60 cache reads, $1.50
+        // cache writes.
+        (
+            "a",
+            at,
+            SONNET,
+            UsageSource::Agent,
+            usage(1_000_000, 100_000, 2_000_000, 400_000),
+        ),
+        ("a", at, SONNET, UsageSource::Agent, reported),
+        ("a", at, LOCAL, UsageSource::Agent, usage(10, 20, 30, 40)),
+    ]);
+    let day = CostPeriod::containing(PeriodKind::Day, date(2026, 7, 1));
+    let total = report::build_report(&index, day, &chrono::Utc).total;
+    let expected = [3.0, 1.5, 0.6, 1.5];
+    for (cost, expected) in total.configured_by_kind.iter().zip(expected) {
+        close(*cost, expected);
+    }
+    assert_eq!(total.uncosted_by_kind, [10, 20, 30, 40]);
+
+    let without_output = TokenKinds::ALL.toggled(TokenKind::Output);
+    let only = total.only(without_output);
+    assert_eq!(only.output, 0);
+    assert_eq!(only.tokens(), total.tokens() - 100_020);
+    close(only.configured_cost, 5.1);
+    // A reported cost has no split and stays whole.
+    close(only.reported_cost, 0.5);
+    assert_eq!(only.uncosted_tokens, 80);
+
+    // The last kind stays on.
+    let input_only = TokenKinds::ALL
+        .toggled(TokenKind::Output)
+        .toggled(TokenKind::CacheRead)
+        .toggled(TokenKind::CacheWrite);
+    assert_eq!(input_only.toggled(TokenKind::Input), input_only);
+}

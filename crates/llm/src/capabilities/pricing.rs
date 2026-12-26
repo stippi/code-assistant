@@ -25,18 +25,22 @@ pub struct TokenRates {
 }
 
 impl TokenRates {
-    fn cost(&self, usage: &Usage) -> f64 {
+    /// The cost of each kind of token: uncached input, output, cache
+    /// reads, cache writes.
+    fn costs(&self, usage: &Usage) -> [f64; 4] {
         let tokens = |count: u32, rate: f64| f64::from(count) * rate / PER_MILLION;
-        tokens(usage.input_tokens, self.input)
-            + tokens(usage.output_tokens, self.output)
-            + tokens(
+        [
+            tokens(usage.input_tokens, self.input),
+            tokens(usage.output_tokens, self.output),
+            tokens(
                 usage.cache_read_input_tokens,
                 self.cache_read.unwrap_or(self.input),
-            )
-            + tokens(
+            ),
+            tokens(
                 usage.cache_creation_input_tokens,
                 self.cache_write.unwrap_or(self.input),
-            )
+            ),
+        ]
     }
 }
 
@@ -87,7 +91,13 @@ impl Pricing {
 
     /// The cost of one request in USD.
     pub fn cost(&self, usage: &Usage) -> f64 {
-        self.rates_for(usage).cost(usage)
+        self.costs_by_kind(usage).iter().sum()
+    }
+
+    /// The cost of one request in USD per kind of token: uncached input,
+    /// output, cache reads, cache writes.
+    pub fn costs_by_kind(&self, usage: &Usage) -> [f64; 4] {
+        self.rates_for(usage).costs(usage)
     }
 }
 
@@ -125,6 +135,15 @@ mod tests {
     }
 
     #[test]
+    fn the_cost_splits_by_kind_of_token() {
+        let costs = sonnet().costs_by_kind(&usage(1_000_000, 100_000, 2_000_000, 400_000));
+        let expected = [3.0, 1.5, 0.6, 1.5];
+        for (cost, expected) in costs.iter().zip(expected) {
+            assert!((cost - expected).abs() < 1e-9, "{costs:?}");
+        }
+    }
+
+    #[test]
     fn cache_tokens_without_their_own_price_cost_like_input() {
         let cost = Pricing::flat(2.0, 10.0).cost(&usage(500_000, 0, 250_000, 250_000));
         assert!((cost - 2.0).abs() < 1e-9, "{cost}");
@@ -156,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_catalog_notation() {
+    fn reads_the_configured_notation() {
         let pricing: Pricing = serde_json::from_str(
             r#"{ "input": 2, "output": 10, "cache_read": 0.1,
                  "long_prompt": { "above_tokens": 272000, "input": 4, "output": 15 } }"#,

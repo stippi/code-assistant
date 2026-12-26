@@ -18,7 +18,7 @@ use std::time::SystemTime;
 use tracing::{debug, warn};
 
 const INDEX_FILE: &str = "usage-index.json";
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 /// Serializes backfilling a session across processes.
 const BACKFILL_LOCK_FILE: &str = "usage.lock";
 const SUB_AGENTS_DIR: &str = "sub-agents";
@@ -77,6 +77,11 @@ pub struct Bucket {
     pub cache_write: u64,
     /// US dollars; 0 without a cost source.
     pub cost: f64,
+    /// A configured cost per kind of token (uncached input, output, cache
+    /// reads, cache writes), as computed from the stored prices; reported
+    /// costs have no such split.
+    #[serde(default)]
+    pub configured: [f64; 4],
 }
 
 /// Title and project of each listed session, by ID.
@@ -224,6 +229,7 @@ pub fn summarize(lines: &[UsageLine]) -> Vec<Bucket> {
                 cache_read: 0,
                 cache_write: 0,
                 cost: 0.0,
+                configured: [0.0; 4],
             });
         bucket.requests += 1;
         bucket.input += record.input;
@@ -231,6 +237,16 @@ pub fn summarize(lines: &[UsageLine]) -> Vec<Bucket> {
         bucket.cache_read += record.cache_read;
         bucket.cache_write += record.cache_write;
         bucket.cost += record.cost.unwrap_or(0.0);
+        if cost_source == Some(CostSource::Configured) {
+            let costs = match record.price {
+                Some(price) => price.costs_by_kind(&record.usage()),
+                // Not split without its prices.
+                None => [record.cost.unwrap_or(0.0), 0.0, 0.0, 0.0],
+            };
+            for (sum, cost) in bucket.configured.iter_mut().zip(costs) {
+                *sum += cost;
+            }
+        }
     }
     buckets.into_values().collect()
 }

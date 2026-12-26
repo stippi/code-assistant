@@ -96,6 +96,65 @@ impl CostPeriod {
     }
 }
 
+/// A kind of token a request reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenKind {
+    /// Uncached input.
+    Input,
+    Output,
+    CacheRead,
+    CacheWrite,
+}
+
+impl TokenKind {
+    pub const ALL: [TokenKind; 4] = [
+        TokenKind::Input,
+        TokenKind::Output,
+        TokenKind::CacheRead,
+        TokenKind::CacheWrite,
+    ];
+
+    /// Its place in per-kind arrays.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TokenKind::Input => "Input",
+            TokenKind::Output => "Output",
+            TokenKind::CacheRead => "Cache read",
+            TokenKind::CacheWrite => "Cache write",
+        }
+    }
+}
+
+/// A set of token kinds; never empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenKinds(u8);
+
+impl TokenKinds {
+    pub const ALL: TokenKinds = TokenKinds(0b1111);
+
+    pub fn contains(self, kind: TokenKind) -> bool {
+        self.0 & (1 << kind.index()) != 0
+    }
+
+    /// With `kind` switched on or off; the last kind stays on.
+    pub fn toggled(self, kind: TokenKind) -> Self {
+        match Self(self.0 ^ (1 << kind.index())) {
+            Self(0) => self,
+            toggled => toggled,
+        }
+    }
+}
+
+impl Default for TokenKinds {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// Tokens and cost of some requests.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageTotals {
@@ -104,19 +163,32 @@ pub struct UsageTotals {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
-    /// US dollars the providers reported.
+    /// US dollars the providers reported; not split by kind of token.
     pub reported_cost: f64,
     /// US dollars computed from configured prices.
     pub configured_cost: f64,
+    /// `configured_cost` per kind of token, indexed by [`TokenKind::index`].
+    pub configured_by_kind: [f64; 4],
     /// Requests with a cost, reported or configured.
     pub costed_requests: u64,
     /// Tokens of the requests without any cost.
     pub uncosted_tokens: u64,
+    /// `uncosted_tokens` per kind of token.
+    pub uncosted_by_kind: [u64; 4],
 }
 
 impl UsageTotals {
     pub fn tokens(&self) -> u64 {
         self.input + self.output + self.cache_read + self.cache_write
+    }
+
+    pub fn tokens_of(&self, kind: TokenKind) -> u64 {
+        match kind {
+            TokenKind::Input => self.input,
+            TokenKind::Output => self.output,
+            TokenKind::CacheRead => self.cache_read,
+            TokenKind::CacheWrite => self.cache_write,
+        }
     }
 
     /// The known cost: reported plus configured.
@@ -137,8 +209,37 @@ impl UsageTotals {
         }
     }
 
+    /// The totals of the token kinds in `kinds` only: the others count
+    /// neither as tokens nor with their configured cost. Reported costs
+    /// have no split and stay whole.
+    pub fn only(&self, kinds: TokenKinds) -> UsageTotals {
+        let keep = |kind: TokenKind| kinds.contains(kind);
+        let mut only = self.clone();
+        for kind in TokenKind::ALL {
+            if keep(kind) {
+                continue;
+            }
+            match kind {
+                TokenKind::Input => only.input = 0,
+                TokenKind::Output => only.output = 0,
+                TokenKind::CacheRead => only.cache_read = 0,
+                TokenKind::CacheWrite => only.cache_write = 0,
+            }
+            only.configured_by_kind[kind.index()] = 0.0;
+            only.uncosted_by_kind[kind.index()] = 0;
+        }
+        only.configured_cost = only.configured_by_kind.iter().sum();
+        only.uncosted_tokens = only.uncosted_by_kind.iter().sum();
+        only
+    }
+
     fn add(&mut self, bucket: &Bucket) {
-        let tokens = bucket.input + bucket.output + bucket.cache_read + bucket.cache_write;
+        let by_kind = [
+            bucket.input,
+            bucket.output,
+            bucket.cache_read,
+            bucket.cache_write,
+        ];
         self.requests += bucket.requests;
         self.input += bucket.input;
         self.output += bucket.output;
@@ -146,8 +247,18 @@ impl UsageTotals {
         self.cache_write += bucket.cache_write;
         match bucket.cost_source {
             Some(CostSource::Reported) => self.reported_cost += bucket.cost,
-            Some(CostSource::Configured) => self.configured_cost += bucket.cost,
-            None => self.uncosted_tokens += tokens,
+            Some(CostSource::Configured) => {
+                self.configured_cost += bucket.cost;
+                for (sum, cost) in self.configured_by_kind.iter_mut().zip(bucket.configured) {
+                    *sum += cost;
+                }
+            }
+            None => {
+                self.uncosted_tokens += by_kind.iter().sum::<u64>();
+                for (sum, tokens) in self.uncosted_by_kind.iter_mut().zip(by_kind) {
+                    *sum += tokens;
+                }
+            }
         }
         if bucket.cost_source.is_some() {
             self.costed_requests += bucket.requests;
@@ -164,6 +275,10 @@ impl UsageTotals {
         self.configured_cost += other.configured_cost;
         self.costed_requests += other.costed_requests;
         self.uncosted_tokens += other.uncosted_tokens;
+        for i in 0..4 {
+            self.configured_by_kind[i] += other.configured_by_kind[i];
+            self.uncosted_by_kind[i] += other.uncosted_by_kind[i];
+        }
     }
 }
 
