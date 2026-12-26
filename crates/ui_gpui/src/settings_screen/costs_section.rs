@@ -6,18 +6,37 @@
 
 use crate::Gpui;
 use code_assistant_core::usage::{
-    ConversationCost, CostPeriod, CostReport, CostSlice, PeriodKind, UsageOwner, UsageTotals,
+    ConversationCost, CostPeriod, CostReport, CostSlice, PeriodKind, TokenKind, TokenKinds,
+    UsageOwner, UsageTotals,
 };
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable};
 use gpui_kit::{
-    App, Context, EventEmitter, FocusHandle, Focusable, SharedString, Task, div, prelude::*, px,
+    App, Context, EventEmitter, FocusHandle, Focusable, Hsla, SharedString, Task, div, prelude::*,
+    px,
 };
 use std::collections::HashMap;
 
 /// Height of the tallest bar.
 const CHART_HEIGHT: f32 = 96.;
+
+/// What the chart, the totals and the table count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Tokens,
+    /// The known cost; requests without one count as nothing.
+    Cost,
+}
+
+/// One part of a stacked bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Segment {
+    /// The tokens of a kind, or their configured cost.
+    Kind(TokenKind),
+    /// Reported costs, which the provider does not split by kind.
+    Reported,
+}
 
 /// Which column orders the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +57,11 @@ pub struct CostsSection {
     period: CostPeriod,
     report: Option<CostReport>,
     error: Option<SharedString>,
+    /// Tokens or cost; kept while the app runs (the section lives as long
+    /// as the settings screen).
+    mode: ViewMode,
+    /// The kinds of token shown, likewise kept.
+    kinds: TokenKinds,
     sort: SortColumn,
     descending: bool,
     /// Display names of model keys.
@@ -58,6 +82,8 @@ impl CostsSection {
             period: CostPeriod::containing(PeriodKind::Month, today()),
             report: None,
             error: None,
+            mode: ViewMode::Tokens,
+            kinds: TokenKinds::ALL,
             sort: SortColumn::Tokens,
             descending: true,
             model_names: HashMap::new(),
@@ -135,20 +161,114 @@ impl CostsSection {
         cx.notify();
     }
 
-    /// The conversations in table order.
+    /// Show token counts or money.
+    pub fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.sort = match mode {
+                ViewMode::Tokens => SortColumn::Tokens,
+                ViewMode::Cost => SortColumn::Cost,
+            };
+            self.descending = true;
+        }
+        cx.notify();
+    }
+
+    /// Switch a kind of token on or off in the chart, totals and table; the
+    /// last kind stays on.
+    pub fn toggle_kind(&mut self, kind: TokenKind, cx: &mut Context<Self>) {
+        self.kinds = self.kinds.toggled(kind);
+        cx.notify();
+    }
+
+    /// `totals` with the hidden kinds of token left out.
+    fn shown(&self, totals: &UsageTotals) -> UsageTotals {
+        totals.only(self.kinds)
+    }
+
+    /// What the view counts of `totals`: tokens or known cost.
+    fn metric(&self, totals: &UsageTotals) -> f64 {
+        let shown = self.shown(totals);
+        match self.mode {
+            ViewMode::Tokens => shown.tokens() as f64,
+            ViewMode::Cost => shown.cost(),
+        }
+    }
+
+    /// The row's share of the period, in what the view counts.
+    fn share(&self, row: &ConversationCost) -> f64 {
+        let Some(report) = &self.report else {
+            return 0.0;
+        };
+        match self.metric(&report.total) {
+            total if total > 0.0 => self.metric(&row.totals) / total,
+            _ => 0.0,
+        }
+    }
+
+    /// The parts of a stacked bar for `totals`: the shown kinds of token
+    /// (their tokens, or their configured cost), and in cost mode the
+    /// reported cost, which has no split by kind.
+    pub fn segments(&self, totals: &UsageTotals) -> Vec<(Segment, f64)> {
+        let mut segments: Vec<(Segment, f64)> = TokenKind::ALL
+            .into_iter()
+            .filter(|kind| self.kinds.contains(*kind))
+            .map(|kind| {
+                let value = match self.mode {
+                    ViewMode::Tokens => totals.tokens_of(kind) as f64,
+                    ViewMode::Cost => totals.configured_by_kind[kind.index()],
+                };
+                (Segment::Kind(kind), value)
+            })
+            .collect();
+        if self.mode == ViewMode::Cost && totals.reported_cost > 0.0 {
+            segments.push((Segment::Reported, totals.reported_cost));
+        }
+        segments
+    }
+
+    /// The segments of every bar of the chart.
+    #[cfg(test)]
+    pub fn bar_segments(&self) -> Vec<Vec<(Segment, f64)>> {
+        self.report.as_ref().map_or_else(Vec::new, |report| {
+            report
+                .slices
+                .iter()
+                .map(|slice| self.segments(&slice.totals))
+                .collect()
+        })
+    }
+
+    /// The headline figure of the period: its tokens or its cost.
+    #[cfg(test)]
+    pub fn headline(&self) -> Option<String> {
+        let total = self.shown(&self.report.as_ref()?.total);
+        Some(match self.mode {
+            ViewMode::Tokens => format_tokens(total.tokens()),
+            ViewMode::Cost => format_totals_cost(&total),
+        })
+    }
+
+    /// The conversations in table order. Sorted by cost, those without any
+    /// cost come last either way, by tokens.
     pub fn rows(&self) -> Vec<&ConversationCost> {
         let Some(report) = &self.report else {
             return Vec::new();
         };
         let mut rows: Vec<&ConversationCost> = report.conversations.iter().collect();
         rows.sort_by(|a, b| {
+            let (shown_a, shown_b) = (self.shown(&a.totals), self.shown(&b.totals));
             let order = match self.sort {
-                SortColumn::Cost => a
-                    .totals
-                    .cost()
-                    .total_cmp(&b.totals.cost())
-                    .then_with(|| a.totals.tokens().cmp(&b.totals.tokens())),
-                SortColumn::Tokens => a.totals.tokens().cmp(&b.totals.tokens()),
+                SortColumn::Cost => match (shown_a.has_cost(), shown_b.has_cost()) {
+                    (true, false) => return std::cmp::Ordering::Less,
+                    (false, true) => return std::cmp::Ordering::Greater,
+                    (false, false) => return shown_b.tokens().cmp(&shown_a.tokens()),
+                    (true, true) => shown_a
+                        .cost()
+                        .total_cmp(&shown_b.cost())
+                        .then_with(|| shown_a.tokens().cmp(&shown_b.tokens())),
+                },
+                SortColumn::Tokens => shown_a.tokens().cmp(&shown_b.tokens()),
                 SortColumn::Name => display_name(a)
                     .to_lowercase()
                     .cmp(&display_name(b).to_lowercase()),
@@ -171,6 +291,7 @@ impl CostsSection {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let kind = self.period.kind;
+        let mode = self.mode;
         let is_current = self.period.contains(today());
         div()
             .flex()
@@ -178,32 +299,60 @@ impl CostsSection {
             .justify_between()
             .gap_3()
             .child(
-                ButtonGroup::new("costs-period-kind")
-                    .small()
-                    .outline()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        Button::new("costs-kind-day")
-                            .label("Day")
-                            .selected(kind == PeriodKind::Day),
+                        ButtonGroup::new("costs-period-kind")
+                            .small()
+                            .outline()
+                            .child(
+                                Button::new("costs-kind-day")
+                                    .label("Day")
+                                    .selected(kind == PeriodKind::Day),
+                            )
+                            .child(
+                                Button::new("costs-kind-week")
+                                    .label("Week")
+                                    .selected(kind == PeriodKind::Week),
+                            )
+                            .child(
+                                Button::new("costs-kind-month")
+                                    .label("Month")
+                                    .selected(kind == PeriodKind::Month),
+                            )
+                            .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
+                                let kind = match clicked.first() {
+                                    Some(0) => PeriodKind::Day,
+                                    Some(1) => PeriodKind::Week,
+                                    _ => PeriodKind::Month,
+                                };
+                                this.set_kind(kind, cx);
+                            })),
                     )
                     .child(
-                        Button::new("costs-kind-week")
-                            .label("Week")
-                            .selected(kind == PeriodKind::Week),
-                    )
-                    .child(
-                        Button::new("costs-kind-month")
-                            .label("Month")
-                            .selected(kind == PeriodKind::Month),
-                    )
-                    .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
-                        let kind = match clicked.first() {
-                            Some(0) => PeriodKind::Day,
-                            Some(1) => PeriodKind::Week,
-                            _ => PeriodKind::Month,
-                        };
-                        this.set_kind(kind, cx);
-                    })),
+                        ButtonGroup::new("costs-view-mode")
+                            .small()
+                            .outline()
+                            .child(
+                                Button::new("costs-mode-tokens")
+                                    .label("Tokens")
+                                    .selected(mode == ViewMode::Tokens),
+                            )
+                            .child(
+                                Button::new("costs-mode-cost")
+                                    .label("Cost")
+                                    .selected(mode == ViewMode::Cost),
+                            )
+                            .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
+                                let mode = match clicked.first() {
+                                    Some(1) => ViewMode::Cost,
+                                    _ => ViewMode::Tokens,
+                                };
+                                this.set_mode(mode, cx);
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -253,7 +402,7 @@ impl CostsSection {
     }
 
     fn render_summary(&self, report: &CostReport, cx: &mut Context<Self>) -> impl IntoElement {
-        let total = &report.total;
+        let total = self.shown(&report.total);
         let theme = cx.theme();
         let stat = |label: &'static str, value: String| {
             div()
@@ -276,13 +425,35 @@ impl CostsSection {
                         .child(value),
                 )
         };
-        let notes: Vec<String> = cost_breakdown(total)
+        let mut notes: Vec<String> = cost_breakdown(&total).into_iter().collect();
+        if total.configured_cost > 0.0 {
+            notes.push(format!("{CONFIGURED_MARK} computed from configured prices"));
+        }
+        if self.mode == ViewMode::Cost && !total.has_cost() {
+            notes.push(
+                "No request of this period has a cost: the provider reported none \
+                 and its model has no prices configured."
+                    .into(),
+            );
+        }
+        let hidden: Vec<&str> = TokenKind::ALL
             .into_iter()
-            .chain(
-                (total.configured_cost > 0.0)
-                    .then(|| format!("{CONFIGURED_MARK} computed from configured prices")),
-            )
+            .filter(|kind| !self.kinds.contains(*kind))
+            .map(|kind| kind.label())
             .collect();
+        if !hidden.is_empty() {
+            notes.push(format!("Leaving out: {}.", hidden.join(", ")));
+        }
+        let tokens = stat("Tokens", format_tokens(total.tokens()));
+        let cost = stat("Cost", format_totals_cost(&total));
+        let stats = match self.mode {
+            ViewMode::Tokens => div()
+                .flex()
+                .gap_6()
+                .child(tokens)
+                .when(total.has_cost(), |stats| stats.child(cost)),
+            ViewMode::Cost => div().flex().gap_6().child(cost).child(tokens),
+        };
         div()
             .flex()
             .flex_col()
@@ -294,13 +465,7 @@ impl CostsSection {
             .border_color(theme.border)
             .bg(theme.secondary)
             .child(
-                div()
-                    .flex()
-                    .gap_6()
-                    .child(stat("Tokens", format_tokens(total.tokens())))
-                    .when(total.has_cost(), |stats| {
-                        stats.child(stat("Cost", format_totals_cost(total)))
-                    })
+                stats
                     .child(stat("Requests", format_count(total.requests)))
                     .child(stat(
                         "Conversations",
@@ -314,6 +479,64 @@ impl CostsSection {
                     .child(note)
             }))
             .child(self.render_chart(&report.slices, report.period.kind, cx))
+            .child(self.render_legend(&report.total, cx))
+    }
+
+    /// The kinds of token, each switching itself on or off; in cost mode
+    /// also the reported costs, which cannot be split.
+    fn render_legend(&self, total: &UsageTotals, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let swatch = |color: Hsla, on: bool| {
+            div()
+                .flex_none()
+                .size(px(10.))
+                .rounded_sm()
+                .border_1()
+                .border_color(color)
+                .when(on, |swatch| swatch.bg(color))
+        };
+        let items = TokenKind::ALL.into_iter().map(|kind| {
+            let on = self.kinds.contains(kind);
+            let color = segment_color(Segment::Kind(kind), &theme);
+            div()
+                .id(SharedString::from(format!("costs-legend-{}", kind.index())))
+                .debug_selector(move || format!("costs-legend-{}", kind.index()))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.muted))
+                .text_xs()
+                .text_color(if on {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .child(swatch(color, on))
+                .child(kind.label())
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_kind(kind, cx)))
+                .into_any_element()
+        });
+        let reported = (self.mode == ViewMode::Cost && total.reported_cost > 0.0).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(swatch(segment_color(Segment::Reported, &theme), true))
+                .child("Reported (not split by type)")
+                .into_any_element()
+        });
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .children(items)
+            .children(reported)
     }
 
     fn render_chart(
@@ -322,15 +545,17 @@ impl CostsSection {
         kind: PeriodKind,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Bars show tokens: only they are known for every request.
-        let value = |totals: &UsageTotals| totals.tokens() as f64;
-        let max = slices
+        let bars: Vec<Vec<(Segment, f64)>> = slices
             .iter()
-            .map(|slice| value(&slice.totals))
+            .map(|slice| self.segments(&slice.totals))
+            .collect();
+        let max = bars
+            .iter()
+            .map(|bar| bar.iter().map(|(_, value)| value).sum::<f64>())
             .fold(0.0, f64::max);
-        let theme = cx.theme();
-        let bar_color = theme.primary;
+        let theme = cx.theme().clone();
         let empty_color = theme.border;
+        let mode = self.mode;
         let label_every = match kind {
             PeriodKind::Day => 6,
             PeriodKind::Week => 1,
@@ -347,40 +572,53 @@ impl CostsSection {
                     .flex()
                     .items_end()
                     .gap(px(2.))
-                    .children(slices.iter().enumerate().map(|(i, slice)| {
-                        let share = if max > 0.0 {
-                            value(&slice.totals) / max
-                        } else {
-                            0.0
-                        };
-                        let height = (share * f64::from(CHART_HEIGHT)) as f32;
-                        let mut tooltip = format!(
-                            "{}: {} tokens",
-                            slice_label(slice, kind),
-                            format_tokens(slice.totals.tokens())
-                        );
-                        if let Some(cost) = cost_breakdown(&slice.totals) {
-                            tooltip.push_str(" · ");
-                            tooltip.push_str(&cost);
-                        }
-                        div()
-                            .id(SharedString::from(format!("costs-bar-{i}")))
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .items_end()
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tooltip.clone()).build(window, cx)
-                            })
-                            .child(
+                    .children(
+                        slices
+                            .iter()
+                            .zip(bars)
+                            .enumerate()
+                            .map(|(i, (slice, bar))| {
+                                let scale = |value: f64| match max > 0.0 {
+                                    true => (value / max * f64::from(CHART_HEIGHT)) as f32,
+                                    false => 0.0,
+                                };
+                                let height: f32 = bar.iter().map(|(_, value)| scale(*value)).sum();
+                                let tooltip = bar_tooltip(slice, kind, mode, &bar, self.kinds);
+                                let parts = bar
+                                    .iter()
+                                    .filter(|(_, value)| *value > 0.0)
+                                    .map(|(segment, value)| {
+                                        div()
+                                            .flex_none()
+                                            .w_full()
+                                            .h(px(scale(*value)))
+                                            .bg(segment_color(*segment, &theme))
+                                    })
+                                    .collect::<Vec<_>>();
                                 div()
-                                    .w_full()
-                                    .rounded_sm()
-                                    .when(height >= 1.0, |bar| bar.h(px(height)).bg(bar_color))
-                                    .when(height < 1.0, |bar| bar.h(px(1.)).bg(empty_color)),
-                            )
-                    })),
+                                    .id(SharedString::from(format!("costs-bar-{i}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .items_end()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tooltip.clone()).build(window, cx)
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .rounded_sm()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col_reverse()
+                                            .when(height >= 1.0, |stack| stack.children(parts))
+                                            .when(height < 1.0, |bar| {
+                                                bar.h(px(1.)).bg(empty_color)
+                                            }),
+                                    )
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -449,6 +687,16 @@ impl CostsSection {
                 .truncate()
                 .child(text)
         };
+        // The column the view counts in stands out.
+        let primary = |cell: gpui_kit::Div, is_primary: bool| match is_primary {
+            true => cell.font_weight(gpui_kit::FontWeight::SEMIBOLD),
+            false => cell.text_color(theme.muted_foreground),
+        };
+        let kinds = self.kinds;
+        let tokens_of = move |totals: &UsageTotals, kind: TokenKind| match kinds.contains(kind) {
+            true => format_tokens(totals.tokens_of(kind)),
+            false => "—".to_string(),
+        };
         let header = div()
             .flex()
             .items_center()
@@ -499,6 +747,8 @@ impl CostsSection {
                 details.push("voice mode, in no conversation".into());
             }
             let part = |label: &str, totals: &UsageTotals| {
+                let totals = self.shown(totals);
+                let totals = &totals;
                 let mut text = format!("{label} {} tokens", format_tokens(totals.tokens()));
                 if totals.has_cost() {
                     text.push_str(&format!(" {}", format_totals_cost(totals)));
@@ -513,7 +763,9 @@ impl CostsSection {
             }
             let session_id = row.session_id.clone();
             let openable = row.owner == UsageOwner::Session;
-            let cost_tooltip = cost_breakdown(&row.totals);
+            let shown = self.shown(&row.totals);
+            let cost_tooltip = cost_breakdown(&shown);
+            let share = format_percent(self.share(row));
             div()
                 .id(SharedString::from(format!("costs-row-{i}")))
                 .debug_selector(move || format!("costs-row-{i}"))
@@ -564,27 +816,31 @@ impl CostsSection {
                         .truncate()
                         .child(models),
                 )
-                .child(number(format_tokens(row.totals.input), 64.))
-                .child(number(format_tokens(row.totals.output), 64.))
+                .child(number(tokens_of(&row.totals, TokenKind::Input), 64.))
+                .child(number(tokens_of(&row.totals, TokenKind::Output), 64.))
                 .child(number(
                     format!(
                         "{} / {}",
-                        format_tokens(row.totals.cache_read),
-                        format_tokens(row.totals.cache_write)
+                        tokens_of(&row.totals, TokenKind::CacheRead),
+                        tokens_of(&row.totals, TokenKind::CacheWrite)
                     ),
                     96.,
                 ))
-                .child(number(format_tokens(row.totals.tokens()), 64.))
+                .child(primary(
+                    number(format_tokens(shown.tokens()), 64.),
+                    self.mode == ViewMode::Tokens,
+                ))
                 .child(
-                    number(format_totals_cost(&row.totals), 72.)
-                        .id(SharedString::from(format!("costs-cost-{i}")))
-                        .when_some(cost_tooltip, |cell, text| {
-                            cell.tooltip(move |window, cx| {
-                                Tooltip::new(text.clone()).build(window, cx)
-                            })
-                        }),
+                    primary(
+                        number(format_totals_cost(&shown), 72.),
+                        self.mode == ViewMode::Cost,
+                    )
+                    .id(SharedString::from(format!("costs-cost-{i}")))
+                    .when_some(cost_tooltip, |cell, text| {
+                        cell.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                    }),
                 )
-                .child(number(format_share(row), 48.))
+                .child(number(share, 48.))
         });
 
         div()
@@ -648,17 +904,75 @@ fn load_model_names() -> HashMap<String, String> {
         .collect()
 }
 
-/// "$12.34", "<$0.01" for a little.
+/// The currency costs are in. Every amount is formatted by [`format_cost`],
+/// so showing another currency changes only this and that function.
+const CURRENCY_SYMBOL: &str = "$";
+
+/// "$12.34", "<$0.01" for a little; amounts are US dollars.
 pub fn format_cost(cost: f64) -> String {
+    let symbol = CURRENCY_SYMBOL;
     if cost <= 0.0 {
-        "$0.00".to_string()
+        format!("{symbol}0.00")
     } else if cost < 0.01 {
-        "<$0.01".to_string()
+        format!("<{symbol}0.01")
     } else if cost < 1000.0 {
-        format!("${cost:.2}")
+        format!("{symbol}{cost:.2}")
     } else {
-        format!("${}", group_thousands(cost.round() as u64))
+        format!("{symbol}{}", group_thousands(cost.round() as u64))
     }
+}
+
+/// A stacked bar's colors: one per kind of token, one for reported costs.
+fn segment_color(segment: Segment, theme: &gpui_kit::component::Theme) -> Hsla {
+    match segment {
+        Segment::Kind(TokenKind::Input) => theme.chart_1,
+        Segment::Kind(TokenKind::Output) => theme.chart_2,
+        Segment::Kind(TokenKind::CacheRead) => theme.chart_3,
+        Segment::Kind(TokenKind::CacheWrite) => theme.chart_4,
+        Segment::Reported => theme.chart_5,
+    }
+}
+
+/// A bar's tooltip: the slice, then each shown part's value.
+fn bar_tooltip(
+    slice: &CostSlice,
+    kind: PeriodKind,
+    mode: ViewMode,
+    segments: &[(Segment, f64)],
+    kinds: TokenKinds,
+) -> String {
+    let mut lines = vec![slice_label(slice, kind)];
+    for (segment, value) in segments {
+        lines.push(match (segment, mode) {
+            (Segment::Kind(kind), ViewMode::Tokens) => {
+                format!("{}: {}", kind.label(), format_tokens(*value as u64))
+            }
+            (Segment::Kind(kind), ViewMode::Cost) => {
+                format!("{}: {}", kind.label(), format_cost(*value))
+            }
+            (Segment::Reported, _) => format!(
+                "Reported: {} (the provider's cost, not split by type)",
+                format_cost(*value)
+            ),
+        });
+    }
+    let shown = slice.totals.only(kinds);
+    match mode {
+        ViewMode::Tokens => {
+            if let Some(cost) = cost_breakdown(&shown) {
+                lines.push(cost);
+            }
+        }
+        ViewMode::Cost => {
+            if shown.uncosted_tokens > 0 {
+                lines.push(format!(
+                    "{} of tokens without cost",
+                    format_percent(shown.uncosted_share())
+                ));
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 /// The known cost of `totals`: "—" when none of its requests had one, with
@@ -676,11 +990,6 @@ pub fn format_totals_cost(totals: &UsageTotals) -> String {
         text.push('+');
     }
     text
-}
-
-/// The row's share of the period's tokens.
-fn format_share(row: &ConversationCost) -> String {
-    format_percent(row.share)
 }
 
 /// "40%", "<1%" for a little.
@@ -824,9 +1133,10 @@ impl Render for CostsSection {
             )
             .child(div().text_xs().text_color(theme.muted_foreground).child(
                 "Tokens of every request the conversations, their sub-agents, the \
-                         auto-mode reviewer and voice mode sent. A cost shows where the \
-                         provider reported one, or where the model has prices set in \
-                         model-selection.json (marked *).",
+                         auto-mode reviewer and voice mode sent, or what they cost where \
+                         the provider reported a cost or the model has prices set in \
+                         model-selection.json (marked *). Click a kind of token below the \
+                         chart to leave it out.",
             ))
             .child(self.render_toolbar(cx))
             .child(content)

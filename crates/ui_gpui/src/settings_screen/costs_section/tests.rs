@@ -172,6 +172,140 @@ fn lists_the_conversations_of_the_period_by_tokens(cx: &mut TestAppContext) {
     );
 }
 
+/// Two conversations today: one in tokens only, one with configured
+/// prices; the costed one has fewer tokens.
+fn tokens_and_costs(test: &mut CostsTest) -> (String, String) {
+    let tokens_only = test.core.create_session();
+    let costed = test.core.create_session();
+    let ledger = test.core.usage().clone();
+    ledger.record(
+        &tokens_only,
+        UsageSource::Agent,
+        "local/model",
+        &usage(3_000_000, 0),
+    );
+    // $1 input + $2 output at the configured prices.
+    ledger.record(
+        &costed,
+        UsageSource::Agent,
+        "test/model",
+        &usage(1_000_000, 200_000),
+    );
+    test.update(|section, cx| {
+        section.set_kind(PeriodKind::Day, cx);
+        section.reload(cx);
+    });
+    test.wait_for_report("both conversations", |report| {
+        report.conversations.len() == 2
+    });
+    (tokens_only, costed)
+}
+
+fn bar_total(section: &CostsSection) -> f64 {
+    section
+        .bar_segments()
+        .iter()
+        .flatten()
+        .map(|(_, value)| value)
+        .sum()
+}
+
+fn row_ids(section: &CostsSection) -> Vec<String> {
+    section
+        .rows()
+        .iter()
+        .map(|row| row.session_id.clone())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn the_toggle_switches_bars_total_and_order_to_cost(cx: &mut TestAppContext) {
+    let mut test = CostsTest::new(cx);
+    let (tokens_only, costed) = tokens_and_costs(&mut test);
+
+    assert_eq!(test.read(|s| s.headline()).unwrap(), "4.2M");
+    assert!((test.read(bar_total) - 4_200_000.0).abs() < 1e-6);
+    assert_eq!(test.read(row_ids), [tokens_only.clone(), costed.clone()]);
+
+    test.update(|section, cx| section.set_mode(ViewMode::Cost, cx));
+    // The partial total keeps its markers and its note.
+    assert_eq!(test.read(|s| s.headline()).unwrap(), "$3.00*+");
+    assert!((test.read(bar_total) - 3.0).abs() < 1e-9);
+    // Rows without a cost come last, in either direction.
+    assert_eq!(test.read(row_ids), [costed.clone(), tokens_only.clone()]);
+    test.update(|section, cx| section.sort_by(SortColumn::Cost, cx));
+    assert_eq!(test.read(row_ids), [costed.clone(), tokens_only.clone()]);
+
+    // The mode is kept when the settings are opened again.
+    test.update(|section, cx| section.reload(cx));
+    test.wait_for_report("the same day", |report| report.conversations.len() == 2);
+    assert_eq!(test.read(|s| s.mode), ViewMode::Cost);
+
+    test.update(|section, cx| section.set_mode(ViewMode::Tokens, cx));
+    assert_eq!(test.read(|s| s.headline()).unwrap(), "4.2M");
+    assert_eq!(test.read(row_ids), [tokens_only, costed]);
+}
+
+#[gpui_kit::test]
+fn hiding_a_kind_of_token_leaves_it_out_of_bars_and_totals(cx: &mut TestAppContext) {
+    let mut test = CostsTest::new(cx);
+    let (_tokens_only, costed) = tokens_and_costs(&mut test);
+    let kinds_in_bars = |section: &CostsSection| {
+        let mut kinds: Vec<Segment> = section
+            .bar_segments()
+            .iter()
+            .flatten()
+            .filter(|(_, value)| *value > 0.0)
+            .map(|(segment, _)| *segment)
+            .collect();
+        kinds.dedup();
+        kinds
+    };
+    assert_eq!(
+        test.read(kinds_in_bars),
+        [
+            Segment::Kind(TokenKind::Input),
+            Segment::Kind(TokenKind::Output)
+        ]
+    );
+
+    // A click on the legend's "Output" hides it.
+    test.cx.run_until_parked();
+    test.cx.update(|window, _| window.refresh());
+    test.cx.run_until_parked();
+    let output = test
+        .cx
+        .debug_bounds("costs-legend-1")
+        .expect("the legend is drawn");
+    test.cx
+        .simulate_click(output.center(), gpui_kit::Modifiers::none());
+    assert!(!test.read(|s| s.kinds.contains(TokenKind::Output)));
+    assert_eq!(test.read(|s| s.headline()).unwrap(), "4.0M");
+    assert_eq!(test.read(kinds_in_bars), [Segment::Kind(TokenKind::Input)]);
+    let row = test.read(|s| {
+        let row = s
+            .rows()
+            .into_iter()
+            .find(|r| r.session_id == costed)
+            .unwrap();
+        s.shown(&row.totals)
+    });
+    assert_eq!(row.tokens(), 1_000_000);
+
+    // In cost mode the hidden output's $2 is left out, too.
+    test.update(|section, cx| section.set_mode(ViewMode::Cost, cx));
+    assert_eq!(test.read(|s| s.headline()).unwrap(), "$1.00*+");
+    assert!((test.read(bar_total) - 1.0).abs() < 1e-9);
+
+    // The last kind shown stays on.
+    test.update(|section, cx| {
+        section.toggle_kind(TokenKind::CacheRead, cx);
+        section.toggle_kind(TokenKind::CacheWrite, cx);
+        section.toggle_kind(TokenKind::Input, cx);
+    });
+    assert!(test.read(|s| s.kinds.contains(TokenKind::Input)));
+}
+
 #[gpui_kit::test]
 fn opening_a_row_asks_to_open_its_conversation(cx: &mut TestAppContext) {
     let mut test = CostsTest::new(cx);
