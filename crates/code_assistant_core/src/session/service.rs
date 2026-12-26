@@ -2846,6 +2846,7 @@ async fn run_command(ctx: ServiceCtx, command: Command, permit: tokio::sync::Own
 }
 
 mod browsers;
+mod costs;
 mod files;
 pub use files::{
     DirEntry, DirListing, EntryKind, FileContent, ProjectDir, ProjectFile, ProjectFiles,
@@ -2927,6 +2928,7 @@ mod tests {
                     output_tokens: 5,
                     cache_creation_input_tokens: 0,
                     cache_read_input_tokens: 0,
+                    cost: None,
                 },
                 rate_limit_info: None,
                 stop_reason: None,

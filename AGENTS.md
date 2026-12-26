@@ -290,6 +290,21 @@ Dev tool:             terminal_test_app — standalone GPUI app for trying termi
 - Sessions settle by hand, after N idle days, or when their branch is
   merged (`SessionService::sweep_lifecycle`); see `docs/session-lifecycle.md`
 
+### Cost Overview
+- Every LLM request of a session's agent, sub-agents and auto-mode reviewer
+  goes through a `usage::UsageMeter`; a writer thread appends its tokens to
+  the session's `usage.jsonl` (`code_assistant_core::usage`, ledger owned by
+  `SessionManager`); voice mode's realtime usage goes to
+  `sessions/usage-voice.jsonl` (`SessionService::record_voice_usage`)
+- Cost per request: the one the API reported (`llm::Usage::cost`, OpenRouter
+  only), else computed from the model's configured `pricing` in
+  `model-selection.json` (`ConfigurationSystem::model_pricing`, stored with
+  the record), else tokens only; no built-in prices
+- `SessionService::cost_report(CostPeriod)` sums a day/week/month of local
+  time from `sessions/usage-index.json`, refreshed from changed usage files;
+  journal usage from before is backfilled once; shown in *Settings → Costs*;
+  see `docs/cost-overview.md`
+
 ### Child Processes
 - Start every process with `process_env::command` / `std_command`: it gets
   the user's login environment (captured once from `$SHELL -l -i`, skipped

@@ -371,6 +371,7 @@ impl TurnRecorder {
             cache_read_input_tokens: latest
                 .cache_read_input_tokens
                 .saturating_sub(inner.baseline_usage.cache_read_input_tokens),
+            cost: None,
         });
         let outcome = TurnOutcome {
             turn_id: self.turn_id,
@@ -447,6 +448,7 @@ mod tests {
             output_tokens: output,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            cost: None,
         }
     }
 

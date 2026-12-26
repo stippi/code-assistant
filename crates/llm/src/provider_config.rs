@@ -126,6 +126,10 @@ pub struct ModelConfig {
     /// Extra request fields, merged into every request (JSON Merge Patch)
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub config: serde_json::Value,
+    /// What the model's tokens cost, for requests whose provider reports
+    /// no cost (USD per million tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<crate::capabilities::Pricing>,
 }
 
 impl ModelConfig {
@@ -139,6 +143,7 @@ impl ModelConfig {
             edit_format: None,
             default_effort: None,
             config: serde_json::Value::Null,
+            pricing: None,
         }
     }
 
@@ -375,6 +380,13 @@ impl ConfigurationSystem {
         }
         capabilities.display_name = Some(self.display_name(&model.key()));
         Ok(capabilities)
+    }
+
+    /// The prices the user set for a model (`pricing` in its selection
+    /// entry), used for requests whose provider reports no cost. `None`
+    /// without one: there are no built-in prices.
+    pub fn model_pricing(&self, model_ref: &str) -> Option<crate::capabilities::Pricing> {
+        self.get_model(model_ref).and_then(|model| model.pricing)
     }
 
     /// The context the agent works with for an offered model; compaction
@@ -876,6 +888,23 @@ mod tests {
         assert_eq!(limit("openai/gpt-5.6-luna"), Some(272_000));
         // A smaller window is used as it is.
         assert_eq!(limit("openai/gpt-oss-120b"), Some(131_072));
+    }
+
+    #[test]
+    fn only_models_with_configured_prices_have_one() {
+        let config = config(vec![
+            ModelConfig {
+                pricing: Some(crate::capabilities::Pricing::flat(1.0, 2.0)),
+                ..ModelConfig::new("anthropic", "claude-opus-5")
+            },
+            ModelConfig::new("anthropic", "claude-sonnet-5"),
+        ]);
+        let input = |key: &str| config.model_pricing(key).map(|p| p.rates.input);
+        assert_eq!(input("anthropic/claude-opus-5"), Some(1.0));
+        assert_eq!(input("Claude Opus 5"), Some(1.0), "by name");
+        // No built-in list prices.
+        assert_eq!(input("anthropic/claude-sonnet-5"), None);
+        assert_eq!(input("anthropic/claude-haiku-4-5"), None);
     }
 
     #[test]

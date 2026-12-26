@@ -14,9 +14,11 @@
 pub mod catalog;
 mod effort;
 mod fallback;
+mod pricing;
 mod reasoning;
 
 pub use effort::Effort;
+pub use pricing::{LongPromptRates, Pricing, TokenRates};
 pub use reasoning::{ReasoningSpec, ReasoningStyle};
 
 use crate::discovery::DiscoveredModel;

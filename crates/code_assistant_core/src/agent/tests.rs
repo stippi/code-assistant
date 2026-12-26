@@ -522,6 +522,7 @@ async fn test_context_compaction_inserts_summary() -> Result<()> {
             output_tokens: 8,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            cost: None,
         },
         rate_limit_info: None,
         stop_reason: None,
@@ -575,6 +576,7 @@ async fn test_context_compaction_inserts_summary() -> Result<()> {
                 output_tokens: 12,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
+                cost: None,
             }),
     )?;
 
@@ -663,6 +665,7 @@ async fn test_compaction_reminds_about_active_skills() -> Result<()> {
             output_tokens: 12,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            cost: None,
         },
         rate_limit_info: None,
         stop_reason: None,
@@ -767,6 +770,7 @@ async fn test_compaction_prompt_not_persisted_in_history() -> Result<()> {
             output_tokens: 8,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            cost: None,
         },
         rate_limit_info: None,
         stop_reason: None,
@@ -819,6 +823,7 @@ async fn test_compaction_prompt_not_persisted_in_history() -> Result<()> {
             output_tokens: 12,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            cost: None,
         }),
     )?;
 
@@ -894,6 +899,7 @@ async fn test_context_compaction_uses_only_messages_after_previous_summary() -> 
             output_tokens: 6,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            cost: None,
         },
         rate_limit_info: None,
         stop_reason: None,
@@ -947,6 +953,7 @@ async fn test_context_compaction_uses_only_messages_after_previous_summary() -> 
                 output_tokens: 10,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
+                cost: None,
             }),
     )?;
 
@@ -968,6 +975,7 @@ async fn test_context_compaction_uses_only_messages_after_previous_summary() -> 
                 output_tokens: 12,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
+                cost: None,
             }),
     )?;
 
@@ -2260,6 +2268,7 @@ async fn test_prompt_too_long_fallback_drops_exchange_and_compacts() -> Result<(
                 output_tokens: 10,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
+                cost: None,
             },
             rate_limit_info: None,
             stop_reason: None,
@@ -2718,6 +2727,7 @@ fn over_threshold_assistant(text: &str) -> Message {
             output_tokens: 12,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            cost: None,
         })
 }
 

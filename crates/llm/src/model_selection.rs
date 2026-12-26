@@ -269,6 +269,20 @@ mod tests {
     }
 
     #[test]
+    fn import_keeps_configured_prices() {
+        let selection = ModelSelection::import_legacy(legacy(json!({
+            "Local Model": {
+                "provider": "local",
+                "id": "some-model",
+                "pricing": { "input": 0.5, "output": 1.5, "cache_read": 0.05 }
+            }
+        })));
+        let pricing = selection.models[0].pricing.unwrap();
+        assert_eq!(pricing.rates.input, 0.5);
+        assert_eq!(pricing.rates.cache_read, Some(0.05));
+    }
+
+    #[test]
     fn enabling_and_disabling_models() {
         let mut selection = ModelSelection::default();
         selection.set_enabled("anthropic", "claude-opus-5", true);

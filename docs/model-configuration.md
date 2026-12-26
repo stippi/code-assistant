@@ -32,6 +32,19 @@ Context limits for compaction and the context ring
 at `capabilities::context_budget`), the edit format a new
 session locks in, and the effort levels a selector offers all come from here.
 
+Token prices are not part of the catalog. For the cost overview a selection
+entry may carry the prices the user pays, used for requests whose provider
+reports no cost (`ConfigurationSystem::model_pricing`; USD per million
+tokens, `cache_read`/`cache_write` default to the input price):
+
+```json
+{ "provider": "anthropic-main", "id": "claude-sonnet-5-5",
+  "pricing": { "input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75 } }
+```
+
+An imported `models.json` entry keeps its `pricing`. See
+[cost-overview.md](cost-overview.md#configured-prices).
+
 ## From effort to request
 
 `SessionModelConfig { model_name, effort }` is stored per session; `None`

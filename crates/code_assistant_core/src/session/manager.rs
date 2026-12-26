@@ -269,6 +269,9 @@ pub struct SessionManager {
 
     /// The core→UI broadcast stream all sessions publish to.
     events: crate::session::event_stream::EventStream,
+
+    /// Records what each session's LLM requests used and cost.
+    usage: Arc<crate::usage::UsageLedger>,
 }
 
 impl SessionManager {
@@ -287,6 +290,7 @@ impl SessionManager {
         let force_diff_format = session_config_template.use_diff_blocks;
         let mut session_config_template = session_config_template;
         session_config_template.use_diff_blocks = false;
+        let persistence_for_usage = persistence.clone();
 
         Self {
             persistence,
@@ -307,7 +311,18 @@ impl SessionManager {
             sub_agent_sink: None,
             permission_timeout: None,
             events,
+            usage: crate::usage::UsageLedger::new(persistence_for_usage),
         }
+    }
+
+    /// Record usage in `ledger` instead (tests price with fixed prices).
+    pub fn set_usage_ledger(&mut self, ledger: Arc<crate::usage::UsageLedger>) {
+        self.usage = ledger;
+    }
+
+    /// Where the sessions' usage is recorded.
+    pub fn usage_ledger(&self) -> Arc<crate::usage::UsageLedger> {
+        self.usage.clone()
     }
 
     /// Install a hook factory applied to every agent this manager starts.
@@ -1504,6 +1519,18 @@ impl SessionManager {
             .model_config
             .clone()
             .unwrap_or_else(|| self.default_model_config());
+        // Every request of the run, its sub-agents and its reviewer is
+        // recorded for the cost overview.
+        let usage_meter = self.usage.meter(
+            session_id,
+            crate::usage::UsageSource::Agent,
+            &model_for_subagent.model_name,
+        );
+        let llm_provider = usage_meter.clone().wrap(llm_provider);
+        let sub_agent_meter = usage_meter.for_source(
+            crate::usage::UsageSource::SubAgent,
+            &model_for_subagent.model_name,
+        );
         // Permission tier and session-scoped grants, shared between the
         // agent and its sub-agents. The grants live on the session instance
         // so "always allow" answers survive across agent runs; the tier
@@ -1517,15 +1544,18 @@ impl SessionManager {
             permissions.tier = session_config.permission_tier;
             permissions.reviewer =
                 (permissions.tier == tools_core::PermissionTier::Auto).then(|| {
-                    Arc::new(crate::session::auto_mode::LlmToolCallReviewer::new(
-                        crate::session::auto_mode::AutoModeConfig::load(),
-                        &model_for_subagent.model_name,
-                        session_config
-                            .worktree_path
-                            .clone()
-                            .or_else(|| session_config.init_path.clone()),
-                        sub_agent_llm.clone(),
-                    )) as Arc<dyn tools_core::ToolCallReviewer>
+                    Arc::new(
+                        crate::session::auto_mode::LlmToolCallReviewer::new(
+                            crate::session::auto_mode::AutoModeConfig::load(),
+                            &model_for_subagent.model_name,
+                            session_config
+                                .worktree_path
+                                .clone()
+                                .or_else(|| session_config.init_path.clone()),
+                            sub_agent_llm.clone(),
+                        )
+                        .with_usage(usage_meter.clone()),
+                    ) as Arc<dyn tools_core::ToolCallReviewer>
                 });
             permissions
         };
@@ -1568,6 +1598,7 @@ impl SessionManager {
                 })
             }))
             .with_llm_client_factory_if(sub_agent_llm)
+            .with_usage_meter(sub_agent_meter)
             .with_transcripts(Some(Arc::new(
                 crate::session::sub_agent_transcripts::SessionTranscripts {
                     parent_session_id: session_id.to_string(),
@@ -3244,6 +3275,7 @@ mod tests {
             output_tokens: 20,
             cache_creation_input_tokens: 30,
             cache_read_input_tokens: 40,
+            cost: None,
         };
         commit_messages(
             &mut run_manager,

@@ -47,6 +47,10 @@ pub struct Usage {
     /// Number of tokens read from cache
     #[serde(default)]
     pub cache_read_input_tokens: u32,
+    /// What the provider says the request cost, in US dollars, for the
+    /// providers that report it (OpenRouter); `None` for all others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
 }
 
 impl Usage {
@@ -56,6 +60,7 @@ impl Usage {
             output_tokens: 0,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
+            cost: None,
         }
     }
 
@@ -86,6 +91,7 @@ impl Usage {
             output_tokens,
             cache_creation_input_tokens,
             cache_read_input_tokens,
+            cost: None,
         }
     }
 }

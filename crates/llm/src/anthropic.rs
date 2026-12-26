@@ -894,6 +894,7 @@ impl AnthropicClient {
                 output_tokens: anthropic_response.usage.output_tokens,
                 cache_creation_input_tokens: anthropic_response.usage.cache_creation_input_tokens,
                 cache_read_input_tokens: anthropic_response.usage.cache_read_input_tokens,
+                cost: None,
             };
 
             Ok(LLMResponse {
@@ -995,6 +996,7 @@ impl AnthropicClient {
                         .usage
                         .cache_creation_input_tokens,
                     cache_read_input_tokens: anthropic_response.usage.cache_read_input_tokens,
+                    cost: None,
                 },
                 rate_limit_info: Some(crate::types::RateLimitInfo {
                     tokens_limit: rate_limits.tokens_limit,
@@ -1419,6 +1421,7 @@ impl AnthropicClient {
                     output_tokens: usage.output_tokens,
                     cache_creation_input_tokens: usage.cache_creation_input_tokens,
                     cache_read_input_tokens: usage.cache_read_input_tokens,
+                    cost: None,
                 },
                 rate_limit_info: Some(crate::types::RateLimitInfo {
                     tokens_limit: rate_limits.tokens_limit,

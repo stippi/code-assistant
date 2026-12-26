@@ -8,6 +8,7 @@ use code_assistant_core::session::service::{
     AgentRuntimeOptions, LlmClientFactory, SessionService, default_project_manager_factory,
 };
 use code_assistant_core::session::{SessionConfig, SessionManager};
+use code_assistant_core::usage::UsageLedger;
 use github::fake::FakeTransport;
 use std::future::Future;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub struct TestCore {
     runtime: tokio::runtime::Runtime,
     sessions_dir: TempDir,
     monitors: Option<MonitorHandle>,
+    usage: Arc<UsageLedger>,
 }
 
 impl TestCore {
@@ -48,13 +50,25 @@ impl TestCore {
             .expect("tokio runtime");
         let sessions_dir = TempDir::new().expect("sessions dir");
         let events = EventStream::new();
-        let manager = Arc::new(tokio::sync::Mutex::new(SessionManager::new(
-            FileSessionPersistence::new_with_root_dir(sessions_dir.path().to_path_buf()),
+        let persistence =
+            FileSessionPersistence::new_with_root_dir(sessions_dir.path().to_path_buf());
+        let mut manager = SessionManager::new(
+            persistence.clone(),
             SessionConfig::default(),
             "test-model".to_string(),
             code_assistant_core::tools::test_registry(),
             events.clone(),
-        )));
+        );
+        // `test/model` has configured prices: $1 per million input and $10
+        // per million output tokens. Other models have none.
+        let usage = UsageLedger::with_prices(
+            persistence,
+            Arc::new(|model| {
+                (model == "test/model").then(|| llm::capabilities::Pricing::flat(1.0, 10.0))
+            }),
+        );
+        manager.set_usage_ledger(usage.clone());
+        let manager = Arc::new(tokio::sync::Mutex::new(manager));
         let options = AgentRuntimeOptions {
             record_path: None,
             playback_path: None,
@@ -83,7 +97,14 @@ impl TestCore {
             runtime,
             sessions_dir,
             monitors,
+            usage,
         }
+    }
+
+    /// Where the core records usage; `test/model` is priced at $1 per
+    /// million input and $10 per million output tokens.
+    pub fn usage(&self) -> &Arc<UsageLedger> {
+        &self.usage
     }
 
     /// Start a monitor running `command_line` in `session_id`, as the
