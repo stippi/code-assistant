@@ -1,16 +1,41 @@
 # Cost overview: token usage and what it cost
 
 *Settings → Costs* shows the tokens the conversations' LLM requests (and
-voice mode) used in a day, week or month of local time: the total, a bar per
-hour (day) or day (week, month), and a table of the conversations that
-contributed, sortable by tokens, cost or title. Clicking a row opens the
-conversation.
+voice mode) used in a day, week or month of local time, or what they cost:
+the total, a stacked bar per hour (day) or day (week, month), and a table of
+the conversations that contributed, sortable by tokens, cost or title.
+Clicking a row opens the conversation.
 
-Tokens are the primary figures: they are known for every request. A cost
-shows only for requests that have one, either reported by the provider's API
-or computed from prices the user configured for the model. Totals say what
-they cover, e.g. `$0.25 reported · $1.00 from configured prices · 50% of
-tokens without cost`.
+A cost exists only for requests that have one, either reported by the
+provider's API or computed from prices the user configured for the model.
+Totals say what they cover, e.g. `$0.25 reported · $1.00 from configured
+prices · 50% of tokens without cost`.
+
+## The view
+
+- **Tokens | Cost**, next to Day / Week / Month, switches what everything
+  counts. *Tokens*: the bars, the headline total and the default order are
+  tokens. *Cost*: the bars show the cost per hour or day, the headline total
+  is the known cost, and the table is ordered by cost, with the rows that
+  have no cost at all last (showing `—`) whichever way it is sorted. The
+  note on the share of tokens without a cost stays, so a partial total is
+  not taken for the whole; configured costs keep their `*`, totals missing
+  some cost their `+`.
+- **Stacked bars** by kind of token: input, output, cache read, cache write,
+  each in its own theme chart color (`chart_1`…`chart_4`, which the light
+  and dark themes both define). In cost mode a part is the configured cost
+  of that kind, as computed from the stored prices; reported costs carry no
+  split by kind and are a part of their own (*Reported*, `chart_5`), as the
+  tooltip says. A bar's tooltip lists each shown part's value.
+- **Legend filters**: clicking a kind in the legend under the chart leaves
+  it out of the bars, the totals, the table's token and cost columns and
+  the shares (its own column shows `—`); one kind always stays on.
+  Reported costs cannot be split and stay whole.
+- The mode and the kinds shown are kept while the app runs: the section
+  lives as long as the settings screen. They are not written to disk (the
+  UI-state store holds per-session state only).
+- Amounts are US dollars; the symbol and the format live in one place,
+  `costs_section::format_cost` (`CURRENCY_SYMBOL`).
 
 Code: `crates/code_assistant_core/src/usage/` (recording, index, report),
 `SessionService::cost_report` and `record_voice_usage`
@@ -135,7 +160,8 @@ The usage files are append-only, one JSON object per line:
 off the async workers) first brings `usage-index.json` up to date:
 
 - Per session, and for voice mode, it keeps the usage summed per quarter
-  hour (UTC), model, source and cost source, with the size and modification
+  hour (UTC), model, source and cost source (configured costs also per
+  kind of token), with the size and modification
   time of the usage file it was read from. Every time zone's offset is a
   multiple of 15 minutes, so a slot never spans two local hours or days.
 - A query stats each usage file and re-reads only those whose stamp
